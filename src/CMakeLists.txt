@@ -2,6 +2,7 @@ add_library(potflow_core STATIC
     backends/cpu/cpu_backend.cpp
     core/geometry.cpp
     core/gmres.cpp
+    core/kdtree.cpp
     core/mesh_io.cpp
     core/mesh_repair.cpp
     core/parallel.cpp

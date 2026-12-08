@@ -10,6 +10,7 @@ add_executable(potflow_tests
     test_solver.cpp
     test_mesh.cpp
     test_backends.cpp
+    test_kdtree.cpp
 )
 target_link_libraries(potflow_tests PRIVATE potflow::core doctest::doctest potflow_warnings)
 target_include_directories(potflow_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
