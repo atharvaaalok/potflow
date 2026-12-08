@@ -5,7 +5,8 @@ ColumnLimit: 100
 IndentWidth: 4
 AccessModifierOffset: -4
 PointerAlignment: Left
-AllowShortFunctionsOnASingleLine: Inline
+AllowShortFunctionsOnASingleLine: All
+SpacesBeforeTrailingComments: 2
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
 AlwaysBreakTemplateDeclarations: Yes
