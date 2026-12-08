@@ -67,6 +67,7 @@ struct Result {
     double dynamic_pressure = 0;    // 0.5 * density * |velocity|^2
     int iterations = 0;             // linear-solver iterations
     double residual = 0;            // final relative residual
+    Conditions conditions;          // what was solved for
 };
 
 struct Stats {
@@ -89,11 +90,10 @@ public:
 
     // Solves for many conditions, sharing work: with fixed wakes (or none) every condition comes
     // from at most six solves, one per unit freestream and rotation.
-    std::vector<Result> solve(std::span<const Conditions> conditions);
+    std::vector<Result> solve_all(std::span<const Conditions> conditions);
 
-    // Velocity at points in the flow, for a result of this solver and its conditions.
-    std::vector<Vec3d> velocity_at(std::span<const Vec3d> points, const Conditions& conditions,
-                                   const Result& result);
+    // Velocity at points in the flow, for a result of this solver.
+    std::vector<Vec3d> velocity_at(std::span<const Vec3d> points, const Result& result);
 
     // The mesh as solved (after repair), whose faces the per-face results follow.
     [[nodiscard]] const TriMesh& mesh() const;

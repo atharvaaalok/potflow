@@ -163,6 +163,7 @@ struct Solver::Impl {
         const detail::PanelSet& b = geo.body;
         const std::size_t n = b.count();
         Result r;
+        r.conditions = c;
         r.iterations = stats.iterations;
         r.residual = stats.residual;
         r.cp.resize(n);
@@ -205,10 +206,10 @@ Solver::Solver(Solver&&) noexcept = default;
 Solver& Solver::operator=(Solver&&) noexcept = default;
 
 Result Solver::solve(const Conditions& conditions) {
-    return std::move(solve(std::span<const Conditions>(&conditions, 1)).front());
+    return std::move(solve_all(std::span<const Conditions>(&conditions, 1)).front());
 }
 
-std::vector<Result> Solver::solve(std::span<const Conditions> conditions) {
+std::vector<Result> Solver::solve_all(std::span<const Conditions> conditions) {
     std::vector<Result> results(conditions.size());
     std::vector<bool> done(conditions.size(), false);
     for (std::size_t first = 0; first < conditions.size(); ++first) {
@@ -281,8 +282,8 @@ std::vector<Result> Solver::solve(std::span<const Conditions> conditions) {
     return results;
 }
 
-std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Conditions& c,
-                                       const Result& result) {
+std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Result& result) {
+    const Conditions& c = result.conditions;
     impl_->prepare(c.velocity);
     const detail::Geometry& g = impl_->geo;
     const std::size_t n = g.body.count();

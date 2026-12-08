@@ -108,7 +108,7 @@ TEST_CASE("many conditions come from unit solves and match solving each alone") 
         many[i].rotation = {0.1 * static_cast<double>(i), -0.2, 0.05};
         many[i].reference_point = {0.2, 0.1, -0.3};
     }
-    const std::vector<Result> together = s.solve(many);
+    const std::vector<Result> together = s.solve_all(many);
     for (std::size_t i : {0u, 5u, 7u}) {
         const Result alone = s.solve(many[i]);
         CHECK(together[i].force.x == doctest::Approx(alone.force.x).epsilon(1e-5).scale(1));
@@ -126,7 +126,7 @@ TEST_CASE("velocity in the flow matches the exact sphere solution") {
     const Result r = s.solve(c);
     const std::vector<Vec3d> pts = {
         {0, 1.5, 0}, {1.2, 0.9, -0.4}, {-2.0, 0.3, 0.1}, {0.1, 0.2, -0.3}};
-    const std::vector<Vec3d> v = s.velocity_at(pts, c, r);
+    const std::vector<Vec3d> v = s.velocity_at(pts, r);
     for (std::size_t i = 0; i < 3; ++i) {
         // Perturbation potential U a^3 x / (2 r^3), here with U = 2 and a = 1.
         const Vec3d p = pts[i];
