@@ -21,7 +21,11 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.2"]
 test = ["pytest>=7"]
+
+[project.scripts]
+potflow = "potflow.cli:main"
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"

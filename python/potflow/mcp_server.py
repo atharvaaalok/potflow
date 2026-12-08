@@ -1,0 +1,112 @@
+"""MCP server: potflow's tools for AI assistants (Claude Desktop and Code, Codex, ChatGPT, ...).
+
+Run with `potflow mcp` (stdio) or `potflow mcp --http 127.0.0.1:8765` (streamable HTTP). Needs the
+`mcp` extra: `pip install "potflow[mcp]"`, or with uv: `uvx --from "potflow[mcp]" potflow mcp`.
+"""
+
+from __future__ import annotations
+
+from typing import List, Optional
+
+from . import __version__, tasks
+
+INSTRUCTIONS = """\
+potflow computes inviscid, incompressible (potential) flow around a closed surface mesh (.stl or
+.obj): surface pressure coefficient, surface velocity, forces and moments, in about a second for
+meshes of tens of thousands of triangles. Lift comes from wakes shed at sharp trailing edges.
+
+Axes are the mesh's own. At zero angles the freestream blows along +x; alpha (angle of attack)
+tilts it toward +z, beta (sideslip) toward +y. Units are those of the mesh and the speed; forces
+use the density given (default 1.225, air in kg/m^3).
+
+Trust: lift, induced effects and pressures on attached flow (wings, drones, streamlined bodies).
+Potential flow has no viscosity: it predicts no friction drag and no separation, so drag on bluff
+bodies (cars, buildings, furniture) is not meaningful, though windward pressures are.
+
+Start with mesh_info to check the mesh (holes, trailing edges, size), then solve_flow or
+sweep_angles. Pass reference_area (and reference_length) to get coefficients.
+"""
+
+
+def _server_class():
+    try:
+        from mcp.server.mcpserver import MCPServer  # mcp >= 2
+
+        return MCPServer
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP  # mcp 1.x
+
+        return FastMCP
+
+
+def build():
+    cls = _server_class()
+    try:
+        mcp = cls("potflow", instructions=INSTRUCTIONS, version=__version__)
+    except TypeError:  # mcp 1.x takes no version
+        mcp = cls("potflow", instructions=INSTRUCTIONS)
+
+    @mcp.tool()
+    def mesh_info(mesh_path: str, alpha_deg: float = 0.0, beta_deg: float = 0.0,
+                  trailing_edge_angle: float = 135.0) -> dict:
+        """Facts about a mesh file: size, bounding box, repairs made, problems (holes,
+        non-manifold edges), and how many trailing edges shed wakes for the given freestream
+        direction."""
+        return tasks.info(mesh_path, trailing_edge_angle=trailing_edge_angle,
+                          alpha_deg=alpha_deg, beta_deg=beta_deg)
+
+    @mcp.tool()
+    def solve_flow(mesh_path: str, speed: float = 1.0, alpha_deg: float = 0.0,
+                   beta_deg: float = 0.0, rotation: Optional[List[float]] = None,
+                   reference_point: Optional[List[float]] = None, density: float = 1.225,
+                   reference_area: Optional[float] = None, reference_length: float = 1.0,
+                   wakes: bool = True, output_vtp: Optional[str] = None) -> dict:
+        """Solves the flow around a mesh for one freestream (speed, alpha, beta) and optional
+        body rotation (rad per unit time about reference_point). Returns forces, moments, the
+        pressure-coefficient range, coefficients (CF, CM, CL, CD) if reference_area is given,
+        and timings. output_vtp writes the surface fields for ParaView."""
+        return tasks.solve(mesh_path, speed=speed, alpha_deg=alpha_deg, beta_deg=beta_deg,
+                           rotation=tuple(rotation or (0.0, 0.0, 0.0)),
+                           reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
+                           density=density, reference_area=reference_area,
+                           reference_length=reference_length, wakes=wakes, output=output_vtp)
+
+    @mcp.tool()
+    def sweep_angles(mesh_path: str, alphas_deg: List[float],
+                     betas_deg: Optional[List[float]] = None, speed: float = 1.0,
+                     density: float = 1.225, reference_area: Optional[float] = None,
+                     reference_length: float = 1.0,
+                     reference_point: Optional[List[float]] = None,
+                     fixed_wake: bool = False) -> dict:
+        """Solves every combination of angles of attack and sideslip angles; returns one row of
+        forces and coefficients per combination (a lift curve, say). fixed_wake streams the wakes
+        along +x for all angles, which makes the sweep nearly free but is less accurate far from
+        zero angles."""
+        return tasks.sweep(mesh_path, alphas_deg, betas_deg or [0.0], speed=speed,
+                           density=density, reference_area=reference_area,
+                           reference_length=reference_length,
+                           reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
+                           fixed_wake=fixed_wake)
+
+    return mcp
+
+
+def serve(http: Optional[str] = None) -> None:
+    try:
+        mcp = build()
+    except ImportError as e:
+        raise RuntimeError('the MCP server needs the "mcp" package: pip install "potflow[mcp]"'
+                           ) from e
+    if not http:
+        mcp.run()
+        return
+    host, _, port = http.rpartition(":")
+    host = host or "127.0.0.1"
+    try:
+        mcp.run("streamable-http", host=host, port=int(port))  # mcp >= 2
+    except TypeError:
+        mcp.settings.host, mcp.settings.port = host, int(port)  # mcp 1.x
+        mcp.run(transport="streamable-http")
+
+
+__all__ = ["build", "serve", "__version__"]

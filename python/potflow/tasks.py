@@ -1,0 +1,157 @@
+"""Whole tasks with plain inputs and JSON-ready outputs, shared by the CLI and the MCP server.
+
+Axes are the mesh's. At zero angles the freestream blows along +x; the angle of attack alpha tilts
+it toward +z and the sideslip beta toward +y:
+
+    velocity = speed * (cos(alpha) cos(beta), sin(beta), sin(alpha) cos(beta))
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+from typing import Iterable, Optional, Sequence, Union
+
+import numpy as np
+
+from . import Conditions, Mesh, Solver, coefficients, read_mesh, write_vtp
+
+Vec = Sequence[float]
+MeshLike = Union[str, Path, Mesh]
+
+
+def freestream(speed: float, alpha_deg: float = 0.0, beta_deg: float = 0.0) -> tuple:
+    a, b = math.radians(alpha_deg), math.radians(beta_deg)
+    return (speed * math.cos(a) * math.cos(b), speed * math.sin(b), speed * math.sin(a) * math.cos(b))
+
+
+def _load(mesh: MeshLike) -> Mesh:
+    return mesh if isinstance(mesh, Mesh) else read_mesh(Path(mesh).expanduser())
+
+
+def _repair_dict(r) -> dict:
+    keys = ("welded_vertices", "removed_faces", "flipped_faces", "boundary_edges",
+            "nonmanifold_edges", "components", "closed_components")
+    return {k: getattr(r, k) for k in keys}
+
+
+def _warnings(solver: Solver, lifting_expected: bool) -> list:
+    st = solver.stats
+    w = []
+    if st.repair.boundary_edges:
+        w.append(f"The mesh has {st.repair.boundary_edges} boundary edges (holes or open sheets): "
+                 "the solver needs closed surfaces, so pressures near the holes are unreliable.")
+    if st.repair.nonmanifold_edges:
+        w.append(f"The mesh has {st.repair.nonmanifold_edges} non-manifold edges (more than two "
+                 "faces on an edge): results near them are unreliable.")
+    if lifting_expected and st.trailing_edges == 0:
+        w.append("No trailing edges were found, so the body produces no lift (no wake). If it "
+                 "should lift, check the freestream direction or lower trailing_edge_angle.")
+    return w
+
+
+def _vec(v) -> list:
+    return [float(x) for x in v]
+
+
+def info(mesh: MeshLike, trailing_edge_angle: float = 135.0, speed: float = 1.0,
+         alpha_deg: float = 0.0, beta_deg: float = 0.0) -> dict:
+    """Mesh facts after repair, and the trailing edges that shed wakes for a freestream."""
+    m = _load(mesh)
+    solver = Solver(m, trailing_edge_angle=trailing_edge_angle,
+                    wake_direction=freestream(1.0, alpha_deg, beta_deg))
+    verts = np.asarray(solver.mesh.vertices)
+    lo, hi = verts.min(axis=0), verts.max(axis=0)
+    st = solver.stats
+    return {
+        "vertices": solver.mesh.num_vertices,
+        "faces": solver.mesh.num_faces,
+        "bounding_box": {"min": _vec(lo), "max": _vec(hi), "size": _vec(hi - lo)},
+        "trailing_edges": st.trailing_edges,
+        "repair": _repair_dict(st.repair),
+        "warnings": _warnings(solver, lifting_expected=False),
+    }
+
+
+def _summary(solver: Solver, result, reference_area, reference_length) -> dict:
+    cp = np.asarray(result.cp)
+    out = {
+        "velocity": _vec(result.conditions.velocity),
+        "rotation": _vec(result.conditions.rotation),
+        "force": _vec(result.force),
+        "moment": _vec(result.moment),
+        "dynamic_pressure": result.dynamic_pressure,
+        "cp": {"min": float(cp.min()), "max": float(cp.max())},
+        "iterations": result.iterations,
+        "residual": result.residual,
+    }
+    if reference_area:
+        out["coefficients"] = coefficients(result, reference_area, reference_length)
+    return out
+
+
+def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: float = 0.0,
+          velocity: Optional[Vec] = None, rotation: Vec = (0.0, 0.0, 0.0),
+          reference_point: Vec = (0.0, 0.0, 0.0), density: float = 1.225,
+          reference_area: Optional[float] = None, reference_length: float = 1.0,
+          backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
+          output: Optional[Union[str, Path]] = None) -> dict:
+    """Solves one condition and summarises it; optionally writes the surface fields to .vtp."""
+    t0 = time.perf_counter()
+    m = _load(mesh)
+    t1 = time.perf_counter()
+    solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle)
+    v = tuple(velocity) if velocity is not None else freestream(speed, alpha_deg, beta_deg)
+    result = solver.solve(velocity=v, rotation=tuple(rotation),
+                          reference_point=tuple(reference_point), density=density)
+    t2 = time.perf_counter()
+    st = solver.stats
+    out = {
+        "panels": st.panels,
+        "trailing_edges": st.trailing_edges,
+        "backend": st.backend,
+        **_summary(solver, result, reference_area, reference_length),
+        "seconds": {"read": t1 - t0, "solve": t2 - t1},
+        "warnings": _warnings(solver, lifting_expected=False),
+    }
+    if output is not None:
+        path = Path(output).expanduser()
+        write_vtp(path, solver.mesh,
+                  cell_data={"cp": result.cp, "velocity": result.velocity,
+                             "potential": result.potential})
+        out["output"] = str(path)
+    return out
+
+
+def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float] = (0.0,),
+          speed: float = 1.0, density: float = 1.225, reference_area: Optional[float] = None,
+          reference_length: float = 1.0, reference_point: Vec = (0.0, 0.0, 0.0),
+          backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
+          fixed_wake: bool = False) -> dict:
+    """Solves every (alpha, beta) pair.
+
+    With fixed_wake the wakes stream along +x for every condition, so the whole sweep costs at
+    most three solves; otherwise each direction is solved with wakes along its own freestream.
+    """
+    t0 = time.perf_counter()
+    m = _load(mesh)
+    solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
+                    wake_direction=(1.0, 0.0, 0.0) if fixed_wake else None)
+    pairs = [(a, b) for b in betas_deg for a in alphas_deg]
+    conds = [Conditions(velocity=freestream(speed, a, b), reference_point=tuple(reference_point),
+                        density=density) for a, b in pairs]
+    results = solver.solve_all(conds)
+    rows = []
+    for (a, b), r in zip(pairs, results):
+        rows.append({"alpha_deg": a, "beta_deg": b,
+                     **_summary(solver, r, reference_area, reference_length)})
+    st = solver.stats
+    return {
+        "panels": st.panels,
+        "trailing_edges": st.trailing_edges,
+        "backend": st.backend,
+        "rows": rows,
+        "seconds": time.perf_counter() - t0,
+        "warnings": _warnings(solver, lifting_expected=False),
+    }

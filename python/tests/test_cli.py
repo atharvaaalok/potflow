@@ -1,0 +1,78 @@
+"""The command line and the MCP tools, on a small wing written to STL."""
+
+import asyncio
+import json
+import math
+import struct
+
+import pytest
+
+import potflow
+from potflow import cli
+
+
+def write_stl(path, mesh):
+    v, f = mesh.vertices, mesh.faces
+    with open(path, "wb") as out:
+        out.write(b"\0" * 80 + struct.pack("<I", len(f)))
+        for a, b, c in f:
+            out.write(struct.pack("<3f", 0, 0, 0))
+            for i in (a, b, c):
+                out.write(struct.pack("<3f", *v[i]))
+            out.write(b"\0\0")
+
+
+@pytest.fixture(scope="module")
+def wing(tmp_path_factory):
+    path = tmp_path_factory.mktemp("mesh") / "wing.stl"
+    write_stl(path, potflow.shapes.naca_wing("2412", 1.0, 5.0, 12, 10))
+    return path
+
+
+def run(capsys, *args):
+    assert cli.main([str(a) for a in args]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_solve(wing, tmp_path, capsys):
+    out = run(capsys, "solve", wing, "--speed", 20, "--alpha", 5, "--area", 5,
+              "--out", tmp_path / "w.vtp")
+    assert out["trailing_edges"] == 10 and out["warnings"] == []
+    assert 0.3 < out["coefficients"]["CL"] < 0.8
+    assert out["dynamic_pressure"] == pytest.approx(0.5 * 1.225 * 400)
+    assert (tmp_path / "w.vtp").exists()
+
+
+def test_sweep_fixed_wake(wing, capsys):
+    out = run(capsys, "sweep", wing, "--alpha", 0, 4, 8, "--area", 5, "--fixed-wake")
+    cl = [r["coefficients"]["CL"] for r in out["rows"]]
+    assert 0 < cl[0] < cl[1] < cl[2]  # cambered: lifts at zero incidence
+    assert cl[2] - cl[1] == pytest.approx(cl[1] - cl[0], rel=0.05)  # linear in alpha
+
+
+def test_info_and_errors(wing, capsys):
+    out = run(capsys, "info", wing)
+    assert out["faces"] > 0 and out["repair"]["boundary_edges"] == 0
+    assert cli.main(["solve", "nowhere.stl"]) == 1
+    assert "error" in json.loads(capsys.readouterr().err)
+
+
+def test_mcp_tools(wing):
+    mcp_server = pytest.importorskip("potflow.mcp_server")
+    pytest.importorskip("mcp")
+    server = mcp_server.build()
+
+    async def call():
+        tools = {t.name for t in await server.list_tools()}
+        assert {"mesh_info", "solve_flow", "sweep_angles"} <= tools
+        return await server.call_tool("solve_flow", {"mesh_path": str(wing), "alpha_deg": 4.0,
+                                                     "reference_area": 5.0})
+
+    result = asyncio.run(call())
+    # mcp 2 returns a CallToolResult; mcp 1 content blocks, possibly with structured output.
+    if hasattr(result, "content"):
+        blocks = result.content
+    else:
+        blocks = result[0] if isinstance(result, tuple) else result
+    payload = json.loads(blocks[0].text)
+    assert payload["coefficients"]["CL"] > 0.2
