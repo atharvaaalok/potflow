@@ -1,11 +1,11 @@
 // Throughput of one backend's operators: panel-panel interactions per second for one pass.
-// Usage: operator_throughput [backend=cpu|reference] [subdivisions ...]
+// Usage: operator_throughput [backend=cpu|metal|reference] [subdivisions ...]
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "core/backend.hpp"
@@ -27,7 +27,7 @@ double best_of(int reps, F&& f) {
 }
 
 int main(int argc, char** argv) {
-    const bool reference = argc > 1 && std::strcmp(argv[1], "reference") == 0;
+    const std::string which = argc > 1 ? argv[1] : "cpu";
     std::vector<int> levels;
     for (int i = 2; i < argc; ++i) {
         levels.push_back(std::atoi(argv[i]));
@@ -41,8 +41,20 @@ int main(int argc, char** argv) {
         const detail::Geometry g = detail::build_geometry(mesh, false, {});
         const std::size_t n = g.body.count();
         auto t0 = Clock::now();
-        std::unique_ptr<detail::Backend> b =
-            reference ? detail::make_reference_backend(g) : detail::make_cpu_backend(g, {});
+        std::unique_ptr<detail::Backend> b;
+        if (which == "reference") {
+            b = detail::make_reference_backend(g);
+        } else if (which == "metal") {
+#if defined(POTFLOW_HAVE_METAL)
+            b = detail::make_metal_backend(g, {});
+#endif
+        } else {
+            b = detail::make_cpu_backend(g, {});
+        }
+        if (!b) {
+            std::printf("backend %s unavailable\n", which.c_str());
+            return 1;
+        }
         const double setup = std::chrono::duration<double>(Clock::now() - t0).count();
         std::printf("%s n=%zu setup %.3f s\n", b->name().c_str(), n, setup);
         for (int k : {1, 6}) {

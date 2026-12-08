@@ -1,10 +1,11 @@
 // Compares a fast backend with the double-precision reference on reference shapes, and times both.
-// Usage: compare_backends [far_field ...]
+// Usage: compare_backends [cpu|metal] [far_field ...]
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <numbers>
+#include <string>
 #include <vector>
 
 #include "potflow/shapes.hpp"
@@ -20,8 +21,16 @@ struct Case {
 };
 
 int main(int argc, char** argv) {
+    int first = 1;
+    Backend fast = Backend::Cpu;
+    if (argc > 1 && std::string(argv[1]) == "metal") {
+        fast = Backend::Metal;
+        first = 2;
+    } else if (argc > 1 && std::string(argv[1]) == "cpu") {
+        first = 2;
+    }
     std::vector<double> ratios;
-    for (int i = 1; i < argc; ++i) {
+    for (int i = first; i < argc; ++i) {
         ratios.push_back(std::atof(argv[i]));
     }
     if (ratios.empty()) {
@@ -51,7 +60,7 @@ int main(int argc, char** argv) {
         }
         for (double ratio : ratios) {
             SolverOptions o;
-            o.backend = Backend::Cpu;
+            o.backend = fast;
             o.far_field = ratio;
             Solver s(c.mesh, o);
             t0 = Clock::now();
