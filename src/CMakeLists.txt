@@ -1,8 +1,10 @@
 add_library(potflow_core STATIC
+    core/geometry.cpp
     core/gmres.cpp
     core/mesh_io.cpp
     core/mesh_repair.cpp
     core/parallel.cpp
+    core/reference_backend.cpp
     core/shapes.cpp
 )
 add_library(potflow::core ALIAS potflow_core)
