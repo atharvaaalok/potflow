@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "core/backend.hpp"
@@ -105,6 +106,24 @@ TEST_CASE("cpu backend matches the reference operators") {
         compare(g, *ref, *cpu, 2e-3);
     }
 }
+
+#if defined(POTFLOW_HAVE_METAL)
+TEST_CASE("metal backend matches the reference operators") {
+    const detail::Geometry g = wing_geometry();
+    auto ref = detail::make_reference_backend(g);
+    std::string why;
+    detail::BackendOptions exact;
+    exact.far_field_ratio = 1e9;
+    auto gpu = detail::make_metal_backend(g, exact, &why);
+    if (!gpu) {
+        MESSAGE("skipped: " << why);
+        return;
+    }
+    MESSAGE(gpu->name());
+    compare(g, *ref, *gpu, 2e-5);
+    compare(g, *ref, *detail::make_metal_backend(g, {}), 2e-3);
+}
+#endif
 
 TEST_CASE("cpu backend solves like the reference") {
     SolverOptions ro;

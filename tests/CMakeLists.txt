@@ -14,4 +14,7 @@ add_executable(potflow_tests
 )
 target_link_libraries(potflow_tests PRIVATE potflow::core doctest::doctest potflow_warnings)
 target_include_directories(potflow_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+if(POTFLOW_METAL)
+    target_compile_definitions(potflow_tests PRIVATE POTFLOW_HAVE_METAL=1)
+endif()
 add_test(NAME potflow_tests COMMAND potflow_tests)

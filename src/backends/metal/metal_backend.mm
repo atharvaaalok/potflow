@@ -1,0 +1,254 @@
+// The Metal backend: the shared kernels on Apple GPUs, in unified memory (no copies).
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "backends/panel_data.hpp"
+#include "core/backend.hpp"
+
+namespace potflow::detail {
+namespace {
+
+// The kernel source: the shared headers and kernels.metal, embedded at build time.
+const char kSource[] =
+#include "metal_source.inc"
+    ;
+
+constexpr int kMaxK = 6;
+
+struct Params {
+    std::uint32_t n, npad, strips, m;
+    float dir[3];
+};
+
+// The device and compiled pipelines, made once per process: compiling takes a few hundred ms.
+struct Device {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> apply[kMaxK + 1] = {};
+    id<MTLComputePipelineState> source[kMaxK + 1] = {};
+    id<MTLComputePipelineState> velocity = nil;
+    std::string error;
+
+    Device() {
+        @autoreleasepool {
+            device = MTLCreateSystemDefaultDevice();
+            if (device == nil) {
+                error = "no Metal device";
+                return;
+            }
+            queue = [device newCommandQueue];
+            MTLCompileOptions* opts = [MTLCompileOptions new];
+            // The kernels' accuracy depends on IEEE float semantics (float-float sums,
+            // cancellation-free rewrites).
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeSafe;
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+            }
+            NSError* err = nil;
+            id<MTLLibrary> lib = [device newLibraryWithSource:@(kSource) options:opts error:&err];
+            if (lib == nil) {
+                error = std::string("Metal kernels failed to compile: ") +
+                        err.localizedDescription.UTF8String;
+                return;
+            }
+            for (int k = 1; k <= kMaxK; ++k) {
+                apply[k] = pipeline(lib, @"pf_apply", static_cast<std::uint32_t>(k));
+                source[k] = pipeline(lib, @"pf_source", static_cast<std::uint32_t>(k));
+            }
+            velocity = pipeline(lib, @"pf_velocity", 1);
+        }
+    }
+
+    id<MTLComputePipelineState> pipeline(id<MTLLibrary> lib, NSString* name, std::uint32_t k) {
+        MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&k type:MTLDataTypeUInt atIndex:0];
+        NSError* err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:cv error:&err];
+        if (fn == nil) {
+            error = err.localizedDescription.UTF8String;
+            return nil;
+        }
+        id<MTLComputePipelineState> ps = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (ps == nil) {
+            error = err.localizedDescription.UTF8String;
+        }
+        return ps;
+    }
+
+    [[nodiscard]] bool ok() const { return error.empty(); }
+
+    static Device& get() {
+        static Device d;
+        return d;
+    }
+};
+
+class MetalBackend final : public Backend {
+public:
+    MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
+        : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, 1)) {
+        panels_ = buffer(d_.panels.data(), d_.panels.size() * sizeof(PanelRecord));
+        tx_ = buffer(d_.tx.data(), d_.npad * sizeof(float));
+        ty_ = buffer(d_.ty.data(), d_.npad * sizeof(float));
+        tz_ = buffer(d_.tz.data(), d_.npad * sizeof(float));
+        strips_ = buffer(d_.strips.data(),
+                         std::max<std::size_t>(1, d_.strips.size()) * sizeof(StripRecord));
+        params_.n = static_cast<std::uint32_t>(d_.n);
+        params_.npad = static_cast<std::uint32_t>(d_.npad);
+        params_.strips = static_cast<std::uint32_t>(d_.strips.size());
+        params_.m = 0;
+        std::memcpy(params_.dir, d_.dir, sizeof(params_.dir));
+    }
+
+    [[nodiscard]] std::string name() const override {
+        return std::string("metal-") + dev_.device.name.UTF8String;
+    }
+
+    void apply(const double* mu, double* y, int k) override {
+        for (int done = 0; done < k; done += kMaxK) {
+            const int kk = std::min(kMaxK, k - done);
+            const auto off = static_cast<std::size_t>(done) * d_.n;
+            float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
+            gather_sorted(d_, mu + off, kk, s);
+            float* sw = floats(sw_, static_cast<std::size_t>(kk) * d_.strips.size() + 1);
+            strip_strengths(d_, s, kk, sw);
+            ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+            run(dev_.apply[kk], d_.npad, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
+            scatter(kk, y + off);
+        }
+    }
+
+    void source(const double* sigma, double* b, int k) override {
+        for (int done = 0; done < k; done += kMaxK) {
+            const int kk = std::min(kMaxK, k - done);
+            const auto off = static_cast<std::size_t>(done) * d_.n;
+            gather_sorted(d_, sigma + off, kk, floats(s_, static_cast<std::size_t>(kk) * d_.n));
+            ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+            run(dev_.source[kk], d_.npad, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
+            scatter(kk, b + off);
+        }
+    }
+
+    void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
+                  Vec3d* grad) override {
+        if (m == 0) {
+            return;
+        }
+        float* p = floats(points_, 3 * m);
+        for (std::size_t i = 0; i < m; ++i) {
+            p[3 * i] = static_cast<float>(points[i].x);
+            p[3 * i + 1] = static_cast<float>(points[i].y);
+            p[3 * i + 2] = static_cast<float>(points[i].z);
+        }
+        float* s = floats(s_, d_.n);
+        gather_sorted(d_, mu, 1, s);
+        strip_strengths(d_, s, 1, floats(sw_, d_.strips.size() + 1));
+        gather_sorted(d_, sigma, 1, floats(sigma_, d_.n));
+        ensure(out_, 3 * m * 2 * sizeof(float));
+        params_.m = static_cast<std::uint32_t>(m);
+        run(dev_.velocity, m, {panels_, points_, s_, sigma_, sw_, strips_, nil, out_});
+        const auto* o = static_cast<const float*>(out_.contents);
+        for (std::size_t i = 0; i < m; ++i) {
+            const float* q = o + 6 * i;
+            grad[i] = {double(q[0]) + double(q[1]), double(q[2]) + double(q[3]),
+                       double(q[4]) + double(q[5])};
+        }
+    }
+
+private:
+    id<MTLBuffer> buffer(const void* data, std::size_t bytes) {
+        id<MTLBuffer> b = [dev_.device newBufferWithLength:std::max<std::size_t>(bytes, 16)
+                                                   options:MTLResourceStorageModeShared];
+        if (b == nil) {
+            throw std::runtime_error("potflow: out of GPU memory");
+        }
+        if (data != nullptr && bytes > 0) {
+            std::memcpy(b.contents, data, bytes);
+        }
+        return b;
+    }
+
+    // Grows a shared buffer to at least `bytes`.
+    void ensure(id<MTLBuffer> __strong& b, std::size_t bytes) {
+        if (b == nil || b.length < bytes) {
+            b = buffer(nullptr, bytes);
+        }
+    }
+    float* floats(id<MTLBuffer> __strong& b, std::size_t count) {
+        ensure(b, count * sizeof(float));
+        return static_cast<float*>(b.contents);
+    }
+
+    // Encodes one kernel over `threads` threads with buffers at indices 0..7 and the parameters at
+    // 8, and waits for it.
+    void run(id<MTLComputePipelineState> ps, std::size_t threads,
+             std::initializer_list<id<MTLBuffer>> buffers) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:ps];
+            NSUInteger index = 0;
+            for (id<MTLBuffer> b : buffers) {
+                if (b != nil) {
+                    [enc setBuffer:b offset:0 atIndex:index];
+                }
+                ++index;
+            }
+            [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
+            const NSUInteger group = std::min<NSUInteger>(256, ps.maxTotalThreadsPerThreadgroup);
+            [enc dispatchThreads:MTLSizeMake(threads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                throw std::runtime_error(std::string("potflow: Metal kernel failed: ") +
+                                         cb.error.localizedDescription.UTF8String);
+            }
+        }
+    }
+
+    // y (k x n, original order) <- the float-float results (k x npad, sorted).
+    void scatter(int k, double* y) const {
+        const auto* o = static_cast<const float*>(out_.contents);
+        for (int c = 0; c < k; ++c) {
+            const std::size_t off = static_cast<std::size_t>(c) * d_.n;
+            const std::size_t pad = static_cast<std::size_t>(c) * d_.npad;
+            for (std::size_t s = 0; s < d_.n; ++s) {
+                const float* q = o + 2 * (pad + s);
+                y[off + d_.order[s]] = double(q[0]) + double(q[1]);
+            }
+        }
+    }
+
+    Device& dev_;
+    PanelData d_;
+    Params params_{};
+    id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, strips_ = nil;
+    id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;
+};
+
+} // namespace
+
+std::unique_ptr<Backend> make_metal_backend(const Geometry& geometry, const BackendOptions& options,
+                                            std::string* why_not) {
+    Device& dev = Device::get(); // initialised once, thread-safely
+    if (!dev.ok()) {
+        if (why_not != nullptr) {
+            *why_not = dev.error;
+        }
+        return nullptr;
+    }
+    return std::make_unique<MetalBackend>(geometry, options, dev);
+}
+
+} // namespace potflow::detail

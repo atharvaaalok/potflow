@@ -38,3 +38,28 @@ target_include_directories(potflow_core
 target_compile_features(potflow_core PUBLIC cxx_std_20)
 find_package(Threads REQUIRED)
 target_link_libraries(potflow_core PRIVATE potflow_warnings potflow_fast PUBLIC Threads::Threads)
+
+# The Metal backend: kernels compiled at run time from the shared headers.
+if(POTFLOW_METAL)
+    enable_language(OBJCXX)
+    set(metal_inputs
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/prelude.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/vec.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/fastmath.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/panel.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/kernels.metal)
+    set(metal_source ${CMAKE_CURRENT_BINARY_DIR}/generated/metal_source.inc)
+    string(REPLACE ";" "|" metal_inputs_arg "${metal_inputs}")
+    add_custom_command(OUTPUT ${metal_source}
+        COMMAND ${CMAKE_COMMAND} -DOUTPUT=${metal_source} -DINPUTS=${metal_inputs_arg}
+                -P ${PROJECT_SOURCE_DIR}/cmake/EmbedSources.cmake
+        DEPENDS ${metal_inputs} ${PROJECT_SOURCE_DIR}/cmake/EmbedSources.cmake
+        COMMENT "Embedding the Metal kernels"
+        VERBATIM)
+    target_sources(potflow_core PRIVATE backends/metal/metal_backend.mm ${metal_source})
+    set_source_files_properties(backends/metal/metal_backend.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc"
+        INCLUDE_DIRECTORIES ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    target_compile_definitions(potflow_core PRIVATE POTFLOW_HAVE_METAL=1)
+    target_link_libraries(potflow_core PUBLIC "-framework Metal" "-framework Foundation")
+endif()

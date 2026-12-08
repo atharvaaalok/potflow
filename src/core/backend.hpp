@@ -41,4 +41,9 @@ std::unique_ptr<Backend> make_reference_backend(const Geometry& geometry);
 // Float SIMD kernels on all cores, evaluated on the fly (no matrix is stored).
 std::unique_ptr<Backend> make_cpu_backend(const Geometry& geometry, const BackendOptions& options);
 
+// Float kernels on the Apple GPU, evaluated on the fly. Null when there is no usable GPU (the
+// reason in *why_not) or the library was built without Metal (POTFLOW_HAVE_METAL undefined).
+std::unique_ptr<Backend> make_metal_backend(const Geometry& geometry, const BackendOptions& options,
+                                            std::string* why_not = nullptr);
+
 }  // namespace potflow::detail

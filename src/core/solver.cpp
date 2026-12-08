@@ -37,13 +37,31 @@ struct Solver::Impl {
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
         detail::BackendOptions bo;
         bo.far_field_ratio = options.far_field;
+        backend.reset();
         switch (options.backend) {
         case Backend::Reference:
             backend = detail::make_reference_backend(geo);
             break;
-        case Backend::Auto:
         case Backend::Cpu:
             backend = detail::make_cpu_backend(geo, bo);
+            break;
+        case Backend::Metal: {
+            std::string why = "this build has no Metal backend";
+#if defined(POTFLOW_HAVE_METAL)
+            backend = detail::make_metal_backend(geo, bo, &why);
+#endif
+            if (!backend) {
+                throw std::runtime_error("potflow: Metal backend unavailable: " + why);
+            }
+            break;
+        }
+        case Backend::Auto:
+#if defined(POTFLOW_HAVE_METAL)
+            backend = detail::make_metal_backend(geo, bo);
+#endif
+            if (!backend) {
+                backend = detail::make_cpu_backend(geo, bo);
+            }
             break;
         default:
             throw std::runtime_error("potflow: this backend is not available in this build");
