@@ -1,5 +1,6 @@
 add_library(potflow_core STATIC
     backends/cpu/cpu_backend.cpp
+    backends/panel_data.cpp
     core/geometry.cpp
     core/gmres.cpp
     core/kdtree.cpp
