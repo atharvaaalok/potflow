@@ -1,0 +1,26 @@
+# Build output
+/build*/
+/out/
+/dist/
+*.metallib
+*.air
+*.dSYM/
+compile_commands.json
+.cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+_skbuild/
+
+# Benchmark and test results that are not committed
+/bench/results/local/
+
+# Editors and OS
+.DS_Store
+*.swp
+.vscode/
+.idea/
