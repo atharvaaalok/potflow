@@ -6,6 +6,7 @@ add_library(potflow_core STATIC
     core/parallel.cpp
     core/reference_backend.cpp
     core/shapes.cpp
+    core/solver.cpp
 )
 add_library(potflow::core ALIAS potflow_core)
 target_include_directories(potflow_core

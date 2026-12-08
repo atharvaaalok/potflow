@@ -15,4 +15,10 @@ namespace potflow::shapes {
 // Axis-aligned box centred on the origin, each face split into n x n squares of two triangles.
 [[nodiscard]] TriMesh box(double lx, double ly, double lz, int n);
 
+// Rectangular wing with a NACA 4-digit section (e.g. "0012", "2412") and a sharp, closed trailing
+// edge: chord along +x from the leading edge at x = 0, span along y centred on 0, z up. `chordwise`
+// panels on each surface (cosine-spaced) and `spanwise` panels across the span; flat tip caps.
+[[nodiscard]] TriMesh naca_wing(const char* naca, double chord, double span, int chordwise,
+                                int spanwise);
+
 }  // namespace potflow::shapes

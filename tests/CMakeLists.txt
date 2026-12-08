@@ -7,6 +7,7 @@ FetchContent_MakeAvailable(doctest)
 add_executable(potflow_tests
     main.cpp
     test_kernels.cpp
+    test_solver.cpp
     test_mesh.cpp
 )
 target_link_libraries(potflow_tests PRIVATE potflow::core doctest::doctest potflow_warnings)

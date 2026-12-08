@@ -1,0 +1,100 @@
+// The potential-flow solver.
+#pragma once
+
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "potflow/mesh.hpp"
+
+namespace potflow {
+
+enum class Backend {
+    Auto,       // the fastest available: CUDA, then Metal, then CPU
+    Cpu,        // SIMD and threads
+    Metal,      // Apple GPUs
+    Cuda,       // NVIDIA GPUs
+    Reference,  // dense double-precision matrices: exact and slow, for checking the others
+};
+
+struct SolverOptions {
+    Backend backend = Backend::Auto;
+
+    // Lifting flow: shed a wake from every sharp trailing edge (Kutta condition). Off, the flow
+    // has no circulation (no lift), which suits bluff bodies such as cars, buildings and boxes.
+    bool wakes = true;
+    // An edge sheds a wake when the angle between its two faces' normals is at least this, it is
+    // convex, and both faces lie upstream of it. Wing trailing edges are about 150-180 degrees;
+    // box edges are 90.
+    double trailing_edge_angle = 135.0;
+    // Wake direction. Unset: along each freestream (re-solving when it changes direction).
+    // Set: fixed, so any number of freestream directions share one solve.
+    std::optional<Vec3d> wake_direction;
+    double wake_length = 0.0;  // 0: 50 body lengths
+
+    // Faces meeting at more than this angle do not share surface-gradient stencils.
+    double feature_angle = 50.0;
+
+    double tolerance = 1e-6;  // relative residual of the linear solve
+    int max_iterations = 500;
+
+    bool repair_mesh = true;  // weld, clean and orient the input before solving
+};
+
+// A flight or wind condition, in the mesh's coordinates and units.
+struct Conditions {
+    Vec3d velocity{1, 0, 0};          // freestream velocity
+    Vec3d rotation{0, 0, 0};          // body angular velocity, rad per unit time
+    Vec3d reference_point{0, 0, 0};   // centre of rotation and of moments
+    double density = 1.225;           // for dimensional forces; Cp does not depend on it
+};
+
+struct Result {
+    std::vector<double> cp;        // pressure coefficient per face
+    std::vector<Vec3d> velocity;   // surface velocity per face
+    std::vector<double> potential; // perturbation potential per face (the doublet strength)
+    Vec3d force{};                 // pressure force on the body
+    Vec3d moment{};                // about the reference point
+    double dynamic_pressure = 0;   // 0.5 * density * |velocity|^2
+    int iterations = 0;            // linear-solver iterations
+    double residual = 0;           // final relative residual
+};
+
+struct Stats {
+    std::size_t panels = 0;
+    std::size_t wake_panels = 0;
+    std::size_t trailing_edges = 0;
+    std::string backend;
+    RepairReport repair;
+};
+
+class Solver {
+public:
+    explicit Solver(TriMesh mesh, SolverOptions options = {});
+    ~Solver();
+    Solver(Solver&&) noexcept;
+    Solver& operator=(Solver&&) noexcept;
+
+    // Solves for one condition.
+    Result solve(const Conditions& conditions);
+
+    // Solves for many conditions, sharing work: with fixed wakes (or none) every condition comes
+    // from at most six solves, one per unit freestream and rotation.
+    std::vector<Result> solve(std::span<const Conditions> conditions);
+
+    // Velocity at points in the flow, for a result of this solver and its conditions.
+    std::vector<Vec3d> velocity_at(std::span<const Vec3d> points, const Conditions& conditions,
+                                   const Result& result);
+
+    // The mesh as solved (after repair), whose faces the per-face results follow.
+    [[nodiscard]] const TriMesh& mesh() const;
+    [[nodiscard]] Stats stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace potflow
