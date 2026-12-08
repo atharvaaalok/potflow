@@ -1,0 +1,58 @@
+// Throughput of one backend's operators: panel-panel interactions per second for one pass.
+// Usage: operator_throughput [backend=cpu|reference] [subdivisions ...]
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "core/backend.hpp"
+#include "core/parallel.hpp"
+#include "potflow/shapes.hpp"
+
+using namespace potflow;
+using Clock = std::chrono::steady_clock;
+
+template <class F>
+double best_of(int reps, F&& f) {
+    double best = 1e300;
+    for (int r = 0; r < reps; ++r) {
+        const auto t0 = Clock::now();
+        f();
+        best = std::min(best, std::chrono::duration<double>(Clock::now() - t0).count());
+    }
+    return best;
+}
+
+int main(int argc, char** argv) {
+    const bool reference = argc > 1 && std::strcmp(argv[1], "reference") == 0;
+    std::vector<int> levels;
+    for (int i = 2; i < argc; ++i) {
+        levels.push_back(std::atoi(argv[i]));
+    }
+    if (levels.empty()) {
+        levels = {4, 5, 6};
+    }
+    std::printf("threads %d\n", detail::num_threads());
+    for (int level : levels) {
+        const TriMesh mesh = shapes::sphere(1, level);
+        const detail::Geometry g = detail::build_geometry(mesh, false, {});
+        const std::size_t n = g.body.count();
+        auto t0 = Clock::now();
+        std::unique_ptr<detail::Backend> b =
+            reference ? detail::make_reference_backend(g) : detail::make_cpu_backend(g, {});
+        const double setup = std::chrono::duration<double>(Clock::now() - t0).count();
+        std::printf("%s n=%zu setup %.3f s\n", b->name().c_str(), n, setup);
+        for (int k : {1, 6}) {
+            std::vector<double> x(n * k, 1.0), y(n * k);
+            const double pairs = double(n) * double(n);
+            const double ta = best_of(5, [&] { b->apply(x.data(), y.data(), k); });
+            const double ts = best_of(5, [&] { b->source(x.data(), y.data(), k); });
+            std::printf(
+                "  k=%d apply %8.2f ms (%6.1f G pairs/s)  source %8.2f ms (%6.1f G pairs/s)\n", k,
+                ta * 1e3, pairs / ta * 1e-9, ts * 1e3, pairs / ts * 1e-9);
+        }
+    }
+}
