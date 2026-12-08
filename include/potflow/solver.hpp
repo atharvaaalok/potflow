@@ -12,7 +12,7 @@
 namespace potflow {
 
 enum class Backend {
-    Auto,       // the fastest available: CUDA, then Metal, then CPU
+    Auto,       // the fastest for the problem: a GPU from a few thousand panels, else the CPU
     Cpu,        // SIMD and threads
     Metal,      // Apple GPUs
     Cuda,       // NVIDIA GPUs

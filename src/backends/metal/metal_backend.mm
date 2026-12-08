@@ -19,6 +19,7 @@ const char kSource[] =
     ;
 
 constexpr int kMaxK = 6;
+constexpr std::size_t kGroup = 256; // threads per thread group, as in kernels.metal
 
 struct Params {
     std::uint32_t n, npad, strips, m;
@@ -95,7 +96,12 @@ struct Device {
 class MetalBackend final : public Backend {
 public:
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
-        : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, 1)) {
+        : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)) {
+        // Small problems split each target's panel sum over several thread groups, so that the
+        // GPU has enough threads in flight.
+        const std::size_t want = 64 * 1024;
+        splits_ =
+            std::clamp<std::size_t>(want / d_.npad, 1, std::max<std::size_t>(1, d_.n / kGroup));
         panels_ = buffer(d_.panels.data(), d_.panels.size() * sizeof(PanelRecord));
         tx_ = buffer(d_.tx.data(), d_.npad * sizeof(float));
         ty_ = buffer(d_.ty.data(), d_.npad * sizeof(float));
@@ -121,8 +127,8 @@ public:
             gather_sorted(d_, mu + off, kk, s);
             float* sw = floats(sw_, static_cast<std::size_t>(kk) * d_.strips.size() + 1);
             strip_strengths(d_, s, kk, sw);
-            ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-            run(dev_.apply[kk], d_.npad, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
+            ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+            run(dev_.apply[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
             scatter(kk, y + off);
         }
     }
@@ -132,8 +138,8 @@ public:
             const int kk = std::min(kMaxK, k - done);
             const auto off = static_cast<std::size_t>(done) * d_.n;
             gather_sorted(d_, sigma + off, kk, floats(s_, static_cast<std::size_t>(kk) * d_.n));
-            ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-            run(dev_.source[kk], d_.npad, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
+            ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+            run(dev_.source[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
             scatter(kk, b + off);
         }
     }
@@ -155,7 +161,7 @@ public:
         gather_sorted(d_, sigma, 1, floats(sigma_, d_.n));
         ensure(out_, 3 * m * 2 * sizeof(float));
         params_.m = static_cast<std::uint32_t>(m);
-        run(dev_.velocity, m, {panels_, points_, s_, sigma_, sw_, strips_, nil, out_});
+        run(dev_.velocity, m, 1, {panels_, points_, s_, sigma_, sw_, strips_, nil, out_});
         const auto* o = static_cast<const float*>(out_.contents);
         for (std::size_t i = 0; i < m; ++i) {
             const float* q = o + 6 * i;
@@ -188,9 +194,9 @@ private:
         return static_cast<float*>(b.contents);
     }
 
-    // Encodes one kernel over `threads` threads with buffers at indices 0..7 and the parameters at
-    // 8, and waits for it.
-    void run(id<MTLComputePipelineState> ps, std::size_t threads,
+    // Encodes one kernel over threads x splits threads with buffers at indices 0..7 and the
+    // parameters at 8, and waits for it.
+    void run(id<MTLComputePipelineState> ps, std::size_t threads, std::size_t splits,
              std::initializer_list<id<MTLBuffer>> buffers) {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
@@ -204,9 +210,8 @@ private:
                 ++index;
             }
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
-            const NSUInteger group = std::min<NSUInteger>(256, ps.maxTotalThreadsPerThreadgroup);
-            [enc dispatchThreads:MTLSizeMake(threads, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+            [enc dispatchThreads:MTLSizeMake(threads, splits, 1)
+                threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -217,21 +222,27 @@ private:
         }
     }
 
-    // y (k x n, original order) <- the float-float results (k x npad, sorted).
+    // y (k x n, original order) <- the sums over splits of the float-float results
+    // (splits x k x npad, sorted).
     void scatter(int k, double* y) const {
         const auto* o = static_cast<const float*>(out_.contents);
-        for (int c = 0; c < k; ++c) {
-            const std::size_t off = static_cast<std::size_t>(c) * d_.n;
-            const std::size_t pad = static_cast<std::size_t>(c) * d_.npad;
+        const auto kk = static_cast<std::size_t>(k);
+        for (std::size_t c = 0; c < kk; ++c) {
+            double* yc = y + c * d_.n;
             for (std::size_t s = 0; s < d_.n; ++s) {
-                const float* q = o + 2 * (pad + s);
-                y[off + d_.order[s]] = double(q[0]) + double(q[1]);
+                double sum = 0;
+                for (std::size_t p = 0; p < splits_; ++p) {
+                    const float* q = o + 2 * ((p * kk + c) * d_.npad + s);
+                    sum += double(q[0]) + double(q[1]);
+                }
+                yc[d_.order[s]] = sum;
             }
         }
     }
 
     Device& dev_;
     PanelData d_;
+    std::size_t splits_ = 1;
     Params params_{};
     id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, strips_ = nil;
     id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;

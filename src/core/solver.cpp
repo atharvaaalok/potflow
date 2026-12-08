@@ -18,6 +18,8 @@ constexpr double kInv4Pi = 0.25 / std::numbers::pi;
 
 }  // namespace
 
+constexpr std::size_t kGpuMinPanels = 5000;
+
 struct Solver::Impl {
     TriMesh mesh;
     SolverOptions options;
@@ -57,7 +59,11 @@ struct Solver::Impl {
         }
         case Backend::Auto:
 #if defined(POTFLOW_HAVE_METAL)
-            backend = detail::make_metal_backend(geo, bo);
+            // Below a few thousand panels launch latency outweighs the GPU's throughput (M4 Max:
+            // even at 5k panels, 2.5-4.5x faster at 13k-33k).
+            if (geo.body.count() >= kGpuMinPanels) {
+                backend = detail::make_metal_backend(geo, bo);
+            }
 #endif
             if (!backend) {
                 backend = detail::make_cpu_backend(geo, bo);

@@ -15,8 +15,12 @@
 using namespace potflow;
 using Clock = std::chrono::steady_clock;
 
+// Best time of `reps` runs after three warm-up runs (GPU clocks ramp up, caches fill).
 template <class F>
 double best_of(int reps, F&& f) {
+    for (int r = 0; r < 3; ++r) {
+        f();
+    }
     double best = 1e300;
     for (int r = 0; r < reps; ++r) {
         const auto t0 = Clock::now();
@@ -60,8 +64,8 @@ int main(int argc, char** argv) {
         for (int k : {1, 6}) {
             std::vector<double> x(n * k, 1.0), y(n * k);
             const double pairs = double(n) * double(n);
-            const double ta = best_of(5, [&] { b->apply(x.data(), y.data(), k); });
-            const double ts = best_of(5, [&] { b->source(x.data(), y.data(), k); });
+            const double ta = best_of(10, [&] { b->apply(x.data(), y.data(), k); });
+            const double ts = best_of(10, [&] { b->source(x.data(), y.data(), k); });
             std::printf(
                 "  k=%d apply %8.2f ms (%6.1f G pairs/s)  source %8.2f ms (%6.1f G pairs/s)\n", k,
                 ta * 1e3, pairs / ta * 1e-9, ts * 1e3, pairs / ts * 1e-9);
