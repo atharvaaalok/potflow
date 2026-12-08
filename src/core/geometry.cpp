@@ -83,7 +83,7 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
     if (wakes) {
         const Vec3d d = normalized(options.direction);
         const double cos_te = std::cos(options.min_angle_deg * std::numbers::pi / 180);
-        const double wake_len = options.length > 0 ? options.length : 50.0 * g.length;
+        g.wake.direction = d;
         for (std::uint32_t f1 = 0; f1 < mesh.num_faces(); ++f1) {
             for (std::uint32_t k = 0; k < 3; ++k) {
                 const std::uint32_t f2 = nb[f1][k];
@@ -111,13 +111,10 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
                     continue;
                 }
                 // f1 walks a -> b; the wake continues f1's surface, so it walks b -> a.
-                const Vec3d a2 = a + d * wake_len, b2 = b + d * wake_len;
-                g.wake.panels.add(b, a, a2);
-                g.wake.panels.add(b, a2, b2);
-                for (int i = 0; i < 2; ++i) {
-                    g.wake.upper.push_back(f1);
-                    g.wake.lower.push_back(f2);
-                }
+                g.wake.a.push_back(b);
+                g.wake.b.push_back(a);
+                g.wake.upper.push_back(f1);
+                g.wake.lower.push_back(f2);
                 g.wake.edges.push_back({ia, ib});
                 barrier[f1][k] = true;
                 for (std::uint32_t k2 = 0; k2 < 3; ++k2) {

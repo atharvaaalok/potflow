@@ -30,12 +30,11 @@ public:
                 srow[j] = k.source;
             }
             arow[i] = -2 * std::numbers::pi;  // the panel itself, seen from inside
-            const PanelSet& w = g.wake.panels;
+            const Wake& w = g.wake;
             for (std::size_t j = 0; j < w.count(); ++j) {
-                const double om = pf::solid_angle(p, v(w.v0[j]), v(w.v1[j]), v(w.v2[j]),
-                                                  v(w.area[j]));
-                arow[g.wake.upper[j]] += om;
-                arow[g.wake.lower[j]] -= om;
+                const double om = pf::solid_angle_strip(p, v(w.a[j]), v(w.b[j]), v(w.direction));
+                arow[w.upper[j]] += om;
+                arow[w.lower[j]] -= om;
             }
         });
     }
@@ -48,7 +47,7 @@ public:
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
                   Vec3d* grad) override {
         const PanelSet& b = g_.body;
-        const PanelSet& w = g_.wake.panels;
+        const Wake& w = g_.wake;
         parallel_for(m, [&](std::size_t i) {
             const pf::V3<double> p = v(points[i]);
             pf::V3<double> sum = pf::make_v3(0.0, 0.0, 0.0);
@@ -59,8 +58,8 @@ public:
                 sum = sum + go * mu[j] - k.source_grad * sigma[j];
             }
             for (std::size_t j = 0; j < w.count(); ++j) {
-                const double mw = mu[g_.wake.upper[j]] - mu[g_.wake.lower[j]];
-                sum = sum + pf::solid_angle_grad(p, v(w.v0[j]), v(w.v1[j]), v(w.v2[j])) * mw;
+                const double mw = mu[w.upper[j]] - mu[w.lower[j]];
+                sum = sum + pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]), v(w.direction)) * mw;
             }
             grad[i] = v(sum);
         });

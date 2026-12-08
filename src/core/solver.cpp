@@ -31,7 +31,6 @@ struct Solver::Impl {
         detail::WakeOptions w;
         w.direction = dir;
         w.min_angle_deg = options.trailing_edge_angle;
-        w.length = options.wake_length;
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
         switch (options.backend) {
         case Backend::Auto:
@@ -243,7 +242,7 @@ Stats Solver::stats() const {
     s.panels = impl_->mesh.num_faces();
     s.repair = impl_->repair;
     if (impl_->built) {
-        s.wake_panels = impl_->geo.wake.panels.count();
+        s.wake_strips = impl_->geo.wake.count();
         s.trailing_edges = impl_->geo.wake.edges.size();
         s.backend = impl_->backend->name();
     }

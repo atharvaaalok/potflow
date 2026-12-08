@@ -113,6 +113,39 @@ PF_FN V3<T> solid_angle_grad(V3<T> p, V3<T> v0, V3<T> v1, V3<T> v2) {
     return make_v3(T(0.0f) - s.x, T(0.0f) - s.y, T(0.0f) - s.z);
 }
 
+// Solid angle of the semi-infinite strip with edge a -> b streaming to infinity along the unit
+// vector e (a, b, infinity counter-clockwise about its normal). The two far vertices project to e
+// on the unit sphere, so the strip subtends the spherical triangle (a^, b^, e).
+template <class T>
+PF_FN T solid_angle_strip(V3<T> p, V3<T> a, V3<T> b, V3<T> e) {
+    const V3<T> da = a - p, db = b - p;
+    const V3<T> ua = da * pf_rsqrt(dot(da, da)), ub = db * pf_rsqrt(dot(db, db));
+    const T num = T(0.0f) - dot(ua, cross(ub, e));
+    const T den = T(1.0f) + dot(ua, ub) + dot(ua, e) + dot(ub, e);
+    return T(2.0f) * pf_atan2(num, den);
+}
+
+// Biot-Savart velocity (without 1/(4 pi)) of a unit vortex from x0 to infinity along e, with
+// d = x0 - p: (e x r) / (|r| (|r| - e.r)), r = -d.
+template <class T>
+PF_FN V3<T> semi_infinite_line(V3<T> d, T rd, V3<T> e) {
+    const V3<T> exr = cross(d, e);  // e x r with r = -d
+    const T er = T(0.0f) - dot(e, d);
+    // |r| - e.r cancels downstream of x0; there use |e x r|^2 / (|r| + e.r).
+    const T gap = pf_select(er > T(0.0f), pf_div(dot(exr, exr), rd + er), rd - er);
+    return exr * pf_div(T(1.0f), pf_max(rd * gap, T(1e-37f)));
+}
+
+// Gradient of solid_angle_strip at p.
+template <class T>
+PF_FN V3<T> solid_angle_strip_grad(V3<T> p, V3<T> a, V3<T> b, V3<T> e) {
+    const V3<T> da = a - p, db = b - p;
+    const T ra = pf_sqrt(dot(da, da)), rb = pf_sqrt(dot(db, db));
+    const V3<T> s = ring_segment(da, db, ra, rb) + semi_infinite_line(db, rb, e) -
+                    semi_infinite_line(da, ra, e);
+    return make_v3(T(0.0f) - s.x, T(0.0f) - s.y, T(0.0f) - s.z);
+}
+
 // Far-field forms: the panel as a point doublet and a point source at its centroid c, accurate to
 // O((size/distance)^2) relative.
 template <class T>

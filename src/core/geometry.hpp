@@ -21,18 +21,22 @@ struct PanelSet {
     void add(const Vec3d& a, const Vec3d& b, const Vec3d& c);
 };
 
-// Wake panels shed from trailing edges. Each carries the Kutta condition: its doublet strength is
-// mu[upper] - mu[lower] of the two body panels meeting at its trailing edge.
+// Wakes shed from trailing edges: one semi-infinite strip per trailing edge, from edge a -> b
+// streaming to infinity along `direction`, with (a, b, infinity) counter-clockwise about the strip's
+// normal, which points to the `upper` panel's side. Each strip carries the Kutta condition: its
+// doublet strength is mu[upper] - mu[lower] of the two body panels meeting at its edge.
 struct Wake {
-    PanelSet panels;
-    std::vector<std::uint32_t> upper, lower;  // per wake panel
-    std::vector<std::array<std::uint32_t, 2>> edges;  // trailing edges, as mesh vertex pairs
+    Vec3d direction{1, 0, 0};
+    std::vector<Vec3d> a, b;
+    std::vector<std::uint32_t> upper, lower;
+    std::vector<std::array<std::uint32_t, 2>> edges;  // the trailing edges as mesh vertex pairs
+
+    [[nodiscard]] std::size_t count() const { return a.size(); }
 };
 
 struct WakeOptions {
     Vec3d direction{1, 0, 0};    // unit vector the wake streams along
     double min_angle_deg = 135;  // trailing edge: angle between the two face normals at least this
-    double length = 0;           // wake length; 0 means 50 body lengths
 };
 
 struct Geometry {

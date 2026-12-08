@@ -213,3 +213,28 @@ TEST_CASE("poly_atan2 and poly_log are accurate to a few float ulp") {
     }
     CHECK(worst_log < 4e-7f);
 }
+
+TEST_CASE("semi-infinite wake strip matches a very long panel pair and its gradient") {
+    const V3<double> a = v3<double>(0.2, -0.3, 0.05), b = v3<double>(0.1, 0.6, -0.02);
+    const V3<double> e = v3<double>(0.96, 0.0, 0.28);
+    const double len = 1e5;
+    const V3<double> a2 = a + e * len, b2 = b + e * len;
+    auto area = [](V3<double> p, V3<double> q, V3<double> r) { return pf::cross(q - p, r - p) * 0.5; };
+    const V3<double> pts[] = {v3<double>(0.5, 0.1, 0.4), v3<double>(-0.4, 0.2, -0.1),
+                              v3<double>(3.0, 0.2, 0.9), v3<double>(2.0, -1.0, 0.5)};
+    for (const V3<double>& p : pts) {
+        const double finite = pf::solid_angle(p, a, b, b2, area(a, b, b2)) +
+                              pf::solid_angle(p, a, b2, a2, area(a, b2, a2));
+        CHECK(pf::solid_angle_strip(p, a, b, e) == doctest::Approx(finite).epsilon(1e-6));
+        const double h = 1e-6;
+        const V3<double> g = pf::solid_angle_strip_grad(p, a, b, e);
+        const V3<double> axes[3] = {v3<double>(1, 0, 0), v3<double>(0, 1, 0), v3<double>(0, 0, 1)};
+        const double gv[3] = {g.x, g.y, g.z};
+        for (int i = 0; i < 3; ++i) {
+            const double fd = (pf::solid_angle_strip(p + axes[i] * h, a, b, e) -
+                               pf::solid_angle_strip(p - axes[i] * h, a, b, e)) /
+                              (2 * h);
+            CHECK(gv[i] == doctest::Approx(fd).epsilon(1e-6).scale(1));
+        }
+    }
+}

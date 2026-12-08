@@ -82,7 +82,7 @@ TEST_CASE("sphere: Cp converges to 1 - 9/4 sin^2 and the drag vanishes") {
         CHECK(e.rms < prev);
         prev = e.rms;
         CHECK(std::abs(r.force.x) < 0.02 * r.dynamic_pressure * kPi);
-        CHECK(s.stats().wake_panels == 0);
+        CHECK(s.stats().wake_strips == 0);
     }
     CHECK(prev < 0.02);
 }

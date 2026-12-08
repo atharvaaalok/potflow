@@ -32,7 +32,6 @@ struct SolverOptions {
     // Wake direction. Unset: along each freestream (re-solving when it changes direction).
     // Set: fixed, so any number of freestream directions share one solve.
     std::optional<Vec3d> wake_direction;
-    double wake_length = 0.0;  // 0: 50 body lengths
 
     // Faces meeting at more than this angle do not share surface-gradient stencils.
     double feature_angle = 50.0;
@@ -64,7 +63,7 @@ struct Result {
 
 struct Stats {
     std::size_t panels = 0;
-    std::size_t wake_panels = 0;
+    std::size_t wake_strips = 0;     // one semi-infinite strip per trailing edge
     std::size_t trailing_edges = 0;
     std::string backend;
     RepairReport repair;
