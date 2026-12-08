@@ -68,15 +68,15 @@ struct System {
     double bnorm = 0;
     double residual = 0;
     bool done = false;
-    std::vector<double> V;    // (restart + 1) Krylov vectors of length n
-    std::vector<double> H;    // Hessenberg, column-major (restart + 1) x restart
+    std::vector<double> V;  // (restart + 1) Krylov vectors of length n
+    std::vector<double> H;  // Hessenberg, column-major (restart + 1) x restart
     std::vector<double> cs, sn, g;
 };
 
 }  // namespace
 
 GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double* b, double* x,
-                 const GmresOptions& options) {
+                 const GmresOptions& options, const BlockOperator& precondition) {
     const int m = std::max(1, options.restart);
     const std::size_t mm = static_cast<std::size_t>(m);
     std::vector<System> sys(static_cast<std::size_t>(k));
@@ -97,14 +97,20 @@ GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double*
     }
 
     GmresStats stats;
-    std::vector<double> in, out;
+    std::vector<double> in, out, z;
     std::vector<System*> active;
-    auto batch_apply = [&](auto vector_of) {
+    // out = A in, or A M^-1 in for the Krylov vectors (preconditioned).
+    auto batch_apply = [&](auto vector_of, bool preconditioned) {
         const std::size_t na = active.size();
         in.resize(na * n);
         out.resize(na * n);
         for (std::size_t a = 0; a < na; ++a) {
             std::copy_n(vector_of(*active[a]), n, in.data() + a * n);
+        }
+        if (preconditioned && precondition) {
+            z.resize(na * n);
+            precondition(in.data(), z.data(), static_cast<int>(na));
+            std::swap(in, z);
         }
         apply(in.data(), out.data(), static_cast<int>(na));
     };
@@ -120,7 +126,7 @@ GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double*
         if (active.empty()) {
             break;
         }
-        batch_apply([](System& s) { return static_cast<const double*>(s.x); });
+        batch_apply([](System& s) { return static_cast<const double*>(s.x); }, false);
         for (std::size_t a = 0; a < active.size(); ++a) {
             System& s = *active[a];
             double* r = s.V.data();
@@ -143,9 +149,10 @@ GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double*
 
         // Arnoldi steps, in lockstep across the active systems.
         std::vector<int> steps(sys.size(), 0);
-        for (std::size_t j = 0; j < mm && !active.empty() && stats.iterations < options.max_iterations;
-             ++j) {
-            batch_apply([j, n](System& s) { return static_cast<const double*>(s.V.data() + j * n); });
+        for (std::size_t j = 0;
+             j < mm && !active.empty() && stats.iterations < options.max_iterations; ++j) {
+            batch_apply(
+                [j, n](System& s) { return static_cast<const double*>(s.V.data() + j * n); }, true);
             ++stats.iterations;
             std::vector<System*> still;
             for (std::size_t a = 0; a < active.size(); ++a) {
@@ -206,15 +213,25 @@ GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double*
                 }
                 y[i] = t / s.H[i * (mm + 1) + i];
             }
+            // x += M^-1 V y.
+            std::vector<double> u(n, 0.0);
             parallel_for((n + kChunk - 1) / kChunk, [&](std::size_t c) {
                 const std::size_t bgn = c * kChunk, e = std::min(n, bgn + kChunk);
                 for (std::size_t l = 0; l < js; ++l) {
                     const double* v = s.V.data() + l * n;
                     for (std::size_t i = bgn; i < e; ++i) {
-                        s.x[i] += y[l] * v[i];
+                        u[i] += y[l] * v[i];
                     }
                 }
             });
+            if (precondition) {
+                std::vector<double> mu(n);
+                precondition(u.data(), mu.data(), 1);
+                u.swap(mu);
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                s.x[i] += u[i];
+            }
             // Trust the recurrence's residual: checking it would cost one more application.
             if (s.residual <= options.tolerance) {
                 s.done = true;
