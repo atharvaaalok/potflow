@@ -21,15 +21,52 @@
 
 namespace pf {
 
+// Signed solid angle of triangle (p's foot on the plane, a, b) seen from p, from a and b relative
+// to p, their lengths, the panel's unit normal and |h|; s is the sign of h. Never cancels: with the
+// foot as a vertex the denominator is a sum of non-negative terms.
+template <class T>
+PF_FN T fan_angle(V3<T> a, V3<T> b, T ra, T rb, V3<T> normal, T abs_h, T s) {
+    const V3<T> axb = cross(a, b);
+    const T ab = ra * rb;
+    const T adb = dot(a, b);
+    // ab + a.b cancels when p lies near the edge between its ends; use |a x b|^2 / (ab - a.b).
+    const T c = pf_select(adb < T(0.0f), pf_div(dot(axb, axb), ab - adb), ab + adb);
+    return pf_atan2(s * dot(normal, axb), c + abs_h * (ra + rb));
+}
+
+// Solid angle of a triangle from its vertices relative to p (d_k = v_k - p) and their lengths r_k.
+// Van Oosterom & Strackee's single atan2 is cheap but loses accuracy when p is close to an edge
+// compared with the edge's length (near slivers): its numerator and denominator are then both small
+// differences of terms of size r0 r1 r2, and the result is wrong by about 8 eps r0 r1 r2 / |num,
+// den|. Where that would exceed about 80 eps the fan about p's foot on the plane is used instead,
+// which costs three atan2 but never cancels.
+template <class T>
+PF_FN T solid_angle_r(V3<T> d0, V3<T> d1, V3<T> d2, T r0, T r1, T r2, V3<T> area) {
+    const T scale = r0 * r1 * r2;
+    const T den = scale + dot(d0, d1) * r2 + dot(d0, d2) * r1 + dot(d1, d2) * r0;
+    // d0.(d1 x d2) = d0.((v1 - v0) x (v2 - v0)) = -2 A h: no triple product of long vectors.
+    const T num = T(-2.0f) * dot(area, d0);
+    T omega = T(2.0f) * pf_atan2(num, den);
+    const auto ill = num * num + den * den < T(1e-2f) * scale * scale;
+    if (pf_any(ill)) {
+        const V3<T> normal = area * pf_rsqrt(dot(area, area));
+        const T h = T(0.0f) - dot(normal, d0);
+        const T s = pf_select(h < T(0.0f), T(-1.0f), T(1.0f));
+        const T abs_h = pf_abs(h);
+        const T fan = fan_angle(d0, d1, r0, r1, normal, abs_h, s) +
+                      fan_angle(d1, d2, r1, r2, normal, abs_h, s) +
+                      fan_angle(d2, d0, r2, r0, normal, abs_h, s);
+        omega = pf_select(ill, T(2.0f) * fan, omega);
+    }
+    return omega;
+}
+
 // Solid angle of triangle (v0, v1, v2) seen from p. `area` is the area vector A n.
 template <class T>
 PF_FN T solid_angle(V3<T> p, V3<T> v0, V3<T> v1, V3<T> v2, V3<T> area) {
     const V3<T> d0 = v0 - p, d1 = v1 - p, d2 = v2 - p;
-    const T r0 = pf_sqrt(dot(d0, d0)), r1 = pf_sqrt(dot(d1, d1)), r2 = pf_sqrt(dot(d2, d2));
-    const T den = r0 * r1 * r2 + dot(d0, d1) * r2 + dot(d0, d2) * r1 + dot(d1, d2) * r0;
-    // d0.(d1 x d2) = d0.((v1 - v0) x (v2 - v0)) = -2 A h: no triple product of long vectors.
-    const T num = T(-2.0f) * dot(area, d0);
-    return T(2.0f) * pf_atan2(num, den);
+    return solid_angle_r(d0, d1, d2, pf_sqrt(dot(d0, d0)), pf_sqrt(dot(d1, d1)),
+                         pf_sqrt(dot(d2, d2)), area);
 }
 
 // Integral of 1/R along edge a -> b, given distances ra = |a - p|, rb = |b - p|, the projections
@@ -47,8 +84,8 @@ PF_FN T edge_log(T ra, T rb, T la, T lb, T g2, T len) {
 
 template <class T>
 struct SourceDoublet {
-    T omega;        // solid angle (doublet potential)
-    T source;       // source potential
+    T omega;            // solid angle (doublet potential)
+    T source;           // source potential
     V3<T> source_grad;  // gradient of the source potential at p
 };
 
@@ -59,10 +96,8 @@ PF_FN SourceDoublet<T> source_doublet(V3<T> p, V3<T> v0, V3<T> v1, V3<T> v2, V3<
                                       V3<T> area) {
     const V3<T> d[3] = {v0 - p, v1 - p, v2 - p};
     const T r[3] = {pf_sqrt(dot(d[0], d[0])), pf_sqrt(dot(d[1], d[1])), pf_sqrt(dot(d[2], d[2]))};
-    const T den = r[0] * r[1] * r[2] + dot(d[0], d[1]) * r[2] + dot(d[0], d[2]) * r[1] +
-                  dot(d[1], d[2]) * r[0];
     const T h = T(0.0f) - dot(normal, d[0]);
-    const T omega = T(2.0f) * pf_atan2(T(-2.0f) * dot(area, d[0]), den);
+    const T omega = solid_angle_r(d[0], d[1], d[2], r[0], r[1], r[2], area);
 
     T sum_aF = T(0.0f);
     V3<T> sum_nuF = make_v3(T(0.0f), T(0.0f), T(0.0f));
@@ -83,9 +118,9 @@ PF_FN SourceDoublet<T> source_doublet(V3<T> p, V3<T> v0, V3<T> v1, V3<T> v2, V3<
     SourceDoublet<T> out;
     out.omega = omega;
     out.source = sum_aF - h * omega;
-    out.source_grad = make_v3(T(0.0f) - sum_nuF.x - omega * normal.x,
-                              T(0.0f) - sum_nuF.y - omega * normal.y,
-                              T(0.0f) - sum_nuF.z - omega * normal.z);
+    out.source_grad =
+        make_v3(T(0.0f) - sum_nuF.x - omega * normal.x, T(0.0f) - sum_nuF.y - omega * normal.y,
+                T(0.0f) - sum_nuF.z - omega * normal.z);
     return out;
 }
 
@@ -108,8 +143,8 @@ template <class T>
 PF_FN V3<T> solid_angle_grad(V3<T> p, V3<T> v0, V3<T> v1, V3<T> v2) {
     const V3<T> d0 = v0 - p, d1 = v1 - p, d2 = v2 - p;
     const T r0 = pf_sqrt(dot(d0, d0)), r1 = pf_sqrt(dot(d1, d1)), r2 = pf_sqrt(dot(d2, d2));
-    const V3<T> s = ring_segment(d0, d1, r0, r1) + ring_segment(d1, d2, r1, r2) +
-                    ring_segment(d2, d0, r2, r0);
+    const V3<T> s =
+        ring_segment(d0, d1, r0, r1) + ring_segment(d1, d2, r1, r2) + ring_segment(d2, d0, r2, r0);
     return make_v3(T(0.0f) - s.x, T(0.0f) - s.y, T(0.0f) - s.z);
 }
 

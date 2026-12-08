@@ -88,4 +88,8 @@ PF_FN double pf_div(double a, double b) { return a / b; }
 
 #endif
 
+// Whether any lane of a condition holds; SIMD batch types overload it. Kernels branch on it to skip
+// rarely needed work.
+PF_FN bool pf_any(bool c) { return c; }
+
 }  // namespace pf

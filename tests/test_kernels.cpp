@@ -1,4 +1,5 @@
-// The panel kernels against brute-force quadrature, finite differences and closed-surface identities.
+// The panel kernels against brute-force quadrature, finite differences and closed-surface
+// identities.
 #include <doctest/doctest.h>
 
 #include <cmath>
@@ -56,11 +57,11 @@ const Triangle kTri{{0.1, -0.2, 0.05}, {1.3, 0.1, -0.1}, {0.4, 0.9, 0.2}};
 std::vector<V3<double>> field_points() {
     const V3<double> c = kTri.centroid(), n = kTri.normal();
     return {
-        c + n * 0.7,                          // above
-        c - n * 0.3,                          // below
-        kTri.a + n * 0.25,                    // above a vertex
-        (kTri.a + kTri.b) * 0.5 + n * -0.2,   // below an edge midpoint
-        v3<double>(2.5, 1.5, -0.4),           // off to the side
+        c + n * 0.7,                         // above
+        c - n * 0.3,                         // below
+        kTri.a + n * 0.25,                   // above a vertex
+        (kTri.a + kTri.b) * 0.5 + n * -0.2,  // below an edge midpoint
+        v3<double>(2.5, 1.5, -0.4),          // off to the side
         v3<double>(-1.0, -0.5, 0.8),
         kTri.b + (kTri.b - kTri.c) * 0.5 + n * 0.02,  // near the plane, outside the panel
     };
@@ -103,7 +104,8 @@ TEST_CASE("velocity kernels are the gradients of the potentials") {
             fd_omega[i] = (plus.omega - minus.omega) / (2 * h);
             fd_source[i] = (plus.source - minus.source) / (2 * h);
         }
-        const double scale_o = std::abs(fd_omega[0]) + std::abs(fd_omega[1]) + std::abs(fd_omega[2]);
+        const double scale_o =
+            std::abs(fd_omega[0]) + std::abs(fd_omega[1]) + std::abs(fd_omega[2]);
         const double scale_s =
             std::abs(fd_source[0]) + std::abs(fd_source[1]) + std::abs(fd_source[2]);
         CHECK(grad_omega.x == doctest::Approx(fd_omega[0]).scale(scale_o).epsilon(1e-6));
@@ -117,10 +119,8 @@ TEST_CASE("velocity kernels are the gradients of the potentials") {
 
 TEST_CASE("panel limits: just above and below the centroid, and the self source") {
     const V3<double> n = kTri.normal(), area = kTri.area(), c = kTri.centroid();
-    CHECK(pf::solid_angle(c + n * 1e-9, kTri.a, kTri.b, kTri.c, area) ==
-          doctest::Approx(2 * kPi));
-    CHECK(pf::solid_angle(c - n * 1e-9, kTri.a, kTri.b, kTri.c, area) ==
-          doctest::Approx(-2 * kPi));
+    CHECK(pf::solid_angle(c + n * 1e-9, kTri.a, kTri.b, kTri.c, area) == doctest::Approx(2 * kPi));
+    CHECK(pf::solid_angle(c - n * 1e-9, kTri.a, kTri.b, kTri.c, area) == doctest::Approx(-2 * kPi));
     // In the plane at the centroid the source potential is finite and matches the limit.
     const double on = pf::source_doublet(c, kTri.a, kTri.b, kTri.c, n, area).source;
     const double near = pf::source_doublet(c + n * 1e-7, kTri.a, kTri.b, kTri.c, n, area).source;
@@ -209,7 +209,8 @@ TEST_CASE("poly_atan2 and poly_log are accurate to a few float ulp") {
         const float x = std::exp2(e(rng));
         const double exact = std::log(double(x));
         const float got = pf::poly_log<float, std::int32_t>(x);
-        worst_log = std::max(worst_log, float(std::abs(got - exact) / std::max(1.0, std::abs(exact))));
+        worst_log =
+            std::max(worst_log, float(std::abs(got - exact) / std::max(1.0, std::abs(exact))));
     }
     CHECK(worst_log < 4e-7f);
 }
@@ -219,7 +220,9 @@ TEST_CASE("semi-infinite wake strip matches a very long panel pair and its gradi
     const V3<double> e = v3<double>(0.96, 0.0, 0.28);
     const double len = 1e5;
     const V3<double> a2 = a + e * len, b2 = b + e * len;
-    auto area = [](V3<double> p, V3<double> q, V3<double> r) { return pf::cross(q - p, r - p) * 0.5; };
+    auto area = [](V3<double> p, V3<double> q, V3<double> r) {
+        return pf::cross(q - p, r - p) * 0.5;
+    };
     const V3<double> pts[] = {v3<double>(0.5, 0.1, 0.4), v3<double>(-0.4, 0.2, -0.1),
                               v3<double>(3.0, 0.2, 0.9), v3<double>(2.0, -1.0, 0.5)};
     for (const V3<double>& p : pts) {
@@ -237,4 +240,24 @@ TEST_CASE("semi-infinite wake strip matches a very long panel pair and its gradi
             CHECK(gv[i] == doctest::Approx(fd).epsilon(1e-6).scale(1));
         }
     }
+}
+
+TEST_CASE("solid angle stays accurate in float near a sliver's long edge") {
+    // A trailing-edge-like sliver, 100 times longer than wide, seen from points just off its
+    // plane near the long edges: van Oosterom's single atan2 loses three digits in float here.
+    const V3<double> a = v3<double>(0, -0.13, 0), b = v3<double>(0.004, -0.13, 0.0006),
+                     c = v3<double>(0.004, 0.26, 0.0006);
+    const V3<double> area = pf::cross(b - a, c - a) * 0.5;
+    auto f = [](V3<double> v) { return pf::make_v3(float(v.x), float(v.y), float(v.z)); };
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> u(-1, 1);
+    double worst = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const V3<double> p =
+            v3<double>(0.002 + 0.004 * u(rng), 0.3 * u(rng), 0.0003 + 0.001 * u(rng));
+        const double exact = pf::solid_angle(p, a, b, c, area);
+        const float got = pf::solid_angle(f(p), f(a), f(b), f(c), f(area));
+        worst = std::max(worst, std::abs(got - exact));
+    }
+    CHECK(worst < 2e-5);
 }
