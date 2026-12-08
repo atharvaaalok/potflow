@@ -32,10 +32,15 @@ struct Solver::Impl {
         w.direction = dir;
         w.min_angle_deg = options.trailing_edge_angle;
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
+        detail::BackendOptions bo;
+        bo.far_field_ratio = options.far_field;
         switch (options.backend) {
-        case Backend::Auto:
         case Backend::Reference:
             backend = detail::make_reference_backend(geo);
+            break;
+        case Backend::Auto:
+        case Backend::Cpu:
+            backend = detail::make_cpu_backend(geo, bo);
             break;
         default:
             throw std::runtime_error("potflow: this backend is not available in this build");
@@ -51,8 +56,8 @@ struct Solver::Impl {
 
     // Makes the geometry right for a freestream direction.
     void prepare(const Vec3d& velocity) {
-        Vec3d dir = options.wake_direction ? normalized(*options.wake_direction)
-                                           : normalized(velocity);
+        Vec3d dir =
+            options.wake_direction ? normalized(*options.wake_direction) : normalized(velocity);
         if (norm(dir) == 0) {
             dir = {1, 0, 0};
         }
@@ -72,7 +77,8 @@ struct Solver::Impl {
         const detail::PanelSet& b = geo.body;
         const std::size_t n = b.count();
         const auto k = static_cast<int>(conds.size());
-        std::vector<double> sigma(n * conds.size()), rhs(n * conds.size()), mu(n * conds.size(), 0.0);
+        std::vector<double> sigma(n * conds.size()), rhs(n * conds.size()),
+            mu(n * conds.size(), 0.0);
         for (std::size_t c = 0; c < conds.size(); ++c) {
             const Vec3d ref = conds[c].reference_point - geo.origin;
             for (std::size_t i = 0; i < n; ++i) {
@@ -192,7 +198,8 @@ std::vector<Result> Solver::solve(std::span<const Conditions> conditions) {
             for (std::size_t i : group) {
                 const Conditions& c = conditions[i];
                 // Onset V - w x (r - ref) = (V + w x (ref - o)) - w x (r - o).
-                const Vec3d u = c.velocity + cross(c.rotation, c.reference_point - impl_->geo.origin);
+                const Vec3d u =
+                    c.velocity + cross(c.rotation, c.reference_point - impl_->geo.origin);
                 double coef[6] = {u.x, u.y, u.z, c.rotation.x, c.rotation.y, c.rotation.z};
                 std::vector<double> mu(n, 0.0);
                 for (std::size_t a = 0; a < basis; ++a) {

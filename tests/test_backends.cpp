@@ -1,0 +1,125 @@
+// The fast backends against the double-precision reference, operator by operator.
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <vector>
+
+#include "core/backend.hpp"
+#include "core/geometry.hpp"
+#include "potflow/shapes.hpp"
+#include "potflow/solver.hpp"
+
+using namespace potflow;
+
+namespace {
+
+double max_abs(const std::vector<double>& v) {
+    double m = 0;
+    for (double x : v) {
+        m = std::max(m, std::abs(x));
+    }
+    return m;
+}
+
+// Largest difference relative to the largest reference value.
+double relative_error(const std::vector<double>& ref, const std::vector<double>& got) {
+    double m = 0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        m = std::max(m, std::abs(ref[i] - got[i]));
+    }
+    return m / max_abs(ref);
+}
+
+std::vector<double> random_vector(std::size_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u(-1, 1);
+    std::vector<double> v(n);
+    for (double& x : v) {
+        x = u(rng);
+    }
+    return v;
+}
+
+// A lifting wing (with wake strips) far from the mesh origin: the body frame keeps float positions
+// precise.
+detail::Geometry wing_geometry() {
+    TriMesh m = shapes::naca_wing("2412", 1, 5, 16, 12);
+    for (Vec3d& v : m.vertices) {
+        v = v + Vec3d{1000, -500, 200};
+    }
+    detail::WakeOptions wo;
+    wo.direction = normalized(Vec3d{1, 0, 0.05});
+    return detail::build_geometry(m, true, wo);
+}
+
+void compare(const detail::Geometry& g, detail::Backend& ref, detail::Backend& fast, double tol) {
+    const std::size_t n = g.body.count();
+    const int k = 7;  // more right-hand sides than one kernel pass takes
+    const std::vector<double> x = random_vector(n * k, 1);
+    std::vector<double> yr(n * k), yf(n * k);
+    ref.apply(x.data(), yr.data(), k);
+    fast.apply(x.data(), yf.data(), k);
+    CHECK(relative_error(yr, yf) < tol);
+    ref.source(x.data(), yr.data(), k);
+    fast.source(x.data(), yf.data(), k);
+    CHECK(relative_error(yr, yf) < tol);
+
+    // Field points (in the body frame) around the body, some close to it.
+    std::vector<Vec3d> pts;
+    std::mt19937 rng(2);
+    std::uniform_int_distribution<std::size_t> pick(0, n - 1);
+    std::uniform_real_distribution<double> u(0.02, 1.0);
+    for (int i = 0; i < 101; ++i) {
+        const std::size_t f = pick(rng);
+        pts.push_back(g.body.centroid[f] + g.body.normal[f] * u(rng));
+    }
+    const std::vector<double> sigma = random_vector(n, 3);
+    std::vector<Vec3d> gr(pts.size()), gf(pts.size());
+    ref.velocity(pts.data(), pts.size(), x.data(), sigma.data(), gr.data());
+    fast.velocity(pts.data(), pts.size(), x.data(), sigma.data(), gf.data());
+    std::vector<double> flat_r, flat_f;
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+        flat_r.insert(flat_r.end(), {gr[i].x, gr[i].y, gr[i].z});
+        flat_f.insert(flat_f.end(), {gf[i].x, gf[i].y, gf[i].z});
+    }
+    CHECK(relative_error(flat_r, flat_f) < tol);
+}
+
+}  // namespace
+
+TEST_CASE("cpu backend matches the reference operators") {
+    const detail::Geometry g = wing_geometry();
+    REQUIRE(g.wake.count() > 0);
+    auto ref = detail::make_reference_backend(g);
+
+    SUBCASE("exact kernels everywhere") {
+        detail::BackendOptions o;
+        o.far_field_ratio = 1e9;
+        auto cpu = detail::make_cpu_backend(g, o);
+        compare(g, *ref, *cpu, 2e-5);
+    }
+    SUBCASE("default far field") {
+        auto cpu = detail::make_cpu_backend(g, {});
+        compare(g, *ref, *cpu, 2e-3);
+    }
+}
+
+TEST_CASE("cpu backend solves like the reference") {
+    SolverOptions ro;
+    ro.backend = potflow::Backend::Reference;
+    SolverOptions co;
+    co.backend = potflow::Backend::Cpu;
+    Conditions c;
+    c.velocity = normalized(Vec3d{1, 0.2, 0.1});
+    const TriMesh mesh = shapes::ellipsoid(1, 0.6, 0.3, 3);
+    const Result rr = Solver(mesh, ro).solve(c);
+    const Result rc = Solver(mesh, co).solve(c);
+    double worst = 0;
+    for (std::size_t i = 0; i < rr.cp.size(); ++i) {
+        worst = std::max(worst, std::abs(rr.cp[i] - rc.cp[i]));
+    }
+    CHECK(worst < 3e-3);
+    CHECK(rc.iterations == rr.iterations);
+}

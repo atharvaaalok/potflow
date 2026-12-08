@@ -10,7 +10,7 @@ namespace potflow::detail {
 
 // Evaluates the discrete operators of the Morino (internal Dirichlet) formulation for one geometry.
 // Vectors are panel fields of length n = geometry.body.count(); a block of k vectors is stored as k
-// consecutive vectors. All results omit the 1/(4 pi) factor.
+// consecutive vectors. Positions are in the geometry's body frame. All results omit 1/(4 pi).
 class Backend {
 public:
     virtual ~Backend() = default;
@@ -29,8 +29,16 @@ public:
                           Vec3d* grad) = 0;
 };
 
+struct BackendOptions {
+    // Panels farther than this many panel radii from a target act as point doublets and sources.
+    double far_field_ratio = 10.0;
+};
+
 // Dense double-precision matrices, assembled once: exact and simple, for validation and small
 // problems.
 std::unique_ptr<Backend> make_reference_backend(const Geometry& geometry);
+
+// Float SIMD kernels on all cores, evaluated on the fly (no matrix is stored).
+std::unique_ptr<Backend> make_cpu_backend(const Geometry& geometry, const BackendOptions& options);
 
 }  // namespace potflow::detail
