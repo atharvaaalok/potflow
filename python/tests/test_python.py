@@ -1,0 +1,80 @@
+"""The Python API end to end: meshes, solves, results as NumPy arrays, files."""
+
+import math
+
+import numpy as np
+import pytest
+
+import potflow
+
+
+def test_mesh_from_arrays_and_views():
+    v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=float)
+    f = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])  # int64: converted
+    m = potflow.Mesh(v, f)
+    assert m.num_vertices == 4 and m.num_faces == 4
+    assert np.array_equal(m.vertices, v)
+    assert m.faces.dtype == np.uint32 and m.faces.shape == (4, 3)
+    assert not m.vertices.flags.writeable
+
+
+def test_mesh_rejects_bad_faces():
+    with pytest.raises(ValueError):
+        potflow.Mesh(np.zeros((3, 3)), np.array([[0, 1, 5]]))
+
+
+def test_sphere_pressure_matches_theory():
+    solver = potflow.Solver(potflow.shapes.sphere(1.0, 4))
+    r = solver.solve(velocity=(1.0, 0.0, 0.0))
+    c = solver.mesh.vertices[solver.mesh.faces].mean(axis=1)
+    cos = c[:, 0] / np.linalg.norm(c, axis=1)
+    exact = 1 - 2.25 * (1 - cos**2)
+    assert np.sqrt(np.mean((r.cp - exact) ** 2)) < 0.01
+    assert r.cp.shape == (solver.mesh.num_faces,)
+    assert r.velocity.shape == (solver.mesh.num_faces, 3)
+    assert np.linalg.norm(r.force) < 1e-6
+    assert r.conditions.velocity == (1.0, 0.0, 0.0)
+
+
+def test_solve_all_matches_single_solves():
+    solver = potflow.Solver(potflow.shapes.ellipsoid(1.0, 0.5, 0.3, 3), backend="cpu")
+    conds = [potflow.Conditions(velocity=(1, a, 0.2)) for a in (0.0, 0.3, -0.5)]
+    together = solver.solve_all(conds)
+    for c, r in zip(conds, together):
+        alone = solver.solve(velocity=c.velocity)
+        assert np.max(np.abs(alone.cp - r.cp)) < 1e-4
+
+
+def test_velocity_in_the_flow():
+    solver = potflow.Solver(potflow.shapes.sphere(1.0, 4))
+    r = solver.solve(velocity=(2.0, 0.0, 0.0))
+    v = solver.velocity_at(np.array([[0.0, 0.0, 3.0]]), r)
+    # Off the equator at r = 3: U (1 + a^3 / (2 r^3)).
+    assert v.shape == (1, 3)
+    assert v[0, 0] == pytest.approx(2.0 * (1 + 1 / 54), rel=5e-3)
+
+
+def test_wing_lifts():
+    solver = potflow.Solver(potflow.shapes.naca_wing("2412", 1.0, 6.0, 16, 12))
+    a = math.radians(4.0)
+    r = solver.solve(velocity=(math.cos(a), 0.0, math.sin(a)))
+    k = potflow.coefficients(r, reference_area=6.0)
+    assert 0.3 < k["CL"] < 0.7
+    assert solver.stats.trailing_edges == 12
+    assert solver.stats.wake_strips == 12
+
+
+def test_write_vtp(tmp_path):
+    solver = potflow.Solver(potflow.shapes.sphere(1.0, 2))
+    r = solver.solve()
+    path = tmp_path / "sphere.vtp"
+    potflow.write_vtp(path, solver.mesh, cell_data={"cp": r.cp, "velocity": r.velocity})
+    text = path.read_bytes()[:400].decode("ascii", "replace")
+    assert "VTKFile" in text and 'Name="cp"' in path.read_bytes().decode("latin-1")
+
+
+def test_errors_are_python_exceptions(tmp_path):
+    with pytest.raises(ValueError):
+        potflow.Solver(potflow.shapes.sphere(1.0, 1), backend="warp-drive")
+    with pytest.raises(RuntimeError):
+        potflow.read_mesh(tmp_path / "missing.stl")

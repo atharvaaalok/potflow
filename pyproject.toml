@@ -1,0 +1,41 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "potflow"
+version = "0.1.0"
+description = "Fast 3D potential-flow solver: surface pressure, velocity and forces on any mesh"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.21"]
+keywords = ["aerodynamics", "potential flow", "panel method", "CFD", "GPU"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/py-{wheel_tag}"
+wheel.packages = ["python/potflow"]
+# Abi3 wheels for CPython 3.12+, matching the module's STABLE_ABI build.
+wheel.py-api = "cp312"
+cmake.build-type = "Release"
+sdist.exclude = ["build", "bench/results"]
+
+[tool.scikit-build.cmake.define]
+POTFLOW_BUILD_PYTHON = "ON"
+POTFLOW_BUILD_TESTS = "OFF"
+POTFLOW_BUILD_BENCH = "OFF"
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]

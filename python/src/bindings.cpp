@@ -1,0 +1,355 @@
+// Python bindings (nanobind). Arrays cross as NumPy arrays: inputs are converted if needed, results
+// are views of the C++ data kept alive by the Python object that owns it.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/filesystem.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+
+#include <stdexcept>
+#include <string>
+
+#include "potflow/mesh.hpp"
+#include "potflow/shapes.hpp"
+#include "potflow/solver.hpp"
+
+namespace nb = nanobind;
+using namespace nb::literals;
+using namespace potflow;
+
+static_assert(sizeof(Vec3d) == 3 * sizeof(double), "Vec3d arrays are viewed as (n, 3) doubles");
+
+// Vec3d <-> any sequence of three numbers / a tuple of three floats.
+namespace nanobind::detail {
+template <>
+struct type_caster<Vec3d> {
+    NB_TYPE_CASTER(Vec3d, const_name("tuple[float, float, float]"))
+
+    bool from_python(handle src, uint8_t, cleanup_list*) noexcept {
+        PyObject* o = src.ptr();
+        if (!PySequence_Check(o) || PySequence_Size(o) != 3) {
+            PyErr_Clear();
+            return false;
+        }
+        double c[3];
+        for (Py_ssize_t i = 0; i < 3; ++i) {
+            PyObject* item = PySequence_GetItem(o, i);
+            c[i] = item != nullptr ? PyFloat_AsDouble(item) : -1.0;
+            Py_XDECREF(item);
+            if (PyErr_Occurred() != nullptr) {
+                PyErr_Clear();
+                return false;
+            }
+        }
+        value = {c[0], c[1], c[2]};
+        return true;
+    }
+
+    static handle from_cpp(const Vec3d& v, rv_policy, cleanup_list*) noexcept {
+        return nb::make_tuple(v.x, v.y, v.z).release();
+    }
+};
+}  // namespace nanobind::detail
+
+namespace {
+
+using Points = nb::ndarray<const double, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu>;
+using Indices = nb::ndarray<const std::uint32_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu>;
+using Scalars = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+// A read-only (n, 3) or (n,) NumPy view of data owned by `owner`.
+nb::ndarray<nb::numpy, const double> view3(const Vec3d* p, std::size_t n, nb::handle owner) {
+    const std::size_t shape[2] = {n, 3};
+    return {reinterpret_cast<const double*>(p), 2, shape, owner};
+}
+nb::ndarray<nb::numpy, const double> view1(const double* p, std::size_t n, nb::handle owner) {
+    const std::size_t shape[1] = {n};
+    return {p, 1, shape, owner};
+}
+
+// A NumPy (n, 3) array that owns a moved-in vector.
+nb::ndarray<nb::numpy, double> own3(std::vector<Vec3d>&& v) {
+    auto* heap = new std::vector<Vec3d>(std::move(v));
+    nb::capsule owner(heap, [](void* p) noexcept { delete static_cast<std::vector<Vec3d>*>(p); });
+    const std::size_t shape[2] = {heap->size(), 3};
+    return {reinterpret_cast<double*>(heap->data()), 2, shape, owner};
+}
+
+std::vector<Vec3d> to_points(const Points& a) {
+    const auto* p = reinterpret_cast<const Vec3d*>(a.data());
+    return {p, p + a.shape(0)};
+}
+
+potflow::Backend parse_backend(const std::string& s) {
+    if (s == "auto")
+        return potflow::Backend::Auto;
+    if (s == "cpu")
+        return potflow::Backend::Cpu;
+    if (s == "metal")
+        return potflow::Backend::Metal;
+    if (s == "cuda")
+        return potflow::Backend::Cuda;
+    if (s == "reference")
+        return potflow::Backend::Reference;
+    throw std::invalid_argument("backend must be one of auto, cpu, metal, cuda, reference; got '" +
+                                s + "'");
+}
+
+TriMesh make_mesh(const Points& vertices, const Indices& faces) {
+    TriMesh m;
+    m.vertices = to_points(vertices);
+    m.faces.resize(faces.shape(0));
+    const std::uint32_t* f = faces.data();
+    for (std::size_t i = 0; i < m.faces.size(); ++i) {
+        for (int k = 0; k < 3; ++k) {
+            const std::uint32_t v = f[3 * i + static_cast<std::size_t>(k)];
+            if (v >= m.vertices.size()) {
+                throw std::invalid_argument("face " + std::to_string(i) +
+                                            " refers to a vertex that does not exist");
+            }
+            m.faces[i][static_cast<std::size_t>(k)] = v;
+        }
+    }
+    return m;
+}
+
+// Fields from a {name: array} dict: arrays of shape (count,) or (count, 3).
+std::vector<Field> fields(const nb::dict& d, std::size_t count, const char* what,
+                          std::vector<std::vector<double>>& storage) {
+    std::vector<Field> out;
+    for (auto [key, value] : d) {
+        const auto name = nb::cast<std::string>(key);
+        auto a = nb::cast<nb::ndarray<const double, nb::c_contig, nb::device::cpu>>(value);
+        const std::size_t comps = a.ndim() == 1 ? 1 : a.shape(1);
+        if (a.shape(0) != count || a.ndim() > 2 || (comps != 1 && comps != 3)) {
+            throw std::invalid_argument(std::string(what) + " field '" + name +
+                                        "' must have shape (" + std::to_string(count) + ",) or (" +
+                                        std::to_string(count) + ", 3)");
+        }
+        storage.emplace_back(a.data(), a.data() + a.size());
+        out.push_back({name, static_cast<int>(comps), storage.back()});
+    }
+    return out;
+}
+
+}  // namespace
+
+NB_MODULE(_core, m) {
+    m.doc() = "potflow: fast 3D potential-flow solver (compiled core)";
+    m.attr("__version__") = POTFLOW_VERSION;
+
+    nb::class_<RepairReport>(m, "RepairReport", "What mesh repair found and changed.")
+        .def_ro("welded_vertices", &RepairReport::welded_vertices)
+        .def_ro("removed_faces", &RepairReport::removed_faces)
+        .def_ro("flipped_faces", &RepairReport::flipped_faces)
+        .def_ro("boundary_edges", &RepairReport::boundary_edges)
+        .def_ro("nonmanifold_edges", &RepairReport::nonmanifold_edges)
+        .def_ro("components", &RepairReport::components)
+        .def_ro("closed_components", &RepairReport::closed_components)
+        .def("__repr__", [](const RepairReport& r) {
+            return "RepairReport(welded_vertices=" + std::to_string(r.welded_vertices) +
+                   ", removed_faces=" + std::to_string(r.removed_faces) +
+                   ", flipped_faces=" + std::to_string(r.flipped_faces) +
+                   ", boundary_edges=" + std::to_string(r.boundary_edges) +
+                   ", nonmanifold_edges=" + std::to_string(r.nonmanifold_edges) +
+                   ", components=" + std::to_string(r.components) +
+                   ", closed_components=" + std::to_string(r.closed_components) + ")";
+        });
+
+    nb::class_<TriMesh>(m, "Mesh",
+                        "A triangle mesh. Faces are counter-clockwise seen from outside the body.")
+        .def(
+            "__init__",
+            [](TriMesh* t, const Points& vertices, const Indices& faces) {
+                new (t) TriMesh(make_mesh(vertices, faces));
+            },
+            "vertices"_a, "faces"_a,
+            "From an (n, 3) float array of vertices and an (m, 3) integer array of faces.")
+        .def_prop_ro(
+            "vertices",
+            [](nb::handle_t<TriMesh> self) {
+                const TriMesh& t = nb::cast<const TriMesh&>(self);
+                return view3(t.vertices.data(), t.vertices.size(), self);
+            },
+            "(n, 3) vertex positions (read-only view).")
+        .def_prop_ro(
+            "faces",
+            [](nb::handle_t<TriMesh> self) {
+                const TriMesh& t = nb::cast<const TriMesh&>(self);
+                const std::size_t shape[2] = {t.faces.size(), 3};
+                return nb::ndarray<nb::numpy, const std::uint32_t>(
+                    reinterpret_cast<const std::uint32_t*>(t.faces.data()), 2, shape, self);
+            },
+            "(m, 3) vertex indices of each face (read-only view).")
+        .def_prop_ro("num_vertices", &TriMesh::num_vertices)
+        .def_prop_ro("num_faces", &TriMesh::num_faces)
+        .def(
+            "repair",
+            [](TriMesh& t, double weld_tolerance, bool orient) {
+                RepairOptions o;
+                o.weld_tolerance = weld_tolerance;
+                o.orient = orient;
+                return repair(t, o);
+            },
+            "weld_tolerance"_a = 1e-7, "orient"_a = true,
+            "Welds coincident vertices, drops degenerate and duplicate faces and orients faces "
+            "outward, in place. Returns a RepairReport.")
+        .def("__repr__", [](const TriMesh& t) {
+            return "Mesh(" + std::to_string(t.num_vertices()) + " vertices, " +
+                   std::to_string(t.num_faces()) + " faces)";
+        });
+
+    m.def("read_mesh", &read_mesh, "path"_a, "Reads a .stl (binary or ASCII) or .obj file.");
+    m.def(
+        "write_vtp",
+        [](const std::filesystem::path& path, const TriMesh& mesh, const nb::dict& cell_data,
+           const nb::dict& point_data) {
+            std::vector<std::vector<double>> storage;
+            storage.reserve(cell_data.size() + point_data.size());
+            const auto cells = fields(cell_data, mesh.num_faces(), "cell", storage);
+            const auto points = fields(point_data, mesh.num_vertices(), "point", storage);
+            write_vtp(path, mesh, cells, points);
+        },
+        "path"_a, "mesh"_a, "cell_data"_a = nb::dict(), "point_data"_a = nb::dict(),
+        "Writes a VTK PolyData file (.vtp, for ParaView) with per-face and per-vertex fields.");
+
+    nb::module_ sh = m.def_submodule("shapes", "Meshes of simple bodies, for tests and examples.");
+    sh.def("sphere", &shapes::sphere, "radius"_a = 1.0, "subdivisions"_a = 4,
+           "Icosphere with 20 * 4**subdivisions faces.");
+    sh.def("ellipsoid", &shapes::ellipsoid, "a"_a, "b"_a, "c"_a, "subdivisions"_a = 4);
+    sh.def("box", &shapes::box, "lx"_a, "ly"_a, "lz"_a, "n"_a = 8,
+           "Box centred on the origin with n x n quads per side.");
+    sh.def(
+        "naca_wing",
+        [](const std::string& naca, double chord, double span, int chordwise, int spanwise) {
+            return shapes::naca_wing(naca.c_str(), chord, span, chordwise, spanwise);
+        },
+        "naca"_a = "0012", "chord"_a = 1.0, "span"_a = 6.0, "chordwise"_a = 24, "spanwise"_a = 24,
+        "Rectangular wing of a 4-digit NACA section along y, chord along x, closed tips.");
+
+    nb::class_<Conditions>(m, "Conditions", "A flight or wind condition.")
+        .def(
+            "__init__",
+            [](Conditions* c, Vec3d velocity, Vec3d rotation, Vec3d reference_point,
+               double density) {
+                new (c) Conditions{velocity, rotation, reference_point, density};
+            },
+            "velocity"_a = Vec3d{1, 0, 0}, "rotation"_a = Vec3d{0, 0, 0},
+            "reference_point"_a = Vec3d{0, 0, 0}, "density"_a = 1.225)
+        .def_rw("velocity", &Conditions::velocity, "Freestream velocity.")
+        .def_rw("rotation", &Conditions::rotation, "Body angular velocity, rad per unit time.")
+        .def_rw("reference_point", &Conditions::reference_point,
+                "Centre of rotation and of moments.")
+        .def_rw("density", &Conditions::density, "For dimensional forces.")
+        .def("__repr__", [](const Conditions& c) {
+            auto v = [](const Vec3d& a) {
+                return "(" + std::to_string(a.x) + ", " + std::to_string(a.y) + ", " +
+                       std::to_string(a.z) + ")";
+            };
+            return "Conditions(velocity=" + v(c.velocity) + ", rotation=" + v(c.rotation) +
+                   ", reference_point=" + v(c.reference_point) +
+                   ", density=" + std::to_string(c.density) + ")";
+        });
+
+    nb::class_<Result>(m, "Result", "Surface solution for one condition, per face of solver.mesh.")
+        .def_prop_ro(
+            "cp",
+            [](nb::handle_t<Result> self) {
+                const Result& r = nb::cast<const Result&>(self);
+                return view1(r.cp.data(), r.cp.size(), self);
+            },
+            "Pressure coefficient per face.")
+        .def_prop_ro(
+            "velocity",
+            [](nb::handle_t<Result> self) {
+                const Result& r = nb::cast<const Result&>(self);
+                return view3(r.velocity.data(), r.velocity.size(), self);
+            },
+            "(m, 3) surface velocity per face.")
+        .def_prop_ro(
+            "potential",
+            [](nb::handle_t<Result> self) {
+                const Result& r = nb::cast<const Result&>(self);
+                return view1(r.potential.data(), r.potential.size(), self);
+            },
+            "Perturbation potential per face.")
+        .def_ro("force", &Result::force, "Pressure force on the body.")
+        .def_ro("moment", &Result::moment, "Moment about the reference point.")
+        .def_ro("dynamic_pressure", &Result::dynamic_pressure, "0.5 * density * |velocity|**2.")
+        .def_ro("iterations", &Result::iterations, "Linear-solver iterations.")
+        .def_ro("residual", &Result::residual, "Final relative residual.")
+        .def_ro("conditions", &Result::conditions, "The condition solved for.");
+
+    nb::class_<Stats>(m, "Stats", "Facts about a solver's problem.")
+        .def_ro("panels", &Stats::panels)
+        .def_ro("wake_strips", &Stats::wake_strips)
+        .def_ro("trailing_edges", &Stats::trailing_edges)
+        .def_ro("backend", &Stats::backend)
+        .def_ro("repair", &Stats::repair)
+        .def("__repr__", [](const Stats& s) {
+            return "Stats(panels=" + std::to_string(s.panels) +
+                   ", wake_strips=" + std::to_string(s.wake_strips) +
+                   ", trailing_edges=" + std::to_string(s.trailing_edges) + ", backend='" +
+                   s.backend + "')";
+        });
+
+    nb::class_<Solver>(m, "Solver", "A potential-flow solver for one mesh.")
+        .def(
+            "__init__",
+            [](Solver* s, TriMesh mesh, const std::string& backend, bool wakes,
+               double trailing_edge_angle, std::optional<Vec3d> wake_direction,
+               double feature_angle, double far_field, double preconditioner_radius,
+               double tolerance, int max_iterations, bool repair_mesh) {
+                SolverOptions o;
+                o.backend = parse_backend(backend);
+                o.wakes = wakes;
+                o.trailing_edge_angle = trailing_edge_angle;
+                o.wake_direction = wake_direction;
+                o.feature_angle = feature_angle;
+                o.far_field = far_field;
+                o.preconditioner_radius = preconditioner_radius;
+                o.tolerance = tolerance;
+                o.max_iterations = max_iterations;
+                o.repair_mesh = repair_mesh;
+                nb::gil_scoped_release release;
+                new (s) Solver(std::move(mesh), o);
+            },
+            "mesh"_a, nb::kw_only(), "backend"_a = "auto", "wakes"_a = true,
+            "trailing_edge_angle"_a = 135.0, "wake_direction"_a = nb::none(),
+            "feature_angle"_a = 50.0, "far_field"_a = 10.0, "preconditioner_radius"_a = 2.0,
+            "tolerance"_a = 1e-6, "max_iterations"_a = 500, "repair"_a = true)
+        .def(
+            "solve",
+            [](Solver& s, Vec3d velocity, Vec3d rotation, Vec3d reference_point, double density) {
+                const Conditions c{velocity, rotation, reference_point, density};
+                nb::gil_scoped_release release;
+                return s.solve(c);
+            },
+            "velocity"_a = Vec3d{1, 0, 0}, "rotation"_a = Vec3d{0, 0, 0},
+            "reference_point"_a = Vec3d{0, 0, 0}, "density"_a = 1.225, "Solves for one condition.")
+        .def(
+            "solve_all",
+            [](Solver& s, const std::vector<Conditions>& conditions) {
+                nb::gil_scoped_release release;
+                return s.solve_all(conditions);
+            },
+            "conditions"_a,
+            "Solves for many Conditions, sharing work: with fixed wakes (or none) all of them "
+            "come from at most six solves.")
+        .def(
+            "velocity_at",
+            [](Solver& s, const Points& points, const Result& result) {
+                const std::vector<Vec3d> p = to_points(points);
+                std::vector<Vec3d> v;
+                {
+                    nb::gil_scoped_release release;
+                    v = s.velocity_at(p, result);
+                }
+                return own3(std::move(v));
+            },
+            "points"_a, "result"_a, "Velocity at (k, 3) points in the flow, for a result.")
+        .def_prop_ro("mesh", &Solver::mesh, nb::rv_policy::reference_internal,
+                     "The mesh as solved (after repair); results are per face of it.")
+        .def_prop_ro("stats", &Solver::stats);
+}
