@@ -1,0 +1,215 @@
+// The panel kernels against brute-force quadrature, finite differences and closed-surface identities.
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <numbers>
+#include <random>
+#include <vector>
+
+#include "kernels/panel.hpp"
+#include "potflow/shapes.hpp"
+
+using pf::V3;
+
+namespace {
+
+constexpr double kPi = std::numbers::pi;
+
+template <class T>
+V3<T> v3(double x, double y, double z) {
+    return pf::make_v3(T(x), T(y), T(z));
+}
+
+struct Triangle {
+    V3<double> a, b, c;
+    [[nodiscard]] V3<double> area() const { return pf::cross(b - a, c - a) * 0.5; }
+    [[nodiscard]] V3<double> normal() const {
+        const V3<double> n = area();
+        return n * (1.0 / std::sqrt(pf::dot(n, n)));
+    }
+    [[nodiscard]] V3<double> centroid() const { return (a + b + c) * (1.0 / 3.0); }
+};
+
+// Integrates f over the triangle with the 7-point degree-5 rule on each of 4^levels sub-triangles.
+template <class F>
+double integrate(const Triangle& t, int levels, F f) {
+    if (levels > 0) {
+        const V3<double> ab = (t.a + t.b) * 0.5, bc = (t.b + t.c) * 0.5, ca = (t.c + t.a) * 0.5;
+        return integrate({t.a, ab, ca}, levels - 1, f) + integrate({ab, t.b, bc}, levels - 1, f) +
+               integrate({ca, bc, t.c}, levels - 1, f) + integrate({ab, bc, ca}, levels - 1, f);
+    }
+    const V3<double> n = t.area();
+    const double area = std::sqrt(pf::dot(n, n));
+    // Dunavant degree-5 rule.
+    const double w0 = 0.225, w1 = 0.132394152788506, w2 = 0.125939180544827;
+    const double a1 = 0.059715871789770, b1 = 0.470142064105115;
+    const double a2 = 0.797426985353087, b2 = 0.101286507323456;
+    auto at = [&](double l0, double l1, double l2) { return f(t.a * l0 + t.b * l1 + t.c * l2); };
+    const double s = w0 * at(1.0 / 3, 1.0 / 3, 1.0 / 3) +
+                     w1 * (at(a1, b1, b1) + at(b1, a1, b1) + at(b1, b1, a1)) +
+                     w2 * (at(a2, b2, b2) + at(b2, a2, b2) + at(b2, b2, a2));
+    return s * area;
+}
+
+const Triangle kTri{{0.1, -0.2, 0.05}, {1.3, 0.1, -0.1}, {0.4, 0.9, 0.2}};
+
+std::vector<V3<double>> field_points() {
+    const V3<double> c = kTri.centroid(), n = kTri.normal();
+    return {
+        c + n * 0.7,                          // above
+        c - n * 0.3,                          // below
+        kTri.a + n * 0.25,                    // above a vertex
+        (kTri.a + kTri.b) * 0.5 + n * -0.2,   // below an edge midpoint
+        v3<double>(2.5, 1.5, -0.4),           // off to the side
+        v3<double>(-1.0, -0.5, 0.8),
+        kTri.b + (kTri.b - kTri.c) * 0.5 + n * 0.02,  // near the plane, outside the panel
+    };
+}
+
+}  // namespace
+
+TEST_CASE("solid angle and source potential match quadrature") {
+    const V3<double> n = kTri.normal(), area = kTri.area();
+    for (const V3<double>& p : field_points()) {
+        auto h_over_r3 = [&](V3<double> x) {
+            const V3<double> r = p - x;
+            const double d = std::sqrt(pf::dot(r, r));
+            return pf::dot(n, r) / (d * d * d);
+        };
+        auto one_over_r = [&](V3<double> x) {
+            const V3<double> r = p - x;
+            return 1.0 / std::sqrt(pf::dot(r, r));
+        };
+        const double omega_q = integrate(kTri, 5, h_over_r3);
+        const double source_q = integrate(kTri, 5, one_over_r);
+        const auto k = pf::source_doublet(p, kTri.a, kTri.b, kTri.c, n, area);
+        CHECK(k.omega == doctest::Approx(omega_q).epsilon(1e-7));
+        CHECK(pf::solid_angle(p, kTri.a, kTri.b, kTri.c, area) == doctest::Approx(k.omega));
+        CHECK(k.source == doctest::Approx(source_q).epsilon(1e-7));
+    }
+}
+
+TEST_CASE("velocity kernels are the gradients of the potentials") {
+    const V3<double> n = kTri.normal(), area = kTri.area();
+    const double h = 1e-5;
+    for (const V3<double>& p : field_points()) {
+        const V3<double> axes[3] = {v3<double>(1, 0, 0), v3<double>(0, 1, 0), v3<double>(0, 0, 1)};
+        const V3<double> grad_omega = pf::solid_angle_grad(p, kTri.a, kTri.b, kTri.c);
+        const auto k = pf::source_doublet(p, kTri.a, kTri.b, kTri.c, n, area);
+        double fd_omega[3], fd_source[3];
+        for (int i = 0; i < 3; ++i) {
+            const auto plus = pf::source_doublet(p + axes[i] * h, kTri.a, kTri.b, kTri.c, n, area);
+            const auto minus = pf::source_doublet(p - axes[i] * h, kTri.a, kTri.b, kTri.c, n, area);
+            fd_omega[i] = (plus.omega - minus.omega) / (2 * h);
+            fd_source[i] = (plus.source - minus.source) / (2 * h);
+        }
+        const double scale_o = std::abs(fd_omega[0]) + std::abs(fd_omega[1]) + std::abs(fd_omega[2]);
+        const double scale_s =
+            std::abs(fd_source[0]) + std::abs(fd_source[1]) + std::abs(fd_source[2]);
+        CHECK(grad_omega.x == doctest::Approx(fd_omega[0]).scale(scale_o).epsilon(1e-6));
+        CHECK(grad_omega.y == doctest::Approx(fd_omega[1]).scale(scale_o).epsilon(1e-6));
+        CHECK(grad_omega.z == doctest::Approx(fd_omega[2]).scale(scale_o).epsilon(1e-6));
+        CHECK(k.source_grad.x == doctest::Approx(fd_source[0]).scale(scale_s).epsilon(1e-6));
+        CHECK(k.source_grad.y == doctest::Approx(fd_source[1]).scale(scale_s).epsilon(1e-6));
+        CHECK(k.source_grad.z == doctest::Approx(fd_source[2]).scale(scale_s).epsilon(1e-6));
+    }
+}
+
+TEST_CASE("panel limits: just above and below the centroid, and the self source") {
+    const V3<double> n = kTri.normal(), area = kTri.area(), c = kTri.centroid();
+    CHECK(pf::solid_angle(c + n * 1e-9, kTri.a, kTri.b, kTri.c, area) ==
+          doctest::Approx(2 * kPi));
+    CHECK(pf::solid_angle(c - n * 1e-9, kTri.a, kTri.b, kTri.c, area) ==
+          doctest::Approx(-2 * kPi));
+    // In the plane at the centroid the source potential is finite and matches the limit.
+    const double on = pf::source_doublet(c, kTri.a, kTri.b, kTri.c, n, area).source;
+    const double near = pf::source_doublet(c + n * 1e-7, kTri.a, kTri.b, kTri.c, n, area).source;
+    CHECK(on == doctest::Approx(near).epsilon(1e-6));
+    // In the plane outside the panel the solid angle vanishes.
+    CHECK(std::abs(pf::solid_angle(kTri.a * 2.0 - c, kTri.a, kTri.b, kTri.c, area)) < 1e-12);
+}
+
+TEST_CASE("solid angles of a closed surface sum to -4pi inside, 0 outside, -2pi on it") {
+    const potflow::TriMesh m = potflow::shapes::sphere(1.0, 3);
+    auto vert = [&](std::uint32_t i) {
+        const auto& v = m.vertices[i];
+        return v3<double>(v.x, v.y, v.z);
+    };
+    auto sum_at = [&](V3<double> p, std::size_t skip) {
+        double s = 0.0;
+        for (std::size_t f = 0; f < m.num_faces(); ++f) {
+            if (f == skip) {
+                continue;
+            }
+            const auto a = vert(m.faces[f][0]), b = vert(m.faces[f][1]), c = vert(m.faces[f][2]);
+            s += pf::solid_angle(p, a, b, c, pf::cross(b - a, c - a) * 0.5);
+        }
+        return s;
+    };
+    CHECK(sum_at(v3<double>(0.1, -0.2, 0.3), SIZE_MAX) == doctest::Approx(-4 * kPi));
+    CHECK(std::abs(sum_at(v3<double>(1.5, 0.2, -0.7), SIZE_MAX)) < 1e-10);
+    const auto& f0 = m.faces[17];
+    const V3<double> c = (vert(f0[0]) + vert(f0[1]) + vert(f0[2])) * (1.0 / 3.0);
+    CHECK(sum_at(c, 17) == doctest::Approx(-2 * kPi).epsilon(1e-9));
+}
+
+TEST_CASE("far-field forms converge to the exact kernels at second order") {
+    const V3<double> n = kTri.normal(), area = kTri.area(), c = kTri.centroid();
+    const double a = std::sqrt(pf::dot(area, area));
+    const V3<double> dir = pf::make_v3(0.48, -0.6, 0.64);
+    double prev_err = 0.0;
+    for (double dist : {10.0, 20.0, 40.0}) {
+        const V3<double> p = c + dir * dist;
+        const auto k = pf::source_doublet(p, kTri.a, kTri.b, kTri.c, n, area);
+        const double err_o = std::abs(pf::solid_angle_far(p, c, area) / k.omega - 1);
+        const double err_s = std::abs(pf::source_far(p, c, a) / k.source - 1);
+        CHECK(err_o < 2.0 / (dist * dist));
+        CHECK(err_s < 2.0 / (dist * dist));
+        if (prev_err > 0) {
+            CHECK(err_o < prev_err / 3.0);
+        }
+        prev_err = err_o;
+        const V3<double> g = pf::solid_angle_grad(p, kTri.a, kTri.b, kTri.c);
+        const V3<double> gf = pf::solid_angle_grad_far(p, c, area);
+        const V3<double> sg = pf::source_grad_far(p, c, a);
+        CHECK(std::sqrt(pf::dot(g - gf, g - gf) / pf::dot(g, g)) < 4.0 / (dist * dist));
+        CHECK(std::sqrt(pf::dot(k.source_grad - sg, k.source_grad - sg) /
+                        pf::dot(k.source_grad, k.source_grad)) < 4.0 / (dist * dist));
+    }
+}
+
+TEST_CASE("float kernels agree with double to single precision") {
+    const V3<double> n = kTri.normal(), area = kTri.area();
+    auto f = [](V3<double> v) { return pf::make_v3(float(v.x), float(v.y), float(v.z)); };
+    for (const V3<double>& p : field_points()) {
+        const auto kd = pf::source_doublet(p, kTri.a, kTri.b, kTri.c, n, area);
+        const auto kf = pf::source_doublet(f(p), f(kTri.a), f(kTri.b), f(kTri.c), f(n), f(area));
+        CHECK(kf.omega == doctest::Approx(kd.omega).epsilon(2e-5));
+        CHECK(kf.source == doctest::Approx(kd.source).epsilon(2e-5));
+    }
+}
+
+TEST_CASE("poly_atan2 and poly_log are accurate to a few float ulp") {
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-10.f, 10.f);
+    float worst_atan = 0.f;
+    for (int i = 0; i < 200000; ++i) {
+        const float y = u(rng), x = u(rng);
+        const double exact = std::atan2(double(y), double(x));
+        worst_atan = std::max(worst_atan, float(std::abs(pf::poly_atan2(y, x) - exact)));
+    }
+    CHECK(worst_atan < 1e-6f);
+    CHECK(pf::poly_atan2(0.f, 0.f) == 0.f);
+    CHECK(pf::poly_atan2(0.f, -1.f) == doctest::Approx(kPi));
+    CHECK(pf::poly_atan2(-1.f, 0.f) == doctest::Approx(-kPi / 2));
+
+    float worst_log = 0.f;
+    std::uniform_real_distribution<float> e(-30.f, 30.f);
+    for (int i = 0; i < 200000; ++i) {
+        const float x = std::exp2(e(rng));
+        const double exact = std::log(double(x));
+        const float got = pf::poly_log<float, std::int32_t>(x);
+        worst_log = std::max(worst_log, float(std::abs(got - exact) / std::max(1.0, std::abs(exact))));
+    }
+    CHECK(worst_log < 4e-7f);
+}

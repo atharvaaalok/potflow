@@ -6,7 +6,9 @@ FetchContent_MakeAvailable(doctest)
 
 add_executable(potflow_tests
     main.cpp
+    test_kernels.cpp
     test_mesh.cpp
 )
 target_link_libraries(potflow_tests PRIVATE potflow::core doctest::doctest potflow_warnings)
+target_include_directories(potflow_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME potflow_tests COMMAND potflow_tests)
