@@ -6,6 +6,7 @@ add_library(potflow_core STATIC
     core/mesh_io.cpp
     core/mesh_repair.cpp
     core/parallel.cpp
+    core/preconditioner.cpp
     core/reference_backend.cpp
     core/shapes.cpp
     core/solver.cpp

@@ -1,5 +1,6 @@
 #include "potflow/solver.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
@@ -8,6 +9,7 @@
 #include "core/geometry.hpp"
 #include "core/gmres.hpp"
 #include "core/parallel.hpp"
+#include "core/preconditioner.hpp"
 
 namespace potflow {
 namespace {
@@ -26,6 +28,7 @@ struct Solver::Impl {
     Vec3d wake_dir{};
     detail::Geometry geo;
     std::unique_ptr<detail::Backend> backend;
+    std::unique_ptr<detail::Preconditioner> preconditioner;
 
     void build(const Vec3d& dir) {
         detail::WakeOptions w;
@@ -44,6 +47,12 @@ struct Solver::Impl {
             break;
         default:
             throw std::runtime_error("potflow: this backend is not available in this build");
+        }
+        // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
+        // other bodies get it only if they turn out to need it (see solve_mu).
+        preconditioner.reset();
+        if (options.preconditioner_radius > 0 && geo.wake.count() > 0) {
+            make_preconditioner();
         }
         built = true;
         wake_dir = dir;
@@ -73,6 +82,15 @@ struct Solver::Impl {
 
     // Solves A mu = S sigma for the given conditions' onset flows (all sharing the current
     // geometry), k = conditions.size() right-hand sides solved together.
+    void make_preconditioner() {
+        preconditioner =
+            std::make_unique<detail::Preconditioner>(geo, options.preconditioner_radius);
+    }
+
+    // Smooth closed bodies converge in a handful of iterations without preconditioning, faster than
+    // building it; bodies with thin regions do not.
+    static constexpr int kUnaidedIterations = 10;
+
     std::vector<double> solve_mu(std::span<const Conditions> conds, detail::GmresStats& stats) {
         const detail::PanelSet& b = geo.body;
         const std::size_t n = b.count();
@@ -86,12 +104,34 @@ struct Solver::Impl {
             }
         }
         backend->source(sigma.data(), rhs.data(), k);
+        const detail::BlockOperator apply = [this](const double* x, double* y, int kk) {
+            backend->apply(x, y, kk);
+        };
+        const detail::BlockOperator precondition = [this](const double* r, double* z, int kk) {
+            preconditioner->apply(r, z, kk);
+        };
         detail::GmresOptions go;
         go.tolerance = options.tolerance;
         go.max_iterations = options.max_iterations;
-        stats = detail::gmres(
-            n, k, [&](const double* x, double* y, int kk) { backend->apply(x, y, kk); }, rhs.data(),
-            mu.data(), go);
+        if (preconditioner) {
+            stats = detail::gmres(n, k, apply, rhs.data(), mu.data(), go, precondition);
+            return mu;
+        }
+        const bool can_precondition = options.preconditioner_radius > 0;
+        if (can_precondition) {
+            go.max_iterations = std::min(go.max_iterations, kUnaidedIterations);
+        }
+        stats = detail::gmres(n, k, apply, rhs.data(), mu.data(), go);
+        if (!stats.converged && can_precondition && stats.iterations < options.max_iterations) {
+            // Continue from the current iterate, preconditioned from now on.
+            make_preconditioner();
+            go.max_iterations = options.max_iterations - stats.iterations;
+            const detail::GmresStats more =
+                detail::gmres(n, k, apply, rhs.data(), mu.data(), go, precondition);
+            stats.iterations += more.iterations;
+            stats.residual = more.residual;
+            stats.converged = more.converged;
+        }
         return mu;
     }
 

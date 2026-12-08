@@ -4,3 +4,6 @@ target_link_libraries(compare_backends PRIVATE potflow::core potflow_warnings)
 add_executable(operator_throughput operator_throughput.cpp)
 target_link_libraries(operator_throughput PRIVATE potflow::core potflow_warnings)
 target_include_directories(operator_throughput PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
+add_executable(iterations iterations.cpp)
+target_link_libraries(iterations PRIVATE potflow::core potflow_warnings)

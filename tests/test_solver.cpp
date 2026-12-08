@@ -50,7 +50,8 @@ Errors cp_errors(Solver& solver, const Result& r, double a, double b, double c, 
     Errors e;
     for (std::size_t f = 0; f < m.num_faces(); ++f) {
         const Vec3d centroid =
-            (m.vertices[m.faces[f][0]] + m.vertices[m.faces[f][1]] + m.vertices[m.faces[f][2]]) / 3.0;
+            (m.vertices[m.faces[f][0]] + m.vertices[m.faces[f][1]] + m.vertices[m.faces[f][2]]) /
+            3.0;
         const double err = std::abs(r.cp[f] - ellipsoid_cp(a, b, c, centroid, u));
         e.rms += err * err;
         e.max = std::max(e.max, err);
@@ -75,9 +76,8 @@ TEST_CASE("sphere: Cp converges to 1 - 9/4 sin^2 and the drag vanishes") {
         c.velocity = {1, 0, 0};
         const Result r = s.solve(c);
         const Errors e = cp_errors(s, r, 1, 1, 1, c.velocity);
-        MESSAGE("sphere level " << level << ": " << s.stats().panels << " panels, Cp rms "
-                                << e.rms << " max " << e.max << ", " << r.iterations
-                                << " iterations");
+        MESSAGE("sphere level " << level << ": " << s.stats().panels << " panels, Cp rms " << e.rms
+                                << " max " << e.max << ", " << r.iterations << " iterations");
         CHECK(r.residual < 1e-6);
         CHECK(e.rms < prev);
         prev = e.rms;
@@ -124,8 +124,8 @@ TEST_CASE("velocity in the flow matches the exact sphere solution") {
     Conditions c;
     c.velocity = {2, 0, 0};
     const Result r = s.solve(c);
-    const std::vector<Vec3d> pts = {{0, 1.5, 0}, {1.2, 0.9, -0.4}, {-2.0, 0.3, 0.1},
-                                    {0.1, 0.2, -0.3}};
+    const std::vector<Vec3d> pts = {
+        {0, 1.5, 0}, {1.2, 0.9, -0.4}, {-2.0, 0.3, 0.1}, {0.1, 0.2, -0.3}};
     const std::vector<Vec3d> v = s.velocity_at(pts, c, r);
     for (std::size_t i = 0; i < 3; ++i) {
         // Perturbation potential U a^3 x / (2 r^3), here with U = 2 and a = 1.
@@ -161,4 +161,20 @@ TEST_CASE("NACA 0012 wing: sheds a wake from its trailing edge and lifts") {
     CHECK(slope > 3.9);
     CHECK(slope < 4.6);
     CHECK(cl[0] / cl[1] == doctest::Approx(0.5).epsilon(0.02));  // linear in alpha
+}
+
+TEST_CASE("near-field preconditioning: same lifting solution in far fewer iterations") {
+    const TriMesh wing = shapes::naca_wing("2412", 1.0, 5.0, 20, 16);
+    Conditions c;
+    const double al = 5 * kPi / 180;
+    c.velocity = {std::cos(al), 0, std::sin(al)};
+    SolverOptions plain = reference();
+    plain.preconditioner_radius = 0;
+    const Result a = Solver(wing, plain).solve(c);
+    const Result b = Solver(wing, reference()).solve(c);
+    MESSAGE("iterations: " << a.iterations << " unpreconditioned, " << b.iterations
+                           << " preconditioned");
+    CHECK(b.iterations <= 15);
+    CHECK(b.iterations * 4 < a.iterations);
+    CHECK(norm(a.force - b.force) < 1e-4 * norm(a.force));
 }
