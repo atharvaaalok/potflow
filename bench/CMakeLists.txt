@@ -1,0 +1,2 @@
+add_executable(compare_backends compare_backends.cpp)
+target_link_libraries(compare_backends PRIVATE potflow::core potflow_warnings)

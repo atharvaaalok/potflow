@@ -7,6 +7,7 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 option(POTFLOW_BUILD_TESTS "Build the C++ tests" ${PROJECT_IS_TOP_LEVEL})
+option(POTFLOW_BUILD_BENCH "Build the benchmarks" ${PROJECT_IS_TOP_LEVEL})
 option(POTFLOW_BUILD_PYTHON "Build the Python extension module" OFF)
 option(POTFLOW_NATIVE "Tune the CPU code for this machine only (-march=native)" OFF)
 
@@ -40,4 +41,8 @@ endif()
 if(POTFLOW_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(POTFLOW_BUILD_BENCH)
+    add_subdirectory(bench)
 endif()
