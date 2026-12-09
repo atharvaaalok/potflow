@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -38,6 +39,17 @@ struct Solver::Impl {
     // other bodies get it once they turn out to need it (see solve_mu).
     bool needs_preconditioner = false;
 
+    // Compressibility. The linearized flow at Mach number M about an axis e (the wake direction),
+    // beta^2 phi_ee + phi_tt = 0 with t across e, is incompressible flow about the body stretched
+    // by 1/beta along e, beta = sqrt(1 - M^2), whose potential is beta phi, in the onset flow with
+    // its components across e scaled by beta: then zero normal mass flux on the body,
+    // (V + (beta^2 phi_e, phi_t)).n = 0, is that flow's zero normal velocity. `flow` is the
+    // stretched geometry the backend works on (geo, the physical one, when mach is 0).
+    double mach = 0, beta = 1;
+    Vec3d axis{};
+    detail::Geometry flow;
+    [[nodiscard]] const detail::Geometry& solving() const { return mach > 0 ? flow : geo; }
+
     void build(const Vec3d& dir) {
         detail::WakeOptions w;
         w.direction = dir;
@@ -46,6 +58,8 @@ struct Solver::Impl {
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
         backend.reset();
         preconditioner.reset();
+        mach = 0, beta = 1;
+        flow = {};
         // Wakes couple surfaces strongly, and a sheet's condition (its normal velocity) is less
         // well conditioned than a closed body's.
         needs_preconditioner = geo.wake.count() > 0 || geo.sheet_panels > 0;
@@ -53,22 +67,23 @@ struct Solver::Impl {
         wake_dir = dir;
     }
 
-    // The backend for the geometry built.
+    // The backend for the geometry solved.
     void make_backend() {
+        const detail::Geometry& g = solving();
         detail::BackendOptions bo;
         bo.far_field_ratio = options.far_field;
         bo.tree_theta = options.tree_theta;
         switch (options.backend) {
         case Backend::Reference:
-            backend = detail::make_reference_backend(geo);
+            backend = detail::make_reference_backend(g);
             break;
         case Backend::Cpu:
-            backend = detail::make_cpu_backend(geo, bo);
+            backend = detail::make_cpu_backend(g, bo);
             break;
         case Backend::Metal: {
             std::string why = "this build has no Metal backend";
 #if defined(POTFLOW_HAVE_METAL)
-            backend = detail::make_metal_backend(geo, bo, &why);
+            backend = detail::make_metal_backend(g, bo, &why);
 #endif
             if (!backend) {
                 throw std::runtime_error("potflow: Metal backend unavailable: " + why);
@@ -78,7 +93,7 @@ struct Solver::Impl {
         case Backend::Cuda: {
             std::string why = "this build has no CUDA backend";
 #if defined(POTFLOW_HAVE_CUDA)
-            backend = detail::make_cuda_backend(geo, bo, &why);
+            backend = detail::make_cuda_backend(g, bo, &why);
 #endif
             if (!backend) {
                 throw std::runtime_error("potflow: CUDA backend unavailable: " + why);
@@ -88,18 +103,18 @@ struct Solver::Impl {
         case Backend::Auto:
             // Below a few thousand panels launch latency outweighs a GPU's throughput (M4 Max:
             // even at 5k panels, 2.5-4.5x faster at 13k-33k).
-            if (geo.body.count() >= kGpuMinPanels) {
+            if (g.body.count() >= kGpuMinPanels) {
 #if defined(POTFLOW_HAVE_CUDA)
-                backend = detail::make_cuda_backend(geo, bo);
+                backend = detail::make_cuda_backend(g, bo);
 #endif
 #if defined(POTFLOW_HAVE_METAL)
                 if (!backend) {
-                    backend = detail::make_metal_backend(geo, bo);
+                    backend = detail::make_metal_backend(g, bo);
                 }
 #endif
             }
             if (!backend) {
-                backend = detail::make_cpu_backend(geo, bo);
+                backend = detail::make_cpu_backend(g, bo);
             }
             break;
         default:
@@ -120,15 +135,38 @@ struct Solver::Impl {
         return options.wakes && !options.wake_direction && geo.sharp_edges > 0;
     }
 
-    // Makes the geometry right for a freestream direction, and with `solving` the backend.
-    void prepare(const Vec3d& velocity, bool solving = true) {
-        Vec3d dir =
+    // The direction wakes stream along, and compressibility's axis, for a freestream.
+    [[nodiscard]] Vec3d direction(const Vec3d& velocity) const {
+        const Vec3d dir =
             options.wake_direction ? normalized(*options.wake_direction) : normalized(velocity);
-        if (norm(dir) == 0) {
-            dir = {1, 0, 0};
+        return norm(dir) == 0 ? Vec3d{1, 0, 0} : dir;
+    }
+
+    // Whether the problem as made serves a condition.
+    [[nodiscard]] bool serves(const Conditions& c) const {
+        const Vec3d dir = direction(c.velocity);
+        return built && c.mach == mach &&
+               (!direction_dependent() || norm(dir - wake_dir) <= 1e-9) &&
+               (mach == 0 || norm(dir - axis) <= 1e-9);
+    }
+
+    // Makes the geometry right for a freestream direction, and with `solving` the problem solved
+    // (for a Mach number) and the backend.
+    void prepare(const Vec3d& velocity, double m, bool solving = true) {
+        if (!(m >= 0 && m < 1)) {
+            throw std::invalid_argument("potflow: the Mach number must be at least 0 and below 1");
         }
+        const Vec3d dir = direction(velocity);
         if (!built || (direction_dependent() && norm(dir - wake_dir) > 1e-9)) {
             build(dir);
+        }
+        if (solving && (m != mach || (m > 0 && norm(dir - axis) > 1e-9))) {
+            backend.reset();
+            preconditioner.reset();
+            mach = m;
+            beta = std::sqrt(1 - m * m);
+            axis = dir;
+            flow = m > 0 ? detail::stretched(geo, axis, 1 / beta) : detail::Geometry{};
         }
         if (solving && !backend) {
             make_backend();
@@ -140,14 +178,52 @@ struct Solver::Impl {
         return c.velocity - cross(c.rotation, r_local - ref_local);
     }
 
-    // sigma (n) <- the source strengths for a condition: minus the onset flow's normal component
-    // on closed bodies; none on thin sheets.
+    // A velocity of the physical flow in the problem solved: components across the axis times beta.
+    [[nodiscard]] Vec3d to_solved(const Vec3d& v) const {
+        return mach > 0 ? v * beta + axis * ((1 - beta) * dot(v, axis)) : v;
+    }
+    // A point of the physical flow in the problem solved: stretched by 1/beta along the axis.
+    [[nodiscard]] Vec3d to_solved_point(const Vec3d& p) const {
+        return mach > 0 ? p + axis * ((1 / beta - 1) * dot(p, axis)) : p;
+    }
+    // A perturbation velocity of the problem solved in the physical flow: grad(Phi / beta) with
+    // Phi's derivative along the axis taken over the stretched length, so divided by beta^2 along
+    // the axis and by beta across it.
+    [[nodiscard]] Vec3d to_physical(const Vec3d& g) const {
+        return mach > 0 ? (g + axis * ((1 / beta - 1) * dot(g, axis))) / beta : g;
+    }
+
+    // The onset flow at panel i's centroid, in the problem solved.
+    [[nodiscard]] Vec3d panel_onset(const Conditions& c, std::size_t i, const Vec3d& ref) const {
+        return to_solved(onset(c, geo.body.centroid[i], ref));
+    }
+
+    // sigma (n) <- the source strengths for a condition in the problem solved: minus the onset
+    // flow's normal component on closed bodies; none on thin sheets.
     void sources(const Conditions& c, double* sigma) const {
-        const detail::PanelSet& b = geo.body;
+        const detail::Geometry& s = solving();
         const Vec3d ref = c.reference_point - geo.origin;
-        for (std::size_t i = 0; i < b.count(); ++i) {
-            sigma[i] = geo.is_sheet(i) ? 0.0 : -dot(b.normal[i], onset(c, b.centroid[i], ref));
+        for (std::size_t i = 0; i < s.body.count(); ++i) {
+            sigma[i] = s.is_sheet(i) ? 0.0 : -dot(s.body.normal[i], panel_onset(c, i, ref));
         }
+    }
+
+    // Pressure coefficient where the speed is sqrt(q2) times the freestream's: Bernoulli's, or in
+    // compressible flow the isentropic relation for air (gamma = 1.4), down to vacuum:
+    // Cp = 2 / (gamma M^2) ((1 + (gamma - 1) / 2 M^2 (1 - q2))^(gamma / (gamma - 1)) - 1).
+    [[nodiscard]] double pressure(double q2) const {
+        if (mach == 0) {
+            return 1 - q2;
+        }
+        const double m2 = mach * mach;
+        const double t = std::max(0.0, 1 + 0.2 * m2 * (1 - q2));
+        return (t * t * t * std::sqrt(t) - 1) / (0.7 * m2);
+    }
+    // The q2 above which the flow is supersonic, where M^2 q2 = 1 + (gamma - 1) / 2 M^2 (1 - q2)
+    // (the local speed of sound); infinite for incompressible flow.
+    [[nodiscard]] double sonic_q2() const {
+        const double m2 = mach * mach;
+        return mach > 0 ? (1 + 0.2 * m2) / (1.2 * m2) : std::numeric_limits<double>::infinity();
     }
 
     // Smooth closed bodies converge in a handful of iterations without preconditioning, faster than
@@ -165,7 +241,7 @@ struct Solver::Impl {
         if (radius > 0) {
             make = [this] {
                 if (!preconditioner) {
-                    preconditioner = std::make_unique<detail::Preconditioner>(geo, radius);
+                    preconditioner = std::make_unique<detail::Preconditioner>(solving(), radius);
                 }
                 return detail::BlockOperator([this](const double* r, double* z, int kk) {
                     preconditioner->apply(r, z, kk);
@@ -192,12 +268,13 @@ struct Solver::Impl {
         backend->source(sigma.data(), rhs.data(), k);
         // A sheet's row: its (scaled) normal velocity from the panels equals minus the onset
         // flow's, times 4 pi as the operators are.
-        for (std::size_t c = 0; c < conds.size() && geo.sheet_panels > 0; ++c) {
+        const detail::Geometry& s = solving();
+        for (std::size_t c = 0; c < conds.size() && s.sheet_panels > 0; ++c) {
             const Vec3d ref = conds[c].reference_point - geo.origin;
             for (std::size_t i = 0; i < n; ++i) {
-                if (geo.is_sheet(i)) {
+                if (s.is_sheet(i)) {
                     rhs[c * n + i] -=
-                        4 * std::numbers::pi * dot(geo.sheet[i], onset(conds[c], b.centroid[i], ref));
+                        4 * std::numbers::pi * dot(s.sheet[i], panel_onset(conds[c], i, ref));
                 }
             }
         }
@@ -253,7 +330,7 @@ struct Solver::Impl {
             std::vector<Vec3d> at;
             for (std::size_t i = 0; i < n; ++i) {
                 if (geo.is_sheet(i)) {
-                    at.push_back(b.centroid[i]);
+                    at.push_back(solving().body.centroid[i]);
                 }
             }
             std::vector<Vec3d> grad(at.size());
@@ -262,10 +339,18 @@ struct Solver::Impl {
             backend->velocity(at.data(), at.size(), mu.data(), sigma.data(), grad.data());
             for (std::size_t i = 0, q = 0; i < n; ++i) {
                 if (geo.is_sheet(i)) {
-                    mean[i] = onset(c, b.centroid[i], ref) + grad[q++] * kInv4Pi;
+                    mean[i] = onset(c, b.centroid[i], ref) + to_physical(grad[q++] * kInv4Pi);
                 }
             }
         }
+        // The physical perturbation potential, on the physical surface.
+        if (mach > 0) {
+            for (double& m : mu) {
+                m /= beta;
+            }
+        }
+        const double sonic = sonic_q2();
+        double area = 0, supersonic = 0;
         for (std::size_t i = 0; i < n; ++i) {
             Vec3d g{};
             for (std::uint32_t k = geo.grad_offset[i]; k < geo.grad_offset[i + 1]; ++k) {
@@ -281,13 +366,22 @@ struct Solver::Impl {
                 const Vec3d tangential = mean[i] - b.normal[i] * dot(mean[i], b.normal[i]);
                 r.velocity[i] = tangential + g * 0.5;
                 r.velocity_back[i] = tangential - g * 0.5;
-                r.cp[i] = 1.0 - dot(r.velocity[i], r.velocity[i]) * inv_v2;
-                r.cp_back[i] = 1.0 - dot(r.velocity_back[i], r.velocity_back[i]) * inv_v2;
+                const double q2 = dot(r.velocity[i], r.velocity[i]) * inv_v2;
+                const double q2_back = dot(r.velocity_back[i], r.velocity_back[i]) * inv_v2;
+                r.cp[i] = pressure(q2);
+                r.cp_back[i] = pressure(q2_back);
+                const double a = norm(b.area[i]);
+                area += 2 * a;
+                supersonic += a * ((q2 > sonic ? 1.0 : 0.0) + (q2_back > sonic ? 1.0 : 0.0));
                 f = b.area[i] * ((r.cp_back[i] - r.cp[i]) * r.dynamic_pressure);
             } else {
                 const Vec3d on = onset(c, b.centroid[i], ref);
                 r.velocity[i] = on - b.normal[i] * dot(on, b.normal[i]) + g;
-                r.cp[i] = 1.0 - dot(r.velocity[i], r.velocity[i]) * inv_v2;
+                const double q2 = dot(r.velocity[i], r.velocity[i]) * inv_v2;
+                r.cp[i] = pressure(q2);
+                const double a = norm(b.area[i]);
+                area += a;
+                supersonic += q2 > sonic ? a : 0.0;
                 f = b.area[i] * (-r.cp[i] * r.dynamic_pressure);
                 if (sheets) {
                     r.velocity_back[i] = r.velocity[i];
@@ -297,6 +391,7 @@ struct Solver::Impl {
             r.force += f;
             r.moment += cross(b.centroid[i] - ref, f);
         }
+        r.supersonic_fraction = area > 0 ? supersonic / area : 0.0;
         r.potential = std::move(mu);
         return r;
     }
@@ -317,7 +412,7 @@ Solver::~Solver() = default;
 Solver::Solver(Solver&&) noexcept = default;
 Solver& Solver::operator=(Solver&&) noexcept = default;
 
-void Solver::prepare(const Vec3d& freestream) { impl_->prepare(freestream, false); }
+void Solver::prepare(const Vec3d& freestream) { impl_->prepare(freestream, 0, false); }
 
 Result Solver::solve(const Conditions& conditions) {
     return std::move(solve_all(std::span<const Conditions>(&conditions, 1)).front());
@@ -330,17 +425,12 @@ std::vector<Result> Solver::solve_all(std::span<const Conditions> conditions) {
         if (done[first]) {
             continue;
         }
-        impl_->prepare(conditions[first].velocity);
-        // Conditions that share this geometry: all of them, unless the wakes follow the
-        // freestream; then those streaming the same way.
-        const bool any_direction = !impl_->direction_dependent();
+        impl_->prepare(conditions[first].velocity, conditions[first].mach);
+        // Conditions that share this problem: all of them, unless the wakes or the compressibility
+        // correction follow the freestream (then those streaming the same way), at one Mach number.
         std::vector<std::size_t> group;
         for (std::size_t i = first; i < conditions.size(); ++i) {
-            if (done[i]) {
-                continue;
-            }
-            const Vec3d dir = normalized(conditions[i].velocity);
-            if (any_direction || norm(dir - impl_->wake_dir) <= 1e-9) {
+            if (!done[i] && impl_->serves(conditions[i])) {
                 group.push_back(i);
             }
         }
@@ -372,6 +462,7 @@ std::vector<Result> Solver::solve_all(std::span<const Conditions> conditions) {
                 unit[a].velocity = a < 3 ? axes[a] : Vec3d{};
                 unit[a].rotation = a < 3 ? Vec3d{} : axes[a - 3];
                 unit[a].reference_point = impl_->geo.origin;
+                unit[a].mach = impl_->mach;
             }
             const std::vector<double> mu_unit = impl_->solve_mu(unit, stats);
             for (std::size_t i : group) {
@@ -398,7 +489,7 @@ std::vector<Result> Solver::solve_all(std::span<const Conditions> conditions) {
 
 std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Result& result) {
     const Conditions& c = result.conditions;
-    impl_->prepare(c.velocity);
+    impl_->prepare(c.velocity, c.mach);
     const detail::Geometry& g = impl_->geo;
     const std::size_t n = g.body.count();
     if (result.potential.size() != n) {
@@ -407,14 +498,24 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
     const Vec3d ref = c.reference_point - g.origin;
     std::vector<double> sigma(n);
     impl_->sources(c, sigma.data());
-    std::vector<Vec3d> local(points.size()), grad(points.size());
+    std::vector<Vec3d> local(points.size()), at(points.size()), grad(points.size());
     for (std::size_t i = 0; i < points.size(); ++i) {
         local[i] = points[i] - g.origin;
+        at[i] = impl_->to_solved_point(local[i]);
     }
-    impl_->backend->velocity(local.data(), local.size(), result.potential.data(), sigma.data(),
+    // The potential of the problem solved: beta times the physical one.
+    std::vector<double> mu;
+    if (impl_->mach > 0) {
+        mu = result.potential;
+        for (double& m : mu) {
+            m *= impl_->beta;
+        }
+    }
+    impl_->backend->velocity(at.data(), at.size(),
+                             impl_->mach > 0 ? mu.data() : result.potential.data(), sigma.data(),
                              grad.data());
     for (std::size_t i = 0; i < points.size(); ++i) {
-        grad[i] = Impl::onset(c, local[i], ref) + grad[i] * kInv4Pi;
+        grad[i] = Impl::onset(c, local[i], ref) + impl_->to_physical(grad[i] * kInv4Pi);
     }
     return grad;
 }

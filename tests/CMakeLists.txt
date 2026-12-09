@@ -14,6 +14,7 @@ add_executable(potflow_tests
     test_blocks.cpp
     test_wakes.cpp
     test_sheets.cpp
+    test_compressible.cpp
 )
 target_link_libraries(potflow_tests PRIVATE potflow::core doctest::doctest potflow_warnings)
 target_include_directories(potflow_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)

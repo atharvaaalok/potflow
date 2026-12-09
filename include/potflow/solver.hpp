@@ -30,7 +30,9 @@ struct SolverOptions {
     // box edges are 90.
     double trailing_edge_angle = 135.0;
     // Wake direction. Unset: along each freestream (re-solving when it changes direction).
-    // Set: fixed, so any number of freestream directions share one solve.
+    // Set: fixed, so any number of freestream directions share one solve; also the axis of
+    // compressible conditions' correction (see Conditions::mach), which is then approximate by
+    // second order in the freestream's angle to it.
     std::optional<Vec3d> wake_direction;
 
     // Faces meeting at more than this angle do not share surface-gradient stencils.
@@ -69,6 +71,11 @@ struct Conditions {
     Vec3d rotation{0, 0, 0};         // body angular velocity, rad per unit time
     Vec3d reference_point{0, 0, 0};  // centre of rotation and of moments
     double density = 1.225;          // for dimensional forces; Cp does not depend on it
+    // Freestream Mach number, below 1. Above 0, subsonic compressibility: the linearized
+    // (Prandtl-Glauert) flow, solved as incompressible flow about the body stretched along the
+    // freestream (Goethert's rule), with the isentropic relation for pressure. It holds while
+    // the flow stays subsonic everywhere; 0 is incompressible flow.
+    double mach = 0;
 };
 
 struct Result {
@@ -80,11 +87,16 @@ struct Result {
     std::vector<double> cp_back;
     std::vector<Vec3d> velocity_back;
     // Perturbation potential per face (the doublet strength); on a thin sheet, its jump from the
-    // back side to the front.
+    // back side to the front. With compressibility, the physical flow's.
     std::vector<double> potential;
     Vec3d force{};                  // pressure force on the body
     Vec3d moment{};                 // about the reference point
     double dynamic_pressure = 0;    // 0.5 * density * |velocity|^2
+    // Fraction of the surface's area (counting both sides of thin sheets) where compressible flow
+    // is locally supersonic, which the compressibility correction does not hold for; 0 for
+    // incompressible flow. Singular spots, such as where a wing's flat tip meets its trailing
+    // edge, make it slightly positive.
+    double supersonic_fraction = 0;
     int iterations = 0;             // linear-solver iterations
     double residual = 0;            // final relative residual
     Conditions conditions;          // what was solved for
