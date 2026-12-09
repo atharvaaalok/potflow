@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/edge_sort.hpp"
 #include "potflow/mesh.hpp"
 
 namespace potflow {
@@ -38,6 +39,47 @@ double bbox_diagonal(const std::vector<Vec3d>& v) {
     return norm(hi - lo);
 }
 
+// Open addressing from cell keys (below 2^63) to the last vertex kept in each cell.
+class CellTable {
+public:
+    explicit CellTable(std::size_t n) {
+        std::size_t capacity = 16;
+        while (capacity < 2 * n) {
+            capacity <<= 1;
+        }
+        keys_.assign(capacity, kEmpty);
+        heads_.resize(capacity);
+        mask_ = capacity - 1;
+    }
+
+    // The slot of key: its head if `found`, else where to put it.
+    std::uint32_t& slot(std::uint64_t key, bool& found) {
+        std::size_t i = (key * 0x9E3779B97F4A7C15ull >> 20) & mask_;
+        while (keys_[i] != key && keys_[i] != kEmpty) {
+            i = (i + 1) & mask_;
+        }
+        found = keys_[i] == key;
+        keys_[i] = key;
+        return heads_[i];
+    }
+
+    [[nodiscard]] std::uint32_t head(std::uint64_t key) const {
+        for (std::size_t i = (key * 0x9E3779B97F4A7C15ull >> 20) & mask_; keys_[i] != kEmpty;
+             i = (i + 1) & mask_) {
+            if (keys_[i] == key) {
+                return heads_[i];
+            }
+        }
+        return kNone;
+    }
+
+private:
+    static constexpr std::uint64_t kEmpty = ~std::uint64_t{0};
+    std::vector<std::uint64_t> keys_;
+    std::vector<std::uint32_t> heads_;
+    std::size_t mask_ = 0;
+};
+
 // Merges vertices closer than h, keeping the first one seen. Returns the old-to-new index map and
 // the number of vertices merged away.
 std::size_t weld(std::vector<Vec3d>& verts, double h, std::vector<std::uint32_t>& remap) {
@@ -46,17 +88,17 @@ std::size_t weld(std::vector<Vec3d>& verts, double h, std::vector<std::uint32_t>
         std::iota(remap.begin(), remap.end(), 0u);
         return 0;
     }
-    const double inv = 1.0 / h;
-    auto cell = [&](double c) { return static_cast<std::int64_t>(std::floor(c * inv)); };
+    // Cells a little over 2h wide: a vertex within h of p lies in p's cell or, along each axis, in
+    // the neighbour on the side of the cell's middle p is on: 8 cells to search, not 27.
+    const double inv = 1.0 / (2.000001 * h);
     auto key = [](std::int64_t i, std::int64_t j, std::int64_t k) {
-        // 21 bits per axis is enough for 2 million cells per side of the bounding box at the
+        // 21 bits per axis is enough for 1 million cells per side of the bounding box at the
         // default tolerance; collisions beyond that only cost a distance check.
         constexpr std::int64_t m = (1 << 21) - 1;
         return static_cast<std::uint64_t>((i & m) | ((j & m) << 21) | ((k & m) << 42));
     };
 
-    std::unordered_map<std::uint64_t, std::uint32_t> head;  // cell -> first kept vertex in cell
-    head.reserve(verts.size());
+    CellTable head(verts.size());
     std::vector<std::uint32_t> next;  // chain of kept vertices sharing a cell
     std::vector<Vec3d> kept;
     kept.reserve(verts.size());
@@ -64,29 +106,32 @@ std::size_t weld(std::vector<Vec3d>& verts, double h, std::vector<std::uint32_t>
 
     for (std::size_t v = 0; v < verts.size(); ++v) {
         const Vec3d p = verts[v];
-        const std::int64_t ci = cell(p.x), cj = cell(p.y), ck = cell(p.z);
+        const double x = p.x * inv, y = p.y * inv, z = p.z * inv;
+        const double fx = std::floor(x), fy = std::floor(y), fz = std::floor(z);
+        const auto ci = static_cast<std::int64_t>(fx), cj = static_cast<std::int64_t>(fy),
+                   ck = static_cast<std::int64_t>(fz);
+        const std::int64_t si = x - fx < 0.5 ? -1 : 1, sj = y - fy < 0.5 ? -1 : 1,
+                           sk = z - fz < 0.5 ? -1 : 1;
         std::uint32_t found = kNone;
-        for (std::int64_t di = -1; di <= 1 && found == kNone; ++di) {
-            for (std::int64_t dj = -1; dj <= 1 && found == kNone; ++dj) {
-                for (std::int64_t dk = -1; dk <= 1 && found == kNone; ++dk) {
-                    auto it = head.find(key(ci + di, cj + dj, ck + dk));
-                    for (std::uint32_t q = it == head.end() ? kNone : it->second; q != kNone;
-                         q = next[q]) {
-                        const Vec3d d = kept[q] - p;
-                        if (dot(d, d) <= h2) {
-                            found = q;
-                            break;
-                        }
-                    }
+        for (int c = 0; c < 8 && found == kNone; ++c) {
+            const std::uint64_t cell = key(ci + ((c & 1) != 0 ? si : 0),
+                                           cj + ((c & 2) != 0 ? sj : 0),
+                                           ck + ((c & 4) != 0 ? sk : 0));
+            for (std::uint32_t q = head.head(cell); q != kNone; q = next[q]) {
+                const Vec3d d = kept[q] - p;
+                if (dot(d, d) <= h2) {
+                    found = q;
+                    break;
                 }
             }
         }
         if (found == kNone) {
             found = static_cast<std::uint32_t>(kept.size());
             kept.push_back(p);
-            auto [it, inserted] = head.try_emplace(key(ci, cj, ck), found);
-            next.push_back(inserted ? kNone : it->second);
-            it->second = found;
+            bool had = false;
+            std::uint32_t& first = head.slot(key(ci, cj, ck), had);
+            next.push_back(had ? first : kNone);
+            first = found;
         }
         remap[v] = found;
     }
@@ -107,7 +152,7 @@ std::uint64_t edge_key(std::uint32_t a, std::uint32_t b) {
 }
 
 // All edge uses, sorted so that the uses of one edge are adjacent.
-std::vector<EdgeUse> edge_uses(const std::vector<Face>& faces) {
+std::vector<EdgeUse> edge_uses(const std::vector<Face>& faces, std::size_t vertices) {
     std::vector<EdgeUse> uses;
     uses.reserve(3 * faces.size());
     for (std::uint32_t f = 0; f < faces.size(); ++f) {
@@ -117,7 +162,7 @@ std::vector<EdgeUse> edge_uses(const std::vector<Face>& faces) {
             uses.push_back({edge_key(a, b), f, a < b});
         }
     }
-    std::ranges::sort(uses, {}, &EdgeUse::key);
+    detail::sort_edge_uses(uses, vertices);
     return uses;
 }
 
@@ -174,7 +219,7 @@ RepairReport repair(TriMesh& mesh, const RepairOptions& options) {
     report.removed_faces = mesh.faces.size() - faces.size();
 
     // 3. Edge topology and connected pieces.
-    const std::vector<EdgeUse> uses = edge_uses(faces);
+    const std::vector<EdgeUse> uses = edge_uses(faces, mesh.vertices.size());
     UnionFind pieces(faces.size());
     // Adjacency across manifold edges: for each face edge, the neighbour face and whether the two
     // walk the shared edge the same way (which means their windings disagree).
