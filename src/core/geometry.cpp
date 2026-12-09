@@ -587,6 +587,15 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     }
 }
 
+// A sheet panel's row scale (Geometry::sheet): its normal times -2 pi over the normal velocity its
+// own vortex ring induces at its centroid.
+Vec3d sheet_scale(const PanelSet& b, std::size_t f) {
+    const auto v = [](const Vec3d& p) { return pf::make_v3(p.x, p.y, p.z); };
+    const auto grad = pf::solid_angle_grad(v(b.centroid[f]), v(b.v0[f]), v(b.v1[f]), v(b.v2[f]));
+    const double self = dot(b.normal[f], Vec3d{grad.x, grad.y, grad.z});
+    return b.normal[f] * (-2 * std::numbers::pi / self);
+}
+
 // Marks the panels of open pieces as thin sheets: pieces of faces joined across edges two faces
 // share, with an edge only one face uses. Each sheet panel's row is scaled so that its diagonal,
 // the normal velocity its own vortex ring induces at its centroid, is -2 pi.
@@ -658,19 +667,11 @@ void find_sheets(const TriMesh& mesh, const Neighbours& nb,
         return;
     }
     g.sheet.assign(n, Vec3d{});
-    const PanelSet& b = g.body;
     for (std::size_t f = 0; f < n; ++f) {
-        if (!piece_open[piece[f]]) {
-            continue;
+        if (piece_open[piece[f]]) {
+            g.sheet[f] = sheet_scale(g.body, f);
+            ++g.sheet_panels;
         }
-        const auto grad = pf::solid_angle_grad(pf::make_v3(b.centroid[f].x, b.centroid[f].y,
-                                                           b.centroid[f].z),
-                                               pf::make_v3(b.v0[f].x, b.v0[f].y, b.v0[f].z),
-                                               pf::make_v3(b.v1[f].x, b.v1[f].y, b.v1[f].z),
-                                               pf::make_v3(b.v2[f].x, b.v2[f].y, b.v2[f].z));
-        const double self = dot(b.normal[f], Vec3d{grad.x, grad.y, grad.z});
-        g.sheet[f] = b.normal[f] * (-2 * std::numbers::pi / self);
-        ++g.sheet_panels;
     }
 }
 
@@ -883,6 +884,30 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
         sheet_gradients(mesh, nb, sheds, g);
     }
     return g;
+}
+
+Geometry stretched(const Geometry& g, const Vec3d& axis, double factor) {
+    const auto s = [&](const Vec3d& p) { return p + axis * ((factor - 1) * dot(p, axis)); };
+    Geometry t;
+    t.origin = g.origin;
+    t.length = g.length;
+    t.sharp_edges = g.sharp_edges;
+    t.sheet_panels = g.sheet_panels;
+    t.hole_edges = g.hole_edges;
+    t.body.resize(g.body.count());
+    t.sheet.resize(g.sheet.size());
+    parallel_for(g.body.count(), [&](std::size_t i) {
+        t.body.set(i, s(g.body.v0[i]), s(g.body.v1[i]), s(g.body.v2[i]));
+        if (g.is_sheet(i)) {
+            t.sheet[i] = sheet_scale(t.body, i);
+        }
+    });
+    t.wake = g.wake;
+    for (std::size_t i = 0; i < t.wake.count(); ++i) {
+        t.wake.a[i] = s(t.wake.a[i]);
+        t.wake.b[i] = s(t.wake.b[i]);
+    }
+    return t;
 }
 
 }  // namespace potflow::detail

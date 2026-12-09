@@ -93,4 +93,9 @@ struct Geometry {
 Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& options,
                         double feature_angle_deg = 50);
 
+// The panels, wakes and thin sheets' row scales of g stretched by `factor` along the unit vector
+// `axis` (about the body frame's origin), the wake direction kept: what the operators need for
+// compressible flow's equivalent incompressible problem. Gradient stencils are left out.
+Geometry stretched(const Geometry& g, const Vec3d& axis, double factor);
+
 }  // namespace potflow::detail
