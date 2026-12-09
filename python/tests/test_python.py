@@ -32,7 +32,9 @@ def test_sphere_pressure_matches_theory():
     assert np.sqrt(np.mean((r.cp - exact) ** 2)) < 0.01
     assert r.cp.shape == (solver.mesh.num_faces,)
     assert r.velocity.shape == (solver.mesh.num_faces, 3)
-    assert np.linalg.norm(r.force) < 1e-6
+    # d'Alembert: no force on a closed body, here to within a drag count (the treecode, on by
+    # default from a few thousand panels on GPUs, leaves about 1e-5).
+    assert np.linalg.norm(r.force) < 1e-4 * r.dynamic_pressure * np.pi
     assert r.conditions.velocity == (1.0, 0.0, 0.0)
 
 
