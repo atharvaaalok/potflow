@@ -47,6 +47,7 @@ static_assert((2 * kBlockCap - kPanelWidth) * kPanelWidth * sizeof(float) + 256 
 struct Params {
     std::uint32_t n, npad, strips, m;
     float dir[3];
+    std::uint64_t tlo, lo;  // device pointers: the targets' (float4) and panels' rounding errors
 };
 
 // The few driver API types and constants used here, as declared in cuda.h.
@@ -351,8 +352,8 @@ public:
 
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), panels_(dev),
-          tx_(dev), ty_(dev), tz_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev), sigma_(dev),
-          points_(dev),
+          tx_(dev), ty_(dev), tz_(dev), tlo_(dev), lo_(dev), q_(dev), strips_(dev), s_(dev),
+          sw_(dev), sigma_(dev), points_(dev),
           out_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
           area_(dev), moments_(dev), basis_(dev), leaves_(dev), leaf_range_(dev), left_(dev),
           right_(dev), level_(dev), strip_upper_(dev), strip_lower_(dev), hs_(dev), hsw_(dev),
@@ -366,6 +367,14 @@ public:
         tx_.upload(d_.tx.data(), d_.npad * sizeof(float));
         ty_.upload(d_.ty.data(), d_.npad * sizeof(float));
         tz_.upload(d_.tz.data(), d_.npad * sizeof(float));
+        std::vector<float> tl(4 * d_.npad, 0.0f);
+        for (std::size_t s = 0; s < d_.npad; ++s) {
+            tl[4 * s] = d_.lx[s];
+            tl[4 * s + 1] = d_.ly[s];
+            tl[4 * s + 2] = d_.lz[s];
+        }
+        params_.tlo = tlo_.upload(tl);
+        params_.lo = lo_.upload(d_.lo.data(), d_.lo.size() * sizeof(PanelLo));
         if (!d_.qx.empty()) {
             std::vector<float> q(4 * d_.npad, 0.0f);
             for (std::size_t s = 0; s < d_.npad; ++s) {
@@ -465,11 +474,9 @@ public:
         }
         const std::lock_guard lock(mutex_);
         set_current();
-        std::vector<float> p(3 * m);
+        std::vector<float> p(6 * m);
         for (std::size_t i = 0; i < m; ++i) {
-            p[3 * i] = static_cast<float>(points[i].x);
-            p[3 * i + 1] = static_cast<float>(points[i].y);
-            p[3 * i + 2] = static_cast<float>(points[i].z);
+            split(points[i], &p[6 * i], &p[6 * i + 3]);
         }
         std::vector<float> s(d_.n), sw(d_.strips.size()), sg(d_.n);
         gather_sorted(d_, mu, 1, s.data());
@@ -660,7 +667,7 @@ private:
     PanelData d_;
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
-    DeviceBuffer panels_, tx_, ty_, tz_, q_, strips_, s_, sw_, sigma_, points_, out_;
+    DeviceBuffer panels_, tx_, ty_, tz_, tlo_, lo_, q_, strips_, s_, sw_, sigma_, points_, out_;
     CUdeviceptr dq_ = 0;  // the targets' Neumann vectors (float4), or null without thin sheets
     const Operators* ops_ = &dev_.plain;
     std::unique_ptr<TreeCode> tree_;

@@ -91,12 +91,10 @@ public:
         to_sorted(mu, 1);
         sw_.resize(d_.strips.size() + 1);
         strip_strengths(d_, s_.data(), 1, sw_.data());
-        std::vector<float> sig(d_.n), pts(3 * m);
+        std::vector<float> sig(d_.n), pts(6 * m);
         gather_sorted(d_, sigma, 1, sig.data());
         for (std::size_t i = 0; i < m; ++i) {
-            pts[3 * i] = static_cast<float>(points[i].x);
-            pts[3 * i + 1] = static_cast<float>(points[i].y);
-            pts[3 * i + 2] = static_cast<float>(points[i].z);
+            split(points[i], &pts[6 * i], &pts[6 * i + 3]);
         }
         std::vector<double> g(3 * m);
         k_.velocity(d_, pts.data(), m, s_.data(), sw_.data(), sig.data(), g.data());

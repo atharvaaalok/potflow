@@ -23,7 +23,8 @@ struct Kernels {
                        const float* sw, double* y, int k);
     void (*source_tree)(const Data&, const TreeCode&, const float* moments, const float* sigma,
                         double* b, int k);
-    // Gradient of the potential (times 4 pi) at m points (xyz interleaved), for one solution.
+    // Gradient of the potential (times 4 pi) at m points, each as two floats (hi xyz then lo xyz),
+    // for one solution.
     void (*velocity)(const Data&, const float* points, std::size_t m, const float* mu,
                      const float* sw, const float* sigma, double* grad);
 };

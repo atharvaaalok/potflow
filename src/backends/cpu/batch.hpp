@@ -175,6 +175,19 @@ template <int W>
 PF_FN Batch<W> pf_div(Batch<W> a, Batch<W> b) {
     return a / b;
 }
+// a * b + c with one rounding.
+template <int W>
+PF_FN Batch<W> pf_fma(Batch<W> a, Batch<W> b, Batch<W> c) {
+#if defined(__clang__)
+    return Batch<W>(__builtin_elementwise_fma(a.v, b.v, c.v));
+#else
+    Batch<W> r;
+    for (int i = 0; i < W; ++i) {
+        r.v[i] = __builtin_fmaf(a.v[i], b.v[i], c.v[i]);
+    }
+    return r;
+#endif
+}
 template <int W>
 PF_FN IBatch<W> pf_as_int(Batch<W> a) {
     return IBatch<W>(__builtin_bit_cast(typename IBatch<W>::vec, a.v));

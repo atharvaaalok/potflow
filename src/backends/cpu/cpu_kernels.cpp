@@ -36,6 +36,10 @@ V targets(const Data& d, std::size_t i0) {
     return pf::make_v3(B::load(&d.tx[i0]), B::load(&d.ty[i0]), B::load(&d.tz[i0]));
 }
 
+V target_lo(const Data& d, std::size_t i0) {
+    return pf::make_v3(B::load(&d.lx[i0]), B::load(&d.ly[i0]), B::load(&d.lz[i0]));
+}
+
 IB lane_index(std::size_t i0) {
     IB idx;
     for (int l = 0; l < W; ++l) {
@@ -47,9 +51,10 @@ IB lane_index(std::size_t i0) {
 // The rows a batch of targets holds: Dirichlet (closed bodies), Neumann (thin sheets) or both.
 enum class Rows { Dirichlet, Neumann, Mixed };
 
-// A batch of targets: points, Neumann vectors q (zero in Dirichlet lanes), which lanes are Neumann.
+// A batch of targets: points (t + tl, two floats), Neumann vectors q (zero in Dirichlet lanes),
+// which lanes are Neumann.
 struct Targets {
-    V t, q;
+    V t, tl, q;
     pf::Mask<W> neumann;
     Rows rows = Rows::Dirichlet;
 };
@@ -57,6 +62,7 @@ struct Targets {
 Targets load_targets(const Data& d, std::size_t i0) {
     Targets b;
     b.t = targets(d, i0);
+    b.tl = target_lo(d, i0);
     b.q = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
     b.neumann = B(0.0f) > B(0.0f);
     if (!d.qx.empty()) {
@@ -95,28 +101,71 @@ B by_rows(const Targets& b, Value&& value, Derivative&& derivative) {
     }
 }
 
+// Points t + tl (two floats each) relative to panel p's reference point: float keeps its relative
+// precision at the panel's scale wherever the panel is.
+V offset(V t, V tl, const PanelRecord& p) { return (t - broadcast(p.c)) + tl; }
+
+// Panel p's vertices relative to points at offset dd from its reference point.
+struct Corners {
+    V d0, d1, d2;
+};
+
+Corners corners(const PanelRecord& p, V dd) {
+    return {broadcast(p.o0) - dd, broadcast(p.o1) - dd, broadcast(p.o2) - dd};
+}
+
+// pf::solid_angle_r's precise path: the lanes' solid angles in double from the targets' and the
+// panel's positions to about 48 bits. Rare (about 0.2 lanes per target on a wing), so lane by lane.
+struct Precise {
+    const V& t;
+    const V& tl;
+    const PanelRecord& p;
+    const PanelLo& lo;
+    B operator()(B omega, pf::Mask<W> lanes) const {
+        using D3 = pf::V3<double>;
+        auto ff = [](const float* hi, const float* lo_) {
+            return pf::make_v3(double(hi[0]) + lo_[0], double(hi[1]) + lo_[1],
+                               double(hi[2]) + lo_[2]);
+        };
+        const D3 o0 = ff(p.o0, lo.o0), o1 = ff(p.o1, lo.o1), o2 = ff(p.o2, lo.o2);
+        for (int l = 0; l < W; ++l) {
+            if (lanes.v[l] == 0) {
+                continue;
+            }
+            const D3 dd = pf::make_v3((double(t.x[l]) - p.c[0]) + tl.x[l],
+                                      (double(t.y[l]) - p.c[1]) + tl.y[l],
+                                      (double(t.z[l]) - p.c[2]) + tl.z[l]);
+            omega.v[l] = static_cast<float>(pf::solid_angle_precise(dd, o0, o1, o2));
+        }
+        return omega;
+    }
+};
+
 // The exact kernels for one source panel and a batch of targets. Needed only when some lane is in
 // the panel's near field, so kept out of line: the far-field loop keeps its registers. A Neumann
 // lane's own panel needs no special case: its vortex ring's velocity at its centroid is finite.
 template <Rows R>
-[[gnu::noinline]] B near_doublet(const Targets& b, const PanelRecord& p, std::size_t i0,
-                                 std::size_t j) {
-    const V v0 = broadcast(p.v0), v1 = broadcast(p.v1), v2 = broadcast(p.v2);
+[[gnu::noinline]] B near_doublet(const Targets& b, const PanelRecord& p, const PanelLo& lo,
+                                 std::size_t i0, std::size_t j) {
+    const Corners k = corners(p, offset(b.t, b.tl, p));
     return by_rows<R>(
         b,
         [&] {
-            const B om = pf::solid_angle(b.t, v0, v1, v2, broadcast(p.area));
+            const B om = pf::solid_angle_r(
+                k.d0, k.d1, k.d2, pf::pf_sqrt(pf::dot(k.d0, k.d0)),
+                pf::pf_sqrt(pf::dot(k.d1, k.d1)), pf::pf_sqrt(pf::dot(k.d2, k.d2)),
+                broadcast(p.area), Precise{b.t, b.tl, p, lo});
             return pf::pf_select(lane_index(i0) == IB(static_cast<std::int32_t>(j)),
                                  B(-2.0f * std::numbers::pi_v<float>), om);
         },
-        [&] { return pf::dot(b.q, pf::solid_angle_grad(b.t, v0, v1, v2)); });
+        [&] { return pf::dot(b.q, pf::solid_angle_grad_d(k.d0, k.d1, k.d2)); });
 }
 
 template <Rows R>
 [[gnu::noinline]] B near_source(const Targets& b, const PanelRecord& p, float inv_a) {
     const V normal = pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a), B(p.area[2] * inv_a));
-    const auto k = pf::source_doublet(b.t, broadcast(p.v0), broadcast(p.v1), broadcast(p.v2),
-                                      normal, broadcast(p.area));
+    const Corners c = corners(p, offset(b.t, b.tl, p));
+    const auto k = pf::source_doublet_d(c.d0, c.d1, c.d2, normal, broadcast(p.area));
     return by_rows<R>(b, [&] { return k.source; }, [&] { return pf::dot(b.q, k.source_grad); });
 }
 
@@ -238,8 +287,33 @@ void add_clusters(Sums<K>& sums, const TreeCode& tc, const float* moments, std::
     }
 }
 
+// The point forms of panel p at a batch of targets r = t - c away (r2 = |r|^2): the doublet's
+// dipole and the source's monopole, or at Neumann lanes their derivatives along q.
+template <Rows R>
+B point_doublet(const Targets& b, const PanelRecord& p, const V& r, B r2) {
+    const B inv = pf::pf_rsqrt(r2);
+    const B inv3 = inv * inv * inv;
+    const V area = broadcast(p.area);
+    const B ar = pf::dot(area, r);
+    return by_rows<R>(
+        b, [&] { return ar * inv3; },
+        [&] { return (pf::dot(b.q, area) - B(3.0f) * ar * pf::dot(b.q, r) * (inv * inv)) * inv3; });
+}
+
+template <Rows R>
+B point_source(const Targets& b, float area, const V& r, B r2) {
+    const B inv = pf::pf_rsqrt(r2);
+    const B a = B(area);
+    return by_rows<R>(
+        b, [&] { return a * inv; },
+        [&] { return B(0.0f) - a * pf::dot(b.q, r) * (inv * inv * inv); });
+}
+
 // The far(j, k) and near(j) kernels of add_panels for the doublet and source operators at a batch
-// of targets (first target i0).
+// of targets (first target i0). When some lane is in a panel's near field the whole batch takes
+// its exact doublet kernel, accurate at any distance; but lanes outside keep the source's point
+// form, since from a sliver of width w the exact source cancels to a relative error of about
+// eps r / w (on a fine wing's trailing edge, 0.2% of the lift).
 template <Rows R>
 auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
     auto far = [&d, &b](std::size_t j, B& k) {
@@ -249,18 +323,12 @@ auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
         if (pf::pf_any(r2 <= near_limit<R>(b, p.far2))) {
             return true;
         }
-        const B inv = pf::pf_rsqrt(r2);  // point dipole
-        const B inv3 = inv * inv * inv;
-        const V area = broadcast(p.area);
-        const B ar = pf::dot(area, r);
-        k = by_rows<R>(
-            b, [&] { return ar * inv3; },
-            [&] {
-                return (pf::dot(b.q, area) - B(3.0f) * ar * pf::dot(b.q, r) * (inv * inv)) * inv3;
-            });
+        k = point_doublet<R>(b, p, r, r2);
         return false;
     };
-    auto near = [&d, &b, i0](std::size_t j) { return near_doublet<R>(b, d.panels[j], i0, j); };
+    auto near = [&d, &b, i0](std::size_t j) {
+        return near_doublet<R>(b, d.panels[j], d.lo[j], i0, j);
+    };
     return std::make_pair(far, near);
 }
 
@@ -273,15 +341,16 @@ auto source_kernels(const Data& d, const Targets& b) {
         if (pf::pf_any(r2 <= near_limit<R>(b, p.far2))) {
             return true;
         }
-        const B inv = pf::pf_rsqrt(r2);  // point source
-        const B a = B(d.area[j]);
-        k = by_rows<R>(
-            b, [&] { return a * inv; },
-            [&] { return B(0.0f) - a * pf::dot(b.q, r) * (inv * inv * inv); });
+        k = point_source<R>(b, d.area[j], r, r2);
         return false;
     };
     auto near = [&d, &b](std::size_t j) {
-        return near_source<R>(b, d.panels[j], 1.0f / d.area[j]);
+        const PanelRecord& p = d.panels[j];
+        const V r = b.t - broadcast(p.c);
+        const B r2 = pf::dot(r, r);
+        return pf::pf_select(r2 <= near_limit<R>(b, p.far2),
+                             near_source<R>(b, p, 1.0f / d.area[j]),
+                             point_source<R>(b, d.area[j], r, r2));
     };
     return std::make_pair(far, near);
 }
@@ -295,10 +364,16 @@ void add_strips(Sums<K>& sums, const Data& d, const Targets& b, const float* sw)
     }
     const V e = broadcast(d.dir);
     for (std::size_t w = 0; w < ns; ++w) {
-        const V sa = broadcast(d.strips[w].a), sb = broadcast(d.strips[w].b);
+        const StripRecord& st = d.strips[w];
+        const V da = (broadcast(st.a) - b.t) + (broadcast(st.a_lo) - b.tl);
+        const V l = broadcast(st.l);
         const B om = by_rows<R>(
-            b, [&] { return pf::solid_angle_strip(b.t, sa, sb, e); },
-            [&] { return pf::dot(b.q, pf::solid_angle_strip_grad(b.t, sa, sb, e)); });
+            b,
+            [&] {
+                return pf::solid_angle_strip_r(broadcast(st.a), broadcast(st.a_lo), l,
+                                               broadcast(st.l_lo), B(st.inv_l2), b.t, b.tl, e);
+            },
+            [&] { return pf::dot(b.q, pf::solid_angle_strip_grad_r(da, l, e)); });
         for (int c = 0; c < K; ++c) {
             sums.part[c] = sums.part[c] + om * B(sw[static_cast<std::size_t>(c) * ns + w]);
         }
@@ -487,13 +562,14 @@ void velocity(const Data& d, const float* points, std::size_t m, const float* mu
               const float* sigma, double* grad) {
     const std::size_t n = d.n, ns = d.strips.size();
     const std::size_t mpad = (m + W - 1) / W * W;
-    std::vector<float> px(mpad), py(mpad), pz(mpad);
+    std::vector<float> px(mpad), py(mpad), pz(mpad), lx(mpad), ly(mpad), lz(mpad);
     for (std::size_t i = 0; i < mpad; ++i) {
-        const std::size_t src = std::min(i, m - 1);
-        px[i] = points[3 * src], py[i] = points[3 * src + 1], pz[i] = points[3 * src + 2];
+        const float* q = points + 6 * std::min(i, m - 1);
+        px[i] = q[0], py[i] = q[1], pz[i] = q[2], lx[i] = q[3], ly[i] = q[4], lz[i] = q[5];
     }
     for_batches(mpad, [&](std::size_t i0) {
         const V t = pf::make_v3(B::load(&px[i0]), B::load(&py[i0]), B::load(&pz[i0]));
+        const V tl = pf::make_v3(B::load(&lx[i0]), B::load(&ly[i0]), B::load(&lz[i0]));
         double acc[3][W] = {};
         for (std::size_t j0 = 0; j0 < n; j0 += kTile) {
             V part = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
@@ -504,18 +580,19 @@ void velocity(const Data& d, const float* points, std::size_t m, const float* mu
                 const V area = broadcast(p.area);
                 const V r = t - broadcast(p.c);
                 const B r2 = pf::dot(r, r);
-                V g;
-                if (pf::pf_any(r2 <= B(p.far2))) {
+                V g = pf::solid_angle_grad_far(t, broadcast(p.c), area) * B(mu[j]) -
+                      pf::source_grad_far(t, broadcast(p.c), B(a)) * B(sigma[j]);
+                const auto near = r2 <= B(p.far2);  // lane by lane, as in source_kernels
+                if (pf::pf_any(near)) {
                     const float inv_a = 1.0f / a;
                     const V normal = pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a),
                                                  B(p.area[2] * inv_a));
-                    const V v0 = broadcast(p.v0), v1 = broadcast(p.v1), v2 = broadcast(p.v2);
-                    const auto k = pf::source_doublet(t, v0, v1, v2, normal, area);
-                    g = pf::solid_angle_grad(t, v0, v1, v2) * B(mu[j]) -
-                        k.source_grad * B(sigma[j]);
-                } else {
-                    g = pf::solid_angle_grad_far(t, broadcast(p.c), area) * B(mu[j]) -
-                        pf::source_grad_far(t, broadcast(p.c), B(a)) * B(sigma[j]);
+                    const Corners c = corners(p, offset(t, tl, p));
+                    const auto k = pf::source_doublet_d(c.d0, c.d1, c.d2, normal, area);
+                    const V e = pf::solid_angle_grad_d(c.d0, c.d1, c.d2) * B(mu[j]) -
+                                k.source_grad * B(sigma[j]);
+                    g = pf::make_v3(pf::pf_select(near, e.x, g.x), pf::pf_select(near, e.y, g.y),
+                                    pf::pf_select(near, e.z, g.z));
                 }
                 part = part + g;
             }
@@ -526,9 +603,9 @@ void velocity(const Data& d, const float* points, std::size_t m, const float* mu
         V part = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
         const V e = broadcast(d.dir);
         for (std::size_t w = 0; w < ns; ++w) {
-            part = part + pf::solid_angle_strip_grad(t, broadcast(d.strips[w].a),
-                                                     broadcast(d.strips[w].b), e) *
-                              B(sw[w]);
+            const StripRecord& st = d.strips[w];
+            const V da = (broadcast(st.a) - t) + (broadcast(st.a_lo) - tl);
+            part = part + pf::solid_angle_strip_grad_r(da, broadcast(st.l), e) * B(sw[w]);
         }
         for (int l = 0; l < W; ++l) {
             const std::size_t i = i0 + static_cast<std::size_t>(l);

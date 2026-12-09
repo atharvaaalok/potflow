@@ -264,6 +264,39 @@ TEST_CASE("solid angle stays accurate in float near a sliver's long edge") {
     CHECK(worst < 2e-5);
 }
 
+TEST_CASE("wake strip stays accurate in float near its edge, far from the origin") {
+    // Points just upstream of a trailing edge, 1e-5 to 0.1 of its length from the edge's line and
+    // 1000 chords from the origin, with positions as two floats each as the fast backends hold
+    // them. Float differences of absolute positions put such points on the wrong side of the
+    // sheet (an error of 2 pi).
+    const V3<double> origin = v3<double>(1000, -500, 200);
+    const V3<double> e = v3<double>(1, 0, 0.05) * (1 / std::sqrt(1.0025));
+    auto split = [](V3<double> v, V3<float>& hi, V3<float>& lo) {
+        hi = pf::make_v3(float(v.x), float(v.y), float(v.z));
+        lo = pf::make_v3(float(v.x - hi.x), float(v.y - hi.y), float(v.z - hi.z));
+    };
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> u(-1, 1), u01(0, 1);
+    double worst = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const V3<double> a = origin + v3<double>(u(rng), u(rng), 0.1 * u(rng));
+        const V3<double> l = v3<double>(0.3 * u(rng), 0.2 + 0.1 * u01(rng), 0.05 * u(rng));
+        V3<double> off = v3<double>(-1 - u01(rng), 0.3 * u(rng), 0.3 * u(rng));
+        off = off - l * (pf::dot(off, l) / pf::dot(l, l));
+        off = off * (std::pow(10.0, -5 + 4 * u01(rng)) * std::sqrt(pf::dot(l, l) / pf::dot(off, off)));
+        const V3<double> p = a + l * (0.05 + 0.9 * u01(rng)) + off;
+        const double exact = pf::solid_angle_strip(p, a, a + l, e);
+        V3<float> ah, al, lh, ll, ph, pl, eh, el;
+        split(a, ah, al);
+        split(l, lh, ll);
+        split(p, ph, pl);
+        split(e, eh, el);
+        const float got = pf::solid_angle_strip_r(ah, al, lh, ll, float(1 / pf::dot(l, l)), ph, pl, eh);
+        worst = std::max(worst, std::abs(got - exact));
+    }
+    CHECK(worst < 1e-5);
+}
+
 using namespace potflow;
 
 TEST_CASE("treecode expansion: Taylor series of 1/|r - h| in the treecode's term order") {

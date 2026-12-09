@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -252,6 +254,47 @@ TEST_CASE("the treecode solves like the dense sums") {
     }
     CHECK(std::sqrt(sq / static_cast<double>(r.cp.size())) < 5e-3);
     CHECK(std::abs(r.force.z - dense.force.z) < 2e-3 * std::abs(dense.force.z));
+}
+
+TEST_CASE("fast backends: lift of a wing with sliver trailing-edge panels, far from the origin") {
+    // The last panels are 1e-4 chord wide and 0.75 long, the surfaces there 1e-5 chord apart:
+    // float positions measured from the mesh origin, or from 1000 chords away, made the lift 2%
+    // too high. Measured from each panel, with the rare unresolved pairs in double, it is within
+    // 0.05%.
+    TriMesh m = shapes::naca_wing("0012", 1, 6, 128, 8);
+    for (Vec3d& v : m.vertices) {
+        v = v + Vec3d{1000, -500, 200};
+    }
+    const double alpha = 4 * std::numbers::pi / 180;
+    Conditions c;
+    c.velocity = {std::cos(alpha), 0, std::sin(alpha)};
+    SolverOptions o;
+    o.backend = potflow::Backend::Reference;
+    o.wake_direction = Vec3d{1, 0, 0};
+    o.tolerance = 1e-8;
+    o.tree_theta = 0;
+    auto lift = [&](const Result& r) { return r.force.z * c.velocity.x - r.force.x * c.velocity.z; };
+    const double ref = lift(Solver(m, o).solve(c));
+    auto check = [&](potflow::Backend b) {
+        o.backend = b;
+        std::optional<Solver> fast;
+        try {
+            fast.emplace(m, o);
+        } catch (const std::exception& e) {
+            MESSAGE("skipped: ", e.what());  // no such GPU here
+            return;
+        }
+        const double got = lift(fast->solve(c));
+        MESSAGE(fast->stats().backend, ": lift ", got / ref - 1, " from the reference's");
+        CHECK(std::abs(got / ref - 1) < 1e-3);
+    };
+    check(potflow::Backend::Cpu);
+#if defined(POTFLOW_HAVE_METAL)
+    check(potflow::Backend::Metal);
+#endif
+#if defined(POTFLOW_HAVE_CUDA)
+    check(potflow::Backend::Cuda);
+#endif
 }
 
 TEST_CASE("cpu backend solves like the reference") {

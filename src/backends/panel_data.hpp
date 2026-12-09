@@ -21,16 +21,31 @@ inline constexpr double kSheetTheta = 0.6;
 
 // One source panel in one 64-byte cache line: what every target reads for it. The GPU kernels
 // declare the same layout.
+//
+// Positions are relative to the panel's reference point c, its centroid rounded to float. A
+// target held as two floats (t + t_lo, about 48 bits) is at (t - c) + t_lo from it, and the
+// vertices at their offsets o_k: both keep float's relative precision at the panel's own scale,
+// wherever the panel is. Absolute float coordinates lose that near thin trailing edges, whose
+// surfaces come within 1e-5 chord of each other: they rounded a fine wing's circulation by several
+// percent.
 struct alignas(64) PanelRecord {
-    float v0[3], v1[3], v2[3];
-    float area[3];  // area vector A n
-    float c[3];     // centroid
-    float far2;     // squared distance beyond which the point forms are used
+    float c[3];                 // centroid, rounded to float
+    float far2;                 // squared distance beyond which the point forms are used
+    float o0[3], o1[3], o2[3];  // vertices relative to c
+    float area[3];              // area vector A n
 };
 static_assert(sizeof(PanelRecord) == 64);
 
+// The rounding errors of a panel's vertex offsets: with PanelRecord, its vertices to about 48 bits,
+// read only for the rare targets float cannot resolve (see pf::solid_angle_r).
+struct PanelLo {
+    float o0[3], o1[3], o2[3];
+};
+
+// A wake strip: its edge's start a and the edge vector l = b - a, each as two floats (to about 48
+// bits, as targets are), and 1 / |l|^2.
 struct StripRecord {
-    float a[3], b[3];
+    float a[3], a_lo[3], l[3], l_lo[3], inv_l2;
 };
 
 // Panels per k-d tree leaf at most: the smallest clusters the treecode considers. Small leaves keep
@@ -49,9 +64,11 @@ struct PanelData {
     std::vector<std::uint32_t> rank;   // original panel -> sorted position
     std::vector<KdTree::Node> tree;    // node k holds the sorted panels [begin, end); 0 is the root
     std::vector<PanelRecord> panels;   // sorted
+    std::vector<PanelLo> lo;           // sorted
     std::vector<float> area;           // |area vector| of each panel, sorted
     std::vector<float> size;           // centroid-to-farthest-vertex distance, sorted
     std::vector<float> tx, ty, tz;     // collocation points (centroids), sorted, padded to npad
+    std::vector<float> lx, ly, lz;     // their rounding errors, likewise
     // Thin sheets' targets (Neumann rows) take every kernel's derivative along their scaled normal
     // (Geometry::sheet), zero at other targets; sorted, padded to npad, and empty without sheets.
     std::vector<float> qx, qy, qz;
@@ -59,6 +76,23 @@ struct PanelData {
     std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions; lower may be kNoPanel
     float dir[3] = {1, 0, 0};                             // wake direction
 };
+
+// A point as two floats, hi + lo, to about 48 bits.
+inline void split(const Vec3d& v, float* hi, float* lo) {
+    for (int k = 0; k < 3; ++k) {
+        const double x = k == 0 ? v.x : k == 1 ? v.y : v.z;
+        hi[k] = static_cast<float>(x);
+        lo[k] = static_cast<float>(x - hi[k]);
+    }
+}
+
+// A panel's vertices from its record, to float precision at the panel's scale.
+inline void vertices(const PanelRecord& p, Vec3d v[3]) {
+    const Vec3d c{p.c[0], p.c[1], p.c[2]};
+    v[0] = c + Vec3d{p.o0[0], p.o0[1], p.o0[2]};
+    v[1] = c + Vec3d{p.o1[0], p.o1[1], p.o1[2]};
+    v[2] = c + Vec3d{p.o2[0], p.o2[1], p.o2[2]};
+}
 
 // Panels farther than far_field_ratio panel radii from a target use the point forms.
 PanelData make_panel_data(const Geometry& geometry, double far_field_ratio, std::size_t width);

@@ -14,14 +14,18 @@ using pf::V3;
 using pf::make_v3;
 
 struct PanelRecord {
-    float v0[3], v1[3], v2[3];
-    float area[3];
     float c[3];
     float far2;
+    float o0[3], o1[3], o2[3];  // vertices relative to c
+    float area[3];
+};
+
+struct PanelLo {
+    float o0[3], o1[3], o2[3];
 };
 
 struct StripRecord {
-    float a[3], b[3];
+    float a[3], a_lo[3], l[3], l_lo[3], inv_l2;
 };
 
 struct Params {
@@ -105,10 +109,12 @@ inline void accumulate(thread float* part, float k, threadgroup const Tile& tile
     }
 }
 
-// A target: its point, and for a thin sheet's (a Neumann row) its scaled normal q and the factor
-// on panels' far2 within which it takes their exact kernels (src/backends/panel_data.hpp).
+// A target: its point (t + tl, two floats), and for a thin sheet's (a Neumann row) its scaled
+// normal q and the factor on panels' far2 within which it takes their exact kernels
+// (src/backends/panel_data.hpp).
 struct Target {
     float3 t;
+    float3 tl;
     float3 q;
     bool neumann;
     float far_scale;
@@ -117,9 +123,10 @@ struct Target {
 constant constexpr float kSheetFar2 = 4.0f;
 
 inline Target target(device const float* tx, device const float* ty, device const float* tz,
-                     device const float4* q, uint i) {
+                     device const float4* tlo, device const float4* q, uint i) {
     Target b;
     b.t = float3(tx[i], ty[i], tz[i]);
+    b.tl = tlo[i].xyz;
     b.q = kSheets ? q[i].xyz : float3(0.0f);
     b.neumann = kSheets && metal::any(b.q != 0.0f);
     b.far_scale = b.neumann ? kSheetFar2 : 1.0f;
@@ -127,6 +134,45 @@ inline Target target(device const float* tx, device const float* ty, device cons
 }
 
 inline V3<float> v3(float3 a) { return make_v3(a.x, a.y, a.z); }
+inline float3 f3(const device float* p) { return float3(p[0], p[1], p[2]); }
+
+// A point t + tl relative to panel p's reference point: float keeps its relative precision at the
+// panel's scale wherever the panel is.
+inline float3 offset(float3 t, float3 tl, device const PanelRecord& p) {
+    return (t - f3(p.c)) + tl;
+}
+
+// Panel p's vertices relative to points at offset dd from its reference point.
+struct Corners {
+    V3<float> d0, d1, d2;
+};
+
+inline Corners corners(device const PanelRecord& p, float3 dd) {
+    Corners k;
+    k.d0 = v3(f3(p.o0) - dd);
+    k.d1 = v3(f3(p.o1) - dd);
+    k.d2 = v3(f3(p.o2) - dd);
+    return k;
+}
+
+// pf::solid_angle_r's precise path, in float-float: the target's offset from the reference point
+// and the vertices' offsets to about 48 bits.
+struct Precise {
+    float3 t, tl;
+    device const PanelRecord* p;
+    device const PanelLo* lo;
+    float operator()(float omega, bool lane) const {
+        if (!lane) {
+            return omega;
+        }
+        const pf::V3F<float> dd = pf::make_v3f(pf::ff_diff(t.x, tl.x, p->c[0], 0.0f),
+                                               pf::ff_diff(t.y, tl.y, p->c[1], 0.0f),
+                                               pf::ff_diff(t.z, tl.z, p->c[2], 0.0f));
+        return pf::solid_angle_ff(dd, pf::make_v3f(v3(f3(p->o0)), v3(f3(lo->o0))),
+                                  pf::make_v3f(v3(f3(p->o1)), v3(f3(lo->o1))),
+                                  pf::make_v3f(v3(f3(p->o2)), v3(f3(lo->o2))), v3(f3(p->area)));
+    }
+};
 
 // The point dipole's potential at r from a panel with area vector a, or its derivative along q.
 inline float dipole(Target b, float3 a, float3 r, float inv) {
@@ -141,34 +187,45 @@ inline float dipole(Target b, float3 a, float3 r, float inv) {
 // The exact doublet kernel of panel p (j) at a target (i): the solid angle, -2 pi for the panel
 // itself seen from inside; at a Neumann target the normal velocity of its vortex ring, finite at
 // its own centroid.
-inline float near_doublet(Target b, device const PanelRecord& p, uint j, uint i) {
+inline float near_doublet(Target b, device const PanelRecord& p, device const PanelLo& lo, uint j,
+                          uint i) {
+    const Corners k = corners(p, offset(b.t, b.tl, p));
     if (b.neumann) {
-        return pf::dot(v3(b.q), pf::solid_angle_grad(v3(b.t), v3(p.v0), v3(p.v1), v3(p.v2)));
+        return pf::dot(v3(b.q), pf::solid_angle_grad_d(k.d0, k.d1, k.d2));
     }
-    return j == i ? -kTwoPi
-                  : pf::solid_angle(v3(b.t), v3(p.v0), v3(p.v1), v3(p.v2), v3(p.area));
+    if (j == i) {
+        return -kTwoPi;
+    }
+    const Precise precise{b.t, b.tl, &p, &lo};
+    return pf::solid_angle_r(k.d0, k.d1, k.d2, metal::precise::sqrt(pf::dot(k.d0, k.d0)),
+                             metal::precise::sqrt(pf::dot(k.d1, k.d1)),
+                             metal::precise::sqrt(pf::dot(k.d2, k.d2)), v3(f3(p.area)), precise);
 }
 
 inline float near_source(Target b, device const PanelRecord& p, float area) {
-    const V3<float> av = v3(p.area);
+    const V3<float> av = v3(f3(p.area));
+    const Corners c = corners(p, offset(b.t, b.tl, p));
     const pf::SourceDoublet<float> k =
-        pf::source_doublet(v3(b.t), v3(p.v0), v3(p.v1), v3(p.v2), av * (1.0f / area), av);
+        pf::source_doublet_d(c.d0, c.d1, c.d2, av * (1.0f / area), av);
     return b.neumann ? pf::dot(v3(b.q), k.source_grad) : k.source;
 }
 
-// A wake strip's kernel at a target.
+// A wake strip's kernel at a target: its edge's start relative to the target, and the edge.
 inline float strip_at(Target b, device const StripRecord& s, V3<float> e) {
+    const V3<float> da = v3((f3(s.a) - b.t) + (f3(s.a_lo) - b.tl));
+    const V3<float> l = v3(f3(s.l));
     if (b.neumann) {
-        return pf::dot(v3(b.q), pf::solid_angle_strip_grad(v3(b.t), v3(s.a), v3(s.b), e));
+        return pf::dot(v3(b.q), pf::solid_angle_strip_grad_r(da, l, e));
     }
-    return pf::solid_angle_strip(v3(b.t), v3(s.a), v3(s.b), e);
+    return pf::solid_angle_strip_r(v3(f3(s.a)), v3(f3(s.a_lo)), l, v3(f3(s.l_lo)), s.inv_l2,
+                                   v3(b.t), v3(b.tl), e);
 }
 
 // The doublet kernel of tile panel q at a target: the point dipole beyond the near field, where
 // the hardware rsqrt's few ulp do not matter next to the O((size / distance)^2) approximation.
 // The SIMD-group vote keeps the common, all-far case free of divergent branches.
 inline float doublet(threadgroup const Tile& tile, uint q, uint j, uint i, Target b,
-                     device const PanelRecord* panels) {
+                     device const PanelRecord* panels, device const PanelLo* lo) {
     const float4 cf = tile.c[q];
     const float3 r = b.t - cf.xyz;
     const float r2 = metal::dot(r, r);
@@ -176,7 +233,7 @@ inline float doublet(threadgroup const Tile& tile, uint q, uint j, uint i, Targe
     const bool near = r2 <= cf.w * b.far_scale;
     if (metal::simd_any(near)) {
         if (near) {
-            om = near_doublet(b, panels[j], j, i);
+            om = near_doublet(b, panels[j], lo[j], j, i);
         }
     }
     return om;
@@ -210,12 +267,14 @@ kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
                      device const StripRecord* strips [[buffer(5)]],
                      device const float* sw [[buffer(6)]], device float2* y [[buffer(7)]],
                      constant Params& prm [[buffer(8)]], device const float4* qn [[buffer(15)]],
+                     device const float4* tlo [[buffer(16)]],
+                     device const PanelLo* lo [[buffer(17)]],
                      uint2 gid [[thread_position_in_grid]],
                      uint lid [[thread_index_in_threadgroup]],
                      uint2 groups [[threadgroups_per_grid]]) {
     threadgroup Tile tile;
     const uint i = gid.x, p = gid.y, P = groups.y;
-    const Target t = target(tx, ty, tz, qn, i);
+    const Target t = target(tx, ty, tz, tlo, qn, i);
     const uint2 range = split_range(prm.n, p, P);
     float2 acc[kMaxK];
     float part[kMaxK];
@@ -233,11 +292,11 @@ kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
         if (cnt == kGroup) {
 #pragma unroll(4)
             for (uint q = 0; q < kGroup; ++q) {
-                accumulate(part, doublet(tile, q, j0 + q, i, t, panels), tile, q);
+                accumulate(part, doublet(tile, q, j0 + q, i, t, panels, lo), tile, q);
             }
         } else {
             for (uint q = 0; q < cnt; ++q) {
-                accumulate(part, doublet(tile, q, j0 + q, i, t, panels), tile, q);
+                accumulate(part, doublet(tile, q, j0 + q, i, t, panels, lo), tile, q);
             }
         }
         for (uint c = 0; c < K; ++c) {
@@ -270,12 +329,13 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
                       device const float* tz [[buffer(3)]], device const float* sigma [[buffer(4)]],
                       device float2* b [[buffer(7)]], constant Params& prm [[buffer(8)]],
                       device const float4* qn [[buffer(15)]],
+                      device const float4* tlo [[buffer(16)]],
                       uint2 gid [[thread_position_in_grid]],
                       uint lid [[thread_index_in_threadgroup]],
                       uint2 groups [[threadgroups_per_grid]]) {
     threadgroup Tile tile;
     const uint i = gid.x, p = gid.y, P = groups.y;
-    const Target t = target(tx, ty, tz, qn, i);
+    const Target t = target(tx, ty, tz, tlo, qn, i);
     const uint2 range = split_range(prm.n, p, P);
     float2 acc[kMaxK];
     float part[kMaxK];
@@ -364,14 +424,15 @@ inline void add_clusters(thread float2* acc, thread float* part, TreeLists tl, u
 
 // The doublet and source kernels of panel j read from device memory, with the same SIMD-group
 // vote as the dense kernels.
-inline float doublet_at(device const PanelRecord& p, uint j, uint i, Target t) {
+inline float doublet_at(device const PanelRecord& p, device const PanelLo& lo, uint j, uint i,
+                       Target t) {
     const float3 r = t.t - float3(p.c[0], p.c[1], p.c[2]);
     const float r2 = metal::dot(r, r);
     float om = dipole(t, float3(p.area[0], p.area[1], p.area[2]), r, metal::fast::rsqrt(r2));
     const bool near = r2 <= p.far2 * t.far_scale;
     if (metal::simd_any(near)) {
         if (near) {
-            om = near_doublet(t, p, j, i);
+            om = near_doublet(t, p, lo, j, i);
         }
     }
     return om;
@@ -424,9 +485,10 @@ inline void add_near(thread float2* acc, thread float* part, TreeLists tl, uint 
 
 struct DoubletAt {
     device const PanelRecord* panels;
+    device const PanelLo* lo;
     uint i;
     Target t;
-    float operator()(uint j) const { return doublet_at(panels[j], j, i, t); }
+    float operator()(uint j) const { return doublet_at(panels[j], lo[j], j, i, t); }
 };
 
 struct SourceAt {
@@ -450,11 +512,13 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
                           device const uint* near [[buffer(13)]],
                           device const float* moments [[buffer(14)]],
                           device const float4* qn [[buffer(15)]],
+                          device const float4* tlo [[buffer(16)]],
+                          device const PanelLo* lo [[buffer(17)]],
                           uint2 gid [[thread_position_in_grid]],
                           uint2 groups [[threadgroups_per_grid]]) {
     const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
     const uint i = gid.x, p = gid.y, P = groups.y, g = i / kTreeGroup;
-    const Target t = target(tx, ty, tz, qn, i);
+    const Target t = target(tx, ty, tz, tlo, qn, i);
     float2 acc[kMaxK];
     float part[kMaxK];
     for (uint c = 0; c < K; ++c) {
@@ -462,7 +526,7 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
         part[c] = 0.0f;
     }
     add_clusters(acc, part, tl, g, p, P, t, prm.nodes);
-    add_near(acc, part, tl, g, p, P, prm.n, s, DoubletAt{panels, i, t});
+    add_near(acc, part, tl, g, p, P, prm.n, s, DoubletAt{panels, lo, i, t});
     if (p == 0 && prm.strips > 0) {
         const V3<float> e = v3(prm.dir);
         for (uint w = 0; w < prm.strips; ++w) {
@@ -494,11 +558,12 @@ kernel void pf_source_tree(device const PanelRecord* panels [[buffer(0)]],
                            device const uint* near [[buffer(13)]],
                            device const float* moments [[buffer(14)]],
                            device const float4* qn [[buffer(15)]],
+                           device const float4* tlo [[buffer(16)]],
                            uint2 gid [[thread_position_in_grid]],
                            uint2 groups [[threadgroups_per_grid]]) {
     const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
     const uint i = gid.x, p = gid.y, P = groups.y, g = i / kTreeGroup;
-    const Target t = target(tx, ty, tz, qn, i);
+    const Target t = target(tx, ty, tz, tlo, qn, i);
     float2 acc[kMaxK];
     float part[kMaxK];
     for (uint c = 0; c < K; ++c) {
@@ -606,7 +671,8 @@ kernel void pf_shift_moments(device const uint* level [[buffer(0)]],
     store_moments(moments + (c * mp.nodes + a) * pf::kExpansionTerms, sum);
 }
 
-// Gradient of the perturbation potential (times 4 pi) at field points, for one solution.
+// Gradient of the perturbation potential (times 4 pi) at field points (two floats each: hi xyz,
+// lo xyz), for one solution.
 kernel void pf_velocity(device const PanelRecord* panels [[buffer(0)]],
                         device const float* points [[buffer(1)]],
                         device const float* mu [[buffer(2)]], device const float* sigma [[buffer(3)]],
@@ -617,7 +683,8 @@ kernel void pf_velocity(device const PanelRecord* panels [[buffer(0)]],
     if (i >= prm.m) {
         return;
     }
-    const V3<float> t = v3(points + 3 * i);
+    const float3 th = f3(points + 6 * i), tl = f3(points + 6 * i + 3);
+    const V3<float> t = v3(th);
     float2 acc[3] = {float2(0.0f), float2(0.0f), float2(0.0f)};
     for (uint j0 = 0; j0 < prm.n; j0 += kTile) {
         V3<float> part = make_v3(0.0f, 0.0f, 0.0f);
@@ -630,10 +697,11 @@ kernel void pf_velocity(device const PanelRecord* panels [[buffer(0)]],
             const V3<float> r = t - c;
             V3<float> gr;
             if (pf::dot(r, r) <= p.far2) {
-                const V3<float> v0 = v3(p.v0), v1 = v3(p.v1), v2 = v3(p.v2);
+                const Corners cn = corners(p, offset(th, tl, p));
                 const V3<float> normal = area * (1.0f / a);
-                const pf::SourceDoublet<float> k = pf::source_doublet(t, v0, v1, v2, normal, area);
-                gr = pf::solid_angle_grad(t, v0, v1, v2) * mu[j] - k.source_grad * sigma[j];
+                const pf::SourceDoublet<float> k =
+                    pf::source_doublet_d(cn.d0, cn.d1, cn.d2, normal, area);
+                gr = pf::solid_angle_grad_d(cn.d0, cn.d1, cn.d2) * mu[j] - k.source_grad * sigma[j];
             } else {
                 gr = pf::solid_angle_grad_far(t, c, area) * mu[j] -
                      pf::source_grad_far(t, c, a) * sigma[j];
@@ -647,7 +715,8 @@ kernel void pf_velocity(device const PanelRecord* panels [[buffer(0)]],
     const V3<float> e = v3(prm.dir);
     V3<float> part = make_v3(0.0f, 0.0f, 0.0f);
     for (uint w = 0; w < prm.strips; ++w) {
-        part = part + pf::solid_angle_strip_grad(t, v3(strips[w].a), v3(strips[w].b), e) * sw[w];
+        const V3<float> da = v3((f3(strips[w].a) - th) + (f3(strips[w].a_lo) - tl));
+        part = part + pf::solid_angle_strip_grad_r(da, v3(f3(strips[w].l)), e) * sw[w];
     }
     acc[0] = add_ff(acc[0], part.x);
     acc[1] = add_ff(acc[1], part.y);

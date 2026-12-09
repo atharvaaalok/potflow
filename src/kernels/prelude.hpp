@@ -31,6 +31,7 @@ PF_FN float pf_max(float a, float b) { return metal::max(a, b); }
 PF_FN float pf_select(bool c, float a, float b) { return c ? a : b; }
 PF_FN float pf_log(float x) { return metal::precise::log(x); }
 PF_FN float pf_div(float a, float b) { return metal::precise::divide(a, b); }
+PF_FN float pf_fma(float a, float b, float c) { return metal::fma(a, b, c); }
 PF_FN int pf_as_int(float x) { return as_type<int>(x); }
 PF_FN float pf_as_float(int i) { return as_type<float>(i); }
 
@@ -44,6 +45,7 @@ PF_FN float pf_max(float a, float b) { return fmaxf(a, b); }
 PF_FN float pf_select(bool c, float a, float b) { return c ? a : b; }
 PF_FN float pf_log(float x) { return logf(x); }
 PF_FN float pf_div(float a, float b) { return a / b; }
+PF_FN float pf_fma(float a, float b, float c) { return fmaf(a, b, c); }
 PF_FN int pf_as_int(float x) { return __float_as_int(x); }
 PF_FN float pf_as_float(int i) { return __int_as_float(i); }
 
@@ -55,6 +57,7 @@ PF_FN double pf_max(double a, double b) { return fmax(a, b); }
 PF_FN double pf_select(bool c, double a, double b) { return c ? a : b; }
 PF_FN double pf_log(double x) { return log(x); }
 PF_FN double pf_div(double a, double b) { return a / b; }
+PF_FN double pf_fma(double a, double b, double c) { return fma(a, b, c); }
 
 #else
 
@@ -66,6 +69,7 @@ PF_FN float pf_max(float a, float b) { return a > b ? a : b; }
 PF_FN float pf_select(bool c, float a, float b) { return c ? a : b; }
 PF_FN float pf_log(float x) { return std::log(x); }
 PF_FN float pf_div(float a, float b) { return a / b; }
+PF_FN float pf_fma(float a, float b, float c) { return std::fma(a, b, c); }
 PF_FN std::int32_t pf_as_int(float x) {
     std::int32_t i;
     std::memcpy(&i, &x, sizeof i);
@@ -85,6 +89,7 @@ PF_FN double pf_max(double a, double b) { return a > b ? a : b; }
 PF_FN double pf_select(bool c, double a, double b) { return c ? a : b; }
 PF_FN double pf_log(double x) { return std::log(x); }
 PF_FN double pf_div(double a, double b) { return a / b; }
+PF_FN double pf_fma(double a, double b, double c) { return std::fma(a, b, c); }
 
 #endif
 

@@ -61,6 +61,7 @@ if(POTFLOW_METAL)
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/vec.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/expansion.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/fastmath.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/ff.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/panel.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/kernels.metal)
     set(metal_source ${CMAKE_CURRENT_BINARY_DIR}/generated/metal_source.inc)

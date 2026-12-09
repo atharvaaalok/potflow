@@ -77,8 +77,6 @@ void shift_moments(const Vec3d& delta, const double* mc, double* ma, std::size_t
     }
 }
 
-Vec3d vec(const float* p) { return {p[0], p[1], p[2]}; }
-
 // h^k for every term, and 0 in the slot kTreeTerms that stands for missing terms.
 void monomials(const Vec3d& h, double* pw) {
     pw[0] = 1;
@@ -111,12 +109,11 @@ TreeCode make_treecode(const PanelData& d, double theta) {
         Vec3d l{1e300, 1e300, 1e300}, h{-1e300, -1e300, -1e300};
         if (nd.left < 0) {
             for (std::uint32_t j = nd.begin; j < nd.end; ++j) {
-                const PanelRecord& p = d.panels[j];
-                for (const float* v : {p.v0, p.v1, p.v2}) {
-                    l = {std::min(l.x, double(v[0])), std::min(l.y, double(v[1])),
-                         std::min(l.z, double(v[2]))};
-                    h = {std::max(h.x, double(v[0])), std::max(h.y, double(v[1])),
-                         std::max(h.z, double(v[2]))};
+                Vec3d v[3];
+                vertices(d.panels[j], v);
+                for (const Vec3d& x : v) {
+                    l = {std::min(l.x, x.x), std::min(l.y, x.y), std::min(l.z, x.z)};
+                    h = {std::max(h.x, x.x), std::max(h.y, x.y), std::max(h.z, x.z)};
                 }
             }
         } else {
@@ -132,9 +129,10 @@ TreeCode make_treecode(const PanelData& d, double theta) {
         double r = 0;
         if (nd.left < 0) {
             for (std::uint32_t j = nd.begin; j < nd.end; ++j) {
-                const PanelRecord& p = d.panels[j];
-                for (const float* v : {p.v0, p.v1, p.v2}) {
-                    r = std::max(r, norm(vec(v) - c));
+                Vec3d v[3];
+                vertices(d.panels[j], v);
+                for (const Vec3d& x : v) {
+                    r = std::max(r, norm(x - c));
                 }
             }
         } else {
@@ -163,8 +161,9 @@ TreeCode make_treecode(const PanelData& d, double theta) {
         constexpr double w0 = 0.225, w1 = 0.132394152788506, w2 = 0.125939180544827;
         const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
         for (std::uint32_t j = tree[a].begin; j < tree[a].end; ++j) {
-            const PanelRecord& p = d.panels[j];
-            const Vec3d v0 = vec(p.v0) - c, v1 = vec(p.v1) - c, v2 = vec(p.v2) - c;
+            Vec3d v[3];
+            vertices(d.panels[j], v);
+            const Vec3d v0 = v[0] - c, v1 = v[1] - c, v2 = v[2] - c;
             auto at = [&](double b0, double b1) { return v0 * b0 + v1 * b1 + v2 * (1 - b0 - b1); };
             const std::pair<Vec3d, double> points[7] = {
                 {at(1.0 / 3, 1.0 / 3), w0},     {at(r1, r1), w1}, {at(r1, 1 - 2 * r1), w1},

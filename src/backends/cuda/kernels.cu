@@ -19,22 +19,28 @@ using pf::V3;
 
 // Layouts shared with the host (src/backends/panel_data.hpp, cuda_backend.cpp).
 struct PanelRecord {
-    float v0[3], v1[3], v2[3];
-    float area[3];
     float c[3];
     float far2;
+    float o0[3], o1[3], o2[3];  // vertices relative to c
+    float area[3];
+};
+
+struct PanelLo {
+    float o0[3], o1[3], o2[3];
 };
 
 struct StripRecord {
-    float a[3], b[3];
+    float a[3], a_lo[3], l[3], l_lo[3], inv_l2;
 };
 
 struct Params {
-    unsigned n;       // source panels
-    unsigned npad;    // targets (padded)
-    unsigned strips;  // wake strips
-    unsigned m;       // field points (velocity)
-    float dir[3];     // wake direction
+    unsigned n;            // source panels
+    unsigned npad;         // targets (padded)
+    unsigned strips;       // wake strips
+    unsigned m;            // field points (velocity)
+    float dir[3];          // wake direction
+    const float4* tlo;     // the targets' rounding errors (npad)
+    const PanelLo* lo;     // the panels' offsets' rounding errors (n)
 };
 
 // The treecode's clusters and interaction lists (src/backends/treecode.hpp).
@@ -72,29 +78,12 @@ __device__ __forceinline__ float rsqrt_far(float x) {
     return r;
 }
 
-// The exact kernels, for the few pairs in the near field. Kept out of line so that the far-field
-// loop stays small and needs no registers for them.
-__device__ __noinline__ float near_doublet(const PanelRecord* __restrict__ panels, unsigned j,
-                                           unsigned i, float x, float y, float z) {
-    if (j == i) {
-        return -kTwoPi;
-    }
-    const PanelRecord& p = panels[j];
-    return pf::solid_angle(make_v3(x, y, z), v3(p.v0), v3(p.v1), v3(p.v2), v3(p.area));
-}
-
-__device__ __noinline__ float near_source(const PanelRecord* __restrict__ panels, unsigned j,
-                                          float x, float y, float z) {
-    const PanelRecord& p = panels[j];
-    const V3<float> area = v3(p.area);
-    const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
-    return pf::source_doublet(make_v3(x, y, z), v3(p.v0), v3(p.v1), v3(p.v2), normal, area).source;
-}
-
-// A target: its point and, for a thin sheet's (a Neumann row), its scaled normal q and the factor
-// on panels' far2 within which it takes their exact kernels (src/backends/panel_data.hpp).
+// A target: its point (x + xl, ..., two floats each) and, for a thin sheet's (a Neumann row), its
+// scaled normal q and the factor on panels' far2 within which it takes their exact kernels
+// (src/backends/panel_data.hpp).
 struct Target {
     float x, y, z;
+    float xl, yl, zl;
     V3<float> q;
     bool neumann;
     float far_scale;
@@ -105,9 +94,10 @@ constexpr float kSheetFar2 = 4.0f;
 template <bool Sheets>
 __device__ __forceinline__ Target target(const float* __restrict__ tx,
                                          const float* __restrict__ ty,
-                                         const float* __restrict__ tz,
+                                         const float* __restrict__ tz, const Params& prm,
                                          const float4* __restrict__ qn, unsigned i) {
-    Target t{tx[i], ty[i], tz[i], make_v3(0.0f, 0.0f, 0.0f), false, 1.0f};
+    const float4 lo = prm.tlo[i];
+    Target t{tx[i], ty[i], tz[i], lo.x, lo.y, lo.z, make_v3(0.0f, 0.0f, 0.0f), false, 1.0f};
     if constexpr (Sheets) {
         const float4 q = qn[i];
         t.q = make_v3(q.x, q.y, q.z);
@@ -117,12 +107,67 @@ __device__ __forceinline__ Target target(const float* __restrict__ tx,
     return t;
 }
 
+// Panel p's vertices relative to target t: from t's offset from the panel's reference point, so
+// that float keeps its relative precision at the panel's scale wherever the panel is.
+struct Corners {
+    V3<float> d0, d1, d2;
+};
+
+__device__ __forceinline__ Corners corners(const PanelRecord& p, const Target& t) {
+    const V3<float> dd =
+        make_v3((t.x - p.c[0]) + t.xl, (t.y - p.c[1]) + t.yl, (t.z - p.c[2]) + t.zl);
+    return {v3(p.o0) - dd, v3(p.o1) - dd, v3(p.o2) - dd};
+}
+
+// pf::solid_angle_r's precise path: the solid angle in double from the target's and the panel's
+// positions to about 48 bits. Rare (about 0.2 pairs per target on a wing).
+struct Precise {
+    const Target& t;
+    const PanelRecord& p;
+    const PanelLo& lo;
+    __device__ float operator()(float omega, bool lane) const {
+        if (!lane) {
+            return omega;
+        }
+        const V3<double> dd = make_v3((double(t.x) - p.c[0]) + t.xl, (double(t.y) - p.c[1]) + t.yl,
+                                      (double(t.z) - p.c[2]) + t.zl);
+        auto both = [](const float* hi, const float* l) {
+            return make_v3(double(hi[0]) + l[0], double(hi[1]) + l[1], double(hi[2]) + l[2]);
+        };
+        return static_cast<float>(pf::solid_angle_precise(dd, both(p.o0, lo.o0),
+                                                          both(p.o1, lo.o1), both(p.o2, lo.o2)));
+    }
+};
+
+// The exact kernels, for the few pairs in the near field. Kept out of line so that the far-field
+// loop stays small and needs no registers for them.
+__device__ __noinline__ float near_doublet(const PanelRecord* __restrict__ panels, unsigned j,
+                                           unsigned i, const Target& t, const Params& prm) {
+    if (j == i) {
+        return -kTwoPi;
+    }
+    const PanelRecord& p = panels[j];
+    const Corners k = corners(p, t);
+    return pf::solid_angle_r(k.d0, k.d1, k.d2, sqrtf(pf::dot(k.d0, k.d0)),
+                             sqrtf(pf::dot(k.d1, k.d1)), sqrtf(pf::dot(k.d2, k.d2)), v3(p.area),
+                             Precise{t, p, prm.lo[j]});
+}
+
+__device__ __noinline__ float near_source(const PanelRecord* __restrict__ panels, unsigned j,
+                                          const Target& t) {
+    const PanelRecord& p = panels[j];
+    const V3<float> area = v3(p.area);
+    const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
+    const Corners k = corners(p, t);
+    return pf::source_doublet_d(k.d0, k.d1, k.d2, normal, area).source;
+}
+
 // The exact kernels' derivatives along q. A panel's own vortex ring has a finite velocity at its
 // centroid, so the doublet needs no special case.
 __device__ __noinline__ float near_doublet_q(const PanelRecord* __restrict__ panels, unsigned j,
                                              const Target& t) {
-    const PanelRecord& p = panels[j];
-    return pf::dot(t.q, pf::solid_angle_grad(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2)));
+    const Corners k = corners(panels[j], t);
+    return pf::dot(t.q, pf::solid_angle_grad_d(k.d0, k.d1, k.d2));
 }
 
 __device__ __noinline__ float near_source_q(const PanelRecord* __restrict__ panels, unsigned j,
@@ -130,9 +175,8 @@ __device__ __noinline__ float near_source_q(const PanelRecord* __restrict__ pane
     const PanelRecord& p = panels[j];
     const V3<float> area = v3(p.area);
     const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
-    return pf::dot(t.q, pf::source_doublet(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2),
-                                           normal, area)
-                            .source_grad);
+    const Corners k = corners(p, t);
+    return pf::dot(t.q, pf::source_doublet_d(k.d0, k.d1, k.d2, normal, area).source_grad);
 }
 
 // The point dipole (area vector a) at r = target - centroid, or at a Neumann target its
@@ -168,13 +212,14 @@ __device__ __forceinline__ float point_source(const Target& t, float a, float rx
 // The exact kernels at a target.
 template <bool Sheets>
 __device__ __forceinline__ float near_doublet_at(const PanelRecord* __restrict__ panels,
-                                                 unsigned j, unsigned i, const Target& t) {
+                                                 unsigned j, unsigned i, const Target& t,
+                                                 const Params& prm) {
     if constexpr (Sheets) {
         if (t.neumann) {
             return near_doublet_q(panels, j, t);
         }
     }
-    return near_doublet(panels, j, i, t.x, t.y, t.z);
+    return near_doublet(panels, j, i, t, prm);
 }
 
 template <bool Sheets>
@@ -185,19 +230,23 @@ __device__ __forceinline__ float near_source_at(const PanelRecord* __restrict__ 
             return near_source_q(panels, j, t);
         }
     }
-    return near_source(panels, j, t.x, t.y, t.z);
+    return near_source(panels, j, t);
 }
 
 // A wake strip's kernel at a target.
 template <bool Sheets>
 __device__ __forceinline__ float strip_at(const Target& t, const StripRecord& s, V3<float> e) {
-    const V3<float> x = make_v3(t.x, t.y, t.z);
+    const V3<float> l = v3(s.l);
     if constexpr (Sheets) {
         if (t.neumann) {
-            return pf::dot(t.q, pf::solid_angle_strip_grad(x, v3(s.a), v3(s.b), e));
+            const V3<float> da = make_v3((s.a[0] - t.x) + (s.a_lo[0] - t.xl),
+                                         (s.a[1] - t.y) + (s.a_lo[1] - t.yl),
+                                         (s.a[2] - t.z) + (s.a_lo[2] - t.zl));
+            return pf::dot(t.q, pf::solid_angle_strip_grad_r(da, l, e));
         }
     }
-    return pf::solid_angle_strip(x, v3(s.a), v3(s.b), e);
+    return pf::solid_angle_strip_r(v3(s.a), v3(s.a_lo), l, v3(s.l_lo), s.inv_l2,
+                                   make_v3(t.x, t.y, t.z), make_v3(t.xl, t.yl, t.zl), e);
 }
 
 // The treecode's expansion coefficients at r from a cluster centre: for the potential, or at a
@@ -336,7 +385,7 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
       const StripRecord* __restrict__ strips, const float* __restrict__ sw, double* __restrict__ y,
       const Params& prm, const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
-    const Target t = target<Sheets>(tx, ty, tz, qn, i);
+    const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     unsigned jb, je;
     split_range(prm.n, p, gridDim.y, jb, je);
     double acc[K];
@@ -350,7 +399,7 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
         [&](float r2, float rx, float ry, float rz, float4 a) {
             return dipole<Sheets>(t, a.x, a.y, a.z, rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t); });
+        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t, prm); });
     if (p == 0 && prm.strips > 0) {
         strip_sums<K, Sheets>(t, strips, sw, prm, acc);
     }
@@ -367,7 +416,7 @@ source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
        const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ sigma,
        double* __restrict__ b, const Params& prm, const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
-    const Target t = target<Sheets>(tx, ty, tz, qn, i);
+    const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     unsigned jb, je;
     split_range(prm.n, p, gridDim.y, jb, je);
     double acc[K];
@@ -489,7 +538,7 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
            double* __restrict__ y, const Params& prm, const TreeArgs& ta,
            const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x;
-    const Target t = target<Sheets>(tx, ty, tz, qn, i);
+    const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     double acc[K];
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
@@ -501,7 +550,7 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
             const PanelRecord& p = panels[j];
             return dipole<Sheets>(t, p.area[0], p.area[1], p.area[2], rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t); });
+        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t, prm); });
     if (blockIdx.y == 0 && prm.strips > 0) {
         strip_sums<K, Sheets>(t, strips, sw, prm, acc);
     }
@@ -519,7 +568,7 @@ source_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx
             double* __restrict__ b, const Params& prm, const TreeArgs& ta,
             const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x;
-    const Target t = target<Sheets>(tx, ty, tz, qn, i);
+    const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     double acc[K];
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
@@ -664,7 +713,8 @@ extern "C" __global__ void pf_shift_moments(const unsigned* __restrict__ level,
     }
 }
 
-// Gradient of the perturbation potential (times 4 pi) at m field points, for one solution.
+// Gradient of the perturbation potential (times 4 pi) at m field points (two floats each: hi xyz,
+// lo xyz), for one solution.
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_velocity(const PanelRecord* __restrict__ panels, const float* __restrict__ points,
                 const float* __restrict__ mu, const float* __restrict__ sigma,
@@ -674,7 +724,10 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     if (i >= prm.m) {
         return;
     }
-    const V3<float> t = v3(points + 3 * i);
+    Target tg{};
+    tg.x = points[6 * i], tg.y = points[6 * i + 1], tg.z = points[6 * i + 2];
+    tg.xl = points[6 * i + 3], tg.yl = points[6 * i + 4], tg.zl = points[6 * i + 5];
+    const V3<float> t = make_v3(tg.x, tg.y, tg.z);
     double acc[3] = {0.0, 0.0, 0.0};
     for (unsigned j0 = 0; j0 < prm.n; j0 += kGroup) {
         V3<float> part = make_v3(0.0f, 0.0f, 0.0f);
@@ -687,10 +740,11 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             const V3<float> r = t - c;
             V3<float> gr;
             if (pf::dot(r, r) <= p.far2) {
-                const V3<float> v0 = v3(p.v0), v1 = v3(p.v1), v2 = v3(p.v2);
+                const Corners cn = corners(p, tg);
                 const V3<float> normal = area * (1.0f / a);
-                const pf::SourceDoublet<float> k = pf::source_doublet(t, v0, v1, v2, normal, area);
-                gr = pf::solid_angle_grad(t, v0, v1, v2) * mu[j] - k.source_grad * sigma[j];
+                const pf::SourceDoublet<float> k =
+                    pf::source_doublet_d(cn.d0, cn.d1, cn.d2, normal, area);
+                gr = pf::solid_angle_grad_d(cn.d0, cn.d1, cn.d2) * mu[j] - k.source_grad * sigma[j];
             } else {
                 gr = pf::solid_angle_grad_far(t, c, area) * mu[j] -
                      pf::source_grad_far(t, c, a) * sigma[j];
@@ -704,7 +758,11 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     const V3<float> e = v3(prm.dir);
     V3<float> part = make_v3(0.0f, 0.0f, 0.0f);
     for (unsigned w = 0; w < prm.strips; ++w) {
-        part = part + pf::solid_angle_strip_grad(t, v3(strips[w].a), v3(strips[w].b), e) * sw[w];
+        const StripRecord& s = strips[w];
+        const V3<float> da = make_v3((s.a[0] - tg.x) + (s.a_lo[0] - tg.xl),
+                                     (s.a[1] - tg.y) + (s.a_lo[1] - tg.yl),
+                                     (s.a[2] - tg.z) + (s.a_lo[2] - tg.zl));
+        part = part + pf::solid_angle_strip_grad_r(da, v3(s.l), e) * sw[w];
     }
     g[3 * i] = acc[0] + part.x;
     g[3 * i + 1] = acc[1] + part.y;
@@ -752,14 +810,15 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     const V3<float> e = v3(prm.dir);
     for (unsigned q = blockIdx.y * kGroup + threadIdx.x; q < s * s; q += gridDim.y * kGroup) {
         const unsigned i = P[q % s], j = P[q / s];
-        const V3<float> x = v3(panels[i].c);
-        Target t{x.x, x.y, x.z, make_v3(0.0f, 0.0f, 0.0f), false, 1.0f};
+        const float4 lo = prm.tlo[i];
+        Target t{panels[i].c[0], panels[i].c[1], panels[i].c[2], lo.x, lo.y, lo.z,
+                 make_v3(0.0f, 0.0f, 0.0f), false, 1.0f};
         if (qn != nullptr) {
             const float4 qi = qn[i];
             t.q = make_v3(qi.x, qi.y, qi.z);
             t.neumann = qi.x != 0.0f || qi.y != 0.0f || qi.z != 0.0f;
         }
-        float a = near_doublet_at<true>(panels, j, i, t);
+        float a = near_doublet_at<true>(panels, j, i, t, prm);
         for (unsigned w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
             const int id = strip_of[w];
             const float om = strip_at<true>(t, strips[abs(id) - 1], e);

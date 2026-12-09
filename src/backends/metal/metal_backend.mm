@@ -187,6 +187,15 @@ public:
         tx_ = buffer(d_.tx.data(), d_.npad * sizeof(float));
         ty_ = buffer(d_.ty.data(), d_.npad * sizeof(float));
         tz_ = buffer(d_.tz.data(), d_.npad * sizeof(float));
+        tlo_ = buffer(nullptr, d_.npad * 4 * sizeof(float));
+        auto* tl = static_cast<float*>(tlo_.contents);
+        for (std::size_t s = 0; s < d_.npad; ++s) {
+            tl[4 * s] = d_.lx[s];
+            tl[4 * s + 1] = d_.ly[s];
+            tl[4 * s + 2] = d_.lz[s];
+            tl[4 * s + 3] = 0.0f;
+        }
+        lo_ = buffer(d_.lo.data(), d_.lo.size() * sizeof(PanelLo));
         if (!d_.qx.empty()) {
             q_ = buffer(nullptr, d_.npad * 4 * sizeof(float));
             auto* q = static_cast<float*>(q_.contents);
@@ -263,11 +272,9 @@ public:
         if (m == 0) {
             return;
         }
-        float* p = floats(points_, 3 * m);
+        float* p = floats(points_, 6 * m);
         for (std::size_t i = 0; i < m; ++i) {
-            p[3 * i] = static_cast<float>(points[i].x);
-            p[3 * i + 1] = static_cast<float>(points[i].y);
-            p[3 * i + 2] = static_cast<float>(points[i].z);
+            split(points[i], &p[6 * i], &p[6 * i + 3]);
         }
         float* s = floats(s_, d_.n);
         gather_sorted(d_, mu, 1, s);
@@ -309,6 +316,14 @@ private:
     }
 
 
+    // The buffers every target kernel may read: Neumann vectors (15), the targets' rounding errors
+    // (16) and the panels' (17).
+    void bind_targets(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:q_ offset:0 atIndex:15];
+        [enc setBuffer:tlo_ offset:0 atIndex:16];
+        [enc setBuffer:lo_ offset:0 atIndex:17];
+    }
+
     // Encodes one kernel over threads x splits threads with the buffers at their indices in the
     // list (nil: none) and the parameters at 8, and waits for it.
     void run(id<MTLComputePipelineState> ps, std::size_t threads, std::size_t splits,
@@ -325,7 +340,7 @@ private:
                 ++index;
             }
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
-            [enc setBuffer:q_ offset:0 atIndex:15];
+            bind_targets(enc);
             [enc dispatchThreads:MTLSizeMake(threads, splits, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
             [enc endEncoding];
@@ -385,7 +400,7 @@ private:
                 ++index;
             }
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
-            [enc setBuffer:q_ offset:0 atIndex:15];
+            bind_targets(enc);
             [enc dispatchThreads:MTLSizeMake(d_.npad, tree_splits_, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
             [enc endEncoding];
@@ -422,6 +437,7 @@ private:
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
     id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, q_ = nil, strips_ = nil;
+    id<MTLBuffer> tlo_ = nil, lo_ = nil;
     id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;
     std::unique_ptr<TreeCode> tree_;
     id<MTLBuffer> centre_ = nil, far_offset_ = nil, far_ = nil, near_offset_ = nil, near_ = nil;
