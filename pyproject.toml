@@ -9,7 +9,7 @@ description = "Fast 3D potential-flow solver: surface pressure, velocity and for
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["numpy>=1.21"]
 keywords = ["aerodynamics", "potential flow", "panel method", "CFD", "GPU"]
 classifiers = [
@@ -50,8 +50,8 @@ POTFLOW_BUILD_BENCH = "OFF"
 testpaths = ["python/tests"]
 
 [tool.cibuildwheel]
-# A wheel each for CPython 3.9 to 3.11, and one abi3 wheel for 3.12 and later.
-build = ["cp39-*", "cp310-*", "cp311-*", "cp312-*"]
+# A wheel each for CPython 3.10 and 3.11, and one abi3 wheel for 3.12 and later.
+build = ["cp310-*", "cp311-*", "cp312-*"]
 skip = ["*-musllinux_*", "*_i686", "*-win*"]
 test-extras = ["test", "mcp"]
 test-command = "pytest {project}/python/tests -q"

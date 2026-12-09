@@ -34,7 +34,7 @@ pip install "./potflow[mcp]"     # with the MCP server
 ```
 
 Wheels (`pipx run cibuildwheel`, or the `Wheels` workflow) cover Linux x86_64 and aarch64 and macOS,
-CPython 3.9 and later. The Linux x86_64 wheels include the NVIDIA backend, which needs only the
+CPython 3.10 and later. The Linux x86_64 wheels include the NVIDIA backend, which needs only the
 driver (version 520 or later): machine code for Turing to Hopper GPUs, and PTX for the others. From
 source on Linux the NVIDIA backend is built when `nvcc` is found (or `CUDA_PATH` points at a CUDA
 toolkit).
