@@ -28,11 +28,11 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
         // Neumann rows in a subtree of their own, and so last in the order: kernels taking targets
         // in groups (SIMD lanes, GPU SIMD groups) then rarely see both kinds in one group, and the
         // GPUs run the kernels with them over the last targets only.
-        std::vector<bool> neumann;
+        std::vector<std::uint8_t> neumann;
         if (g.neumann_rows > 0) {
             neumann.resize(d.n);
             for (std::size_t i = 0; i < d.n; ++i) {
-                neumann[i] = g.is_neumann(i);
+                neumann[i] = g.is_neumann(i) ? 1 : 0;
             }
         }
         const KdTree kd(b.centroid, kLeafSize, neumann);

@@ -18,10 +18,12 @@ public:
         std::int32_t left = -1, right = -1;  // children; -1 for leaves
     };
 
-    // Splits at the median of the longest side until nodes have at most `leaf_size` points. Points
-    // i with apart[i] set (if apart is not empty), unless all are, form the root's right subtree.
+    // Splits at the median of the longest side until nodes have at most `leaf_size` points. With
+    // classes (class[i] for point i, if not empty) the points come in increasing class, each class
+    // a subtree: the root's right subtree holds the highest class present, its left the others,
+    // split the same way.
     KdTree(const std::vector<Vec3d>& points, std::size_t leaf_size = 16,
-           const std::vector<bool>& apart = {});
+           const std::vector<std::uint8_t>& classes = {});
 
     // Calls f(i) for every point i within `radius` of `center`.
     template <class F>
@@ -35,14 +37,19 @@ private:
     // node's id by depth in levels; returns its id.
     std::int32_t shape(std::uint32_t begin, std::uint32_t end, std::size_t leaf_size,
                        std::size_t depth, std::vector<std::vector<std::int32_t>>& levels);
-    // Sets the node's bounding box and, unless it is a leaf, partitions its points about the
-    // median of the box's longest side.
-    void split(Node& nd);
+    // As shape, for points [begin, end) in increasing class: the highest class's apart from the
+    // others' (at cuts[c], where class c begins), down to class 0.
+    std::int32_t shape_classes(std::uint32_t begin, std::uint32_t end, std::size_t top,
+                               const std::vector<std::uint32_t>& cuts, std::size_t leaf_size,
+                               std::size_t depth, std::vector<std::vector<std::int32_t>>& levels);
+    // Sets node id's bounding box and, unless it is a leaf or a split between classes, partitions
+    // its points about the median of the box's longest side.
+    void split(std::size_t id);
 
     const std::vector<Vec3d>& points_;
     std::vector<std::uint32_t> order_;
     std::vector<Node> nodes_;
-    bool root_apart_ = false;  // the root's children are the points apart and the others
+    std::vector<std::uint8_t> fixed_;  // per node: its children are classes, already apart
 };
 
 template <class F>
