@@ -11,9 +11,12 @@ from typing import List, Optional
 from . import __version__, tasks
 
 INSTRUCTIONS = """\
-potflow computes inviscid, incompressible (potential) flow around a closed surface mesh (.stl or
-.obj): surface pressure coefficient, surface velocity, forces and moments, in about a second for
-meshes of tens of thousands of triangles. Lift comes from wakes shed at sharp trailing edges.
+potflow computes inviscid, incompressible (potential) flow around a surface mesh (.stl or .obj):
+surface pressure coefficient, surface velocity, forces and moments, in about a second for meshes of
+tens of thousands of triangles. Closed surfaces are solid bodies; open surfaces (plates, sails,
+wings modelled as a surface) are thin sheets with flow on both sides. Lift comes from wakes shed
+at sharp trailing edges and at sheets' downstream edges. A sheet's drag misses leading-edge
+suction, so it is not induced drag.
 
 Axes are the mesh's own. At zero angles the freestream blows along +x; alpha (angle of attack)
 tilts it toward +z, beta (sideslip) toward +y. Units are those of the mesh and the speed; forces
@@ -50,7 +53,8 @@ def build():
     def mesh_info(mesh_path: str, alpha_deg: float = 0.0, beta_deg: float = 0.0,
                   trailing_edge_angle: float = 135.0) -> dict:
         """Facts about a mesh file: size, bounding box, repairs made, problems (holes,
-        non-manifold edges), and how many trailing edges shed wakes for the given freestream
+        non-manifold edges), faces of thin sheets (open surfaces such as plates and sails, solved
+        with flow on both sides), and how many trailing edges shed wakes for the given freestream
         direction."""
         return tasks.info(mesh_path, trailing_edge_angle=trailing_edge_angle,
                           alpha_deg=alpha_deg, beta_deg=beta_deg)

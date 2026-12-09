@@ -27,6 +27,8 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-wakes", action="store_true", help="no trailing-edge wakes (no lift)")
     p.add_argument("--te-angle", type=float, default=135.0,
                    help="trailing edge: min angle between face normals, degrees (default 135)")
+    p.add_argument("--no-sheets", action="store_true",
+                   help="take open surfaces as closed bodies with holes, not thin sheets")
     p.add_argument("--pretty", action="store_true", help="indent the JSON")
 
 
@@ -45,7 +47,8 @@ def main(argv=None) -> int:
                    help="freestream velocity vector (overrides speed and angles)")
     p.add_argument("--rotation", type=float, nargs=3, default=(0.0, 0.0, 0.0),
                    metavar=("WX", "WY", "WZ"), help="body angular velocity, rad per unit time")
-    p.add_argument("--out", help="write surface fields (cp, velocity, potential) to this .vtp")
+    p.add_argument("--out", help="write surface fields (cp, velocity, potential; on thin "
+                   "sheets cp_back and velocity_back too) to this .vtp")
 
     p = sub.add_parser("sweep", help="solve a range of angles")
     _common(p)
@@ -54,11 +57,12 @@ def main(argv=None) -> int:
     p.add_argument("--fixed-wake", action="store_true",
                    help="wakes along +x for all angles: the sweep costs at most three solves")
 
-    p = sub.add_parser("info", help="mesh facts, repairs and trailing edges")
+    p = sub.add_parser("info", help="mesh facts, repairs, thin sheets and trailing edges")
     p.add_argument("mesh")
     p.add_argument("--alpha", type=float, default=0.0)
     p.add_argument("--beta", type=float, default=0.0)
     p.add_argument("--te-angle", type=float, default=135.0)
+    p.add_argument("--no-sheets", action="store_true")
     p.add_argument("--pretty", action="store_true")
 
     p = sub.add_parser("mcp", help="run the MCP server (needs the 'mcp' extra)")
@@ -77,16 +81,18 @@ def main(argv=None) -> int:
                               reference_point=args.ref, density=args.density,
                               reference_area=args.area, reference_length=args.length,
                               backend=args.backend, wakes=not args.no_wakes,
-                              trailing_edge_angle=args.te_angle, output=args.out)
+                              trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
+                              output=args.out)
         elif args.command == "sweep":
             out = tasks.sweep(args.mesh, args.alpha, args.beta, speed=args.speed,
                               density=args.density, reference_area=args.area,
                               reference_length=args.length, reference_point=args.ref,
                               backend=args.backend, wakes=not args.no_wakes,
-                              trailing_edge_angle=args.te_angle, fixed_wake=args.fixed_wake)
+                              trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
+                              fixed_wake=args.fixed_wake)
         else:
             out = tasks.info(args.mesh, trailing_edge_angle=args.te_angle, alpha_deg=args.alpha,
-                             beta_deg=args.beta)
+                             beta_deg=args.beta, thin_sheets=not args.no_sheets)
     except (OSError, RuntimeError, ValueError) as e:
         print(json.dumps({"error": str(e)}), file=sys.stderr)
         return 1

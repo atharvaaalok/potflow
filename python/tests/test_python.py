@@ -66,6 +66,24 @@ def test_wing_lifts():
     assert solver.stats.wake_strips == 12
 
 
+def test_thin_sheet_plate():
+    solver = potflow.Solver(potflow.shapes.plate(1.0, 6.0, 12, 24))
+    solver.prepare(velocity=(1.0, 0.0, 0.0))
+    st = solver.stats
+    assert st.sheet_panels == solver.mesh.num_faces and st.hole_edges == 0
+    assert st.trailing_edges == 24  # its trailing edge; the leading edge and tips shed nothing
+    a = math.radians(5.0)
+    r = solver.solve(velocity=(math.cos(a), 0.0, math.sin(a)))
+    cl = potflow.coefficients(r, reference_area=6.0)["CL"]
+    assert cl / a == pytest.approx(4.15, rel=0.02)  # lifting-surface theory, aspect ratio 6
+    cp, back = np.asarray(r.cp), np.asarray(r.cp_back)
+    assert cp.shape == back.shape and np.median(back - cp) > 0  # suction on the front (+z) side
+    assert np.asarray(r.velocity_back).shape == (solver.mesh.num_faces, 3)
+    off = potflow.Solver(potflow.shapes.plate(1.0, 6.0, 4, 8), thin_sheets=False)
+    off.prepare()
+    assert off.stats.sheet_panels == 0 and off.stats.hole_edges == 2 * (4 + 8)
+
+
 def test_write_vtp(tmp_path):
     solver = potflow.Solver(potflow.shapes.sphere(1.0, 2))
     r = solver.solve()

@@ -227,6 +227,10 @@ NB_MODULE(_core, m) {
         },
         "naca"_a = "0012", "chord"_a = 1.0, "span"_a = 6.0, "chordwise"_a = 24, "spanwise"_a = 24,
         "Rectangular wing of a 4-digit NACA section along y, chord along x, closed tips.");
+    sh.def("plate", &shapes::plate, "chord"_a = 1.0, "span"_a = 6.0, "chordwise"_a = 16,
+           "spanwise"_a = 32,
+           "Flat rectangular plate of zero thickness (a thin sheet) in z = 0: chord along x from "
+           "0, span along y centred on 0.");
 
     nb::class_<Conditions>(m, "Conditions", "A flight or wind condition.")
         .def(
@@ -266,14 +270,30 @@ NB_MODULE(_core, m) {
                 const Result& r = nb::cast<const Result&>(self);
                 return view3(r.velocity.data(), r.velocity.size(), self);
             },
-            "(m, 3) surface velocity per face.")
+            "(m, 3) surface velocity per face; on a thin sheet, on the side its normal points to.")
+        .def_prop_ro(
+            "cp_back",
+            [](nb::handle_t<Result> self) {
+                const Result& r = nb::cast<const Result&>(self);
+                return view1(r.cp_back.data(), r.cp_back.size(), self);
+            },
+            "Pressure coefficient on a thin sheet's other side (equal to cp on closed bodies); "
+            "empty when the mesh has no thin sheets.")
+        .def_prop_ro(
+            "velocity_back",
+            [](nb::handle_t<Result> self) {
+                const Result& r = nb::cast<const Result&>(self);
+                return view3(r.velocity_back.data(), r.velocity_back.size(), self);
+            },
+            "(m, 3) velocity on a thin sheet's other side (equal to velocity on closed bodies); "
+            "empty when the mesh has no thin sheets.")
         .def_prop_ro(
             "potential",
             [](nb::handle_t<Result> self) {
                 const Result& r = nb::cast<const Result&>(self);
                 return view1(r.potential.data(), r.potential.size(), self);
             },
-            "Perturbation potential per face.")
+            "Perturbation potential per face; on a thin sheet, its jump from back to front.")
         .def_ro("force", &Result::force, "Pressure force on the body.")
         .def_ro("moment", &Result::moment, "Moment about the reference point.")
         .def_ro("dynamic_pressure", &Result::dynamic_pressure, "0.5 * density * |velocity|**2.")
@@ -287,12 +307,17 @@ NB_MODULE(_core, m) {
         .def_ro("panels", &Stats::panels)
         .def_ro("wake_strips", &Stats::wake_strips)
         .def_ro("trailing_edges", &Stats::trailing_edges)
+        .def_ro("sheet_panels", &Stats::sheet_panels, "Faces of thin sheets (open surfaces).")
+        .def_ro("hole_edges", &Stats::hole_edges,
+                "Open edges of pieces solved as closed bodies with holes.")
         .def_ro("backend", &Stats::backend)
         .def_ro("repair", &Stats::repair)
         .def("__repr__", [](const Stats& s) {
             return "Stats(panels=" + std::to_string(s.panels) +
                    ", wake_strips=" + std::to_string(s.wake_strips) +
-                   ", trailing_edges=" + std::to_string(s.trailing_edges) + ", backend='" +
+                   ", trailing_edges=" + std::to_string(s.trailing_edges) +
+                   ", sheet_panels=" + std::to_string(s.sheet_panels) +
+                   ", hole_edges=" + std::to_string(s.hole_edges) + ", backend='" +
                    s.backend + "')";
         });
 
@@ -300,13 +325,14 @@ NB_MODULE(_core, m) {
         .def(
             "__init__",
             [](Solver* s, TriMesh mesh, const std::string& backend, bool wakes,
-               double trailing_edge_angle, std::optional<Vec3d> wake_direction,
+               double trailing_edge_angle, std::optional<Vec3d> wake_direction, bool thin_sheets,
                double feature_angle, double far_field, std::optional<double> tree_theta,
                std::optional<double> preconditioner_radius, double tolerance, int max_iterations,
                bool repair_mesh) {
                 SolverOptions o;
                 o.backend = parse_backend(backend);
                 o.wakes = wakes;
+                o.thin_sheets = thin_sheets;
                 o.trailing_edge_angle = trailing_edge_angle;
                 o.wake_direction = wake_direction;
                 o.feature_angle = feature_angle;
@@ -321,7 +347,7 @@ NB_MODULE(_core, m) {
             },
             "mesh"_a, nb::kw_only(), "backend"_a = "auto", "wakes"_a = true,
             "trailing_edge_angle"_a = 135.0, "wake_direction"_a = nb::none(),
-            "feature_angle"_a = 50.0, "far_field"_a = 10.0, "tree_theta"_a = nb::none(),
+            "thin_sheets"_a = true, "feature_angle"_a = 50.0, "far_field"_a = 10.0, "tree_theta"_a = nb::none(),
             "preconditioner_radius"_a = nb::none(),
             "tolerance"_a = 1e-6, "max_iterations"_a = 500, "repair"_a = true)
         .def(

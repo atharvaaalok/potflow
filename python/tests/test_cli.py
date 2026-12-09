@@ -43,6 +43,16 @@ def test_solve(wing, tmp_path, capsys):
     assert (tmp_path / "w.vtp").exists()
 
 
+def test_thin_sheet(tmp_path, capsys):
+    path = tmp_path / "plate.stl"
+    write_stl(path, potflow.shapes.plate(1.0, 4.0, 8, 16))
+    out = run(capsys, "info", path)
+    assert out["sheet_panels"] == 256 and out["trailing_edges"] == 16 and out["warnings"] == []
+    out = run(capsys, "solve", path, "--alpha", 5, "--area", 4, "--out", tmp_path / "p.vtp")
+    assert out["sheet_panels"] == 256 and 0.25 < out["coefficients"]["CL"] < 0.4
+    assert 'Name="cp_back"' in (tmp_path / "p.vtp").read_bytes().decode("latin-1")
+
+
 def test_sweep_fixed_wake(wing, capsys):
     out = run(capsys, "sweep", wing, "--alpha", 0, 4, 8, "--area", 5, "--fixed-wake")
     cl = [r["coefficients"]["CL"] for r in out["rows"]]
@@ -53,7 +63,7 @@ def test_sweep_fixed_wake(wing, capsys):
 def test_info_and_errors(wing, capsys):
     out = run(capsys, "info", wing)
     assert out["faces"] > 0 and out["repair"]["boundary_edges"] == 0
-    assert out["trailing_edges"] == 10
+    assert out["trailing_edges"] == 10 and out["sheet_panels"] == 0
     assert cli.main(["solve", "nowhere.stl"]) == 1
     assert "error" in json.loads(capsys.readouterr().err)
 

@@ -39,9 +39,10 @@ def _repair_dict(r) -> dict:
 def _warnings(solver: Solver, lifting_expected: bool) -> list:
     st = solver.stats
     w = []
-    if st.repair.boundary_edges:
-        w.append(f"The mesh has {st.repair.boundary_edges} boundary edges (holes or open sheets): "
-                 "the solver needs closed surfaces, so pressures near the holes are unreliable.")
+    if st.hole_edges:
+        w.append(f"The mesh has {st.hole_edges} open edges on pieces solved as closed bodies with "
+                 "holes (too little of them is open to be thin sheets): pressures near the holes "
+                 "are unreliable.")
     if st.repair.nonmanifold_edges:
         w.append(f"The mesh has {st.repair.nonmanifold_edges} non-manifold edges (more than two "
                  "faces on an edge): results near them are unreliable.")
@@ -56,10 +57,11 @@ def _vec(v) -> list:
 
 
 def info(mesh: MeshLike, trailing_edge_angle: float = 135.0, speed: float = 1.0,
-         alpha_deg: float = 0.0, beta_deg: float = 0.0) -> dict:
-    """Mesh facts after repair, and the trailing edges that shed wakes for a freestream."""
+         alpha_deg: float = 0.0, beta_deg: float = 0.0, thin_sheets: bool = True) -> dict:
+    """Mesh facts after repair, thin sheets, and the trailing edges that shed wakes for a
+    freestream."""
     m = _load(mesh)
-    solver = Solver(m, trailing_edge_angle=trailing_edge_angle)
+    solver = Solver(m, trailing_edge_angle=trailing_edge_angle, thin_sheets=thin_sheets)
     solver.prepare(freestream(1.0, alpha_deg, beta_deg))
     verts = np.asarray(solver.mesh.vertices)
     lo, hi = verts.min(axis=0), verts.max(axis=0)
@@ -69,6 +71,8 @@ def info(mesh: MeshLike, trailing_edge_angle: float = 135.0, speed: float = 1.0,
         "faces": solver.mesh.num_faces,
         "bounding_box": {"min": _vec(lo), "max": _vec(hi), "size": _vec(hi - lo)},
         "trailing_edges": st.trailing_edges,
+        "sheet_panels": st.sheet_panels,
+        "hole_edges": st.hole_edges,
         "repair": _repair_dict(st.repair),
         "warnings": _warnings(solver, lifting_expected=False),
     }
@@ -96,12 +100,14 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
           reference_point: Vec = (0.0, 0.0, 0.0), density: float = 1.225,
           reference_area: Optional[float] = None, reference_length: float = 1.0,
           backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
-          output: Optional[Union[str, Path]] = None) -> dict:
-    """Solves one condition and summarises it; optionally writes the surface fields to .vtp."""
+          thin_sheets: bool = True, output: Optional[Union[str, Path]] = None) -> dict:
+    """Solves one condition and summarises it; optionally writes the surface fields to .vtp
+    (on thin sheets also cp_back and velocity_back, their other side's)."""
     t0 = time.perf_counter()
     m = _load(mesh)
     t1 = time.perf_counter()
-    solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle)
+    solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
+                    thin_sheets=thin_sheets)
     v = tuple(velocity) if velocity is not None else freestream(speed, alpha_deg, beta_deg)
     result = solver.solve(velocity=v, rotation=tuple(rotation),
                           reference_point=tuple(reference_point), density=density)
@@ -110,6 +116,7 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
     out = {
         "panels": st.panels,
         "trailing_edges": st.trailing_edges,
+        "sheet_panels": st.sheet_panels,
         "backend": st.backend,
         **_summary(solver, result, reference_area, reference_length),
         "seconds": {"read": t1 - t0, "solve": t2 - t1},
@@ -117,9 +124,10 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
     }
     if output is not None:
         path = Path(output).expanduser()
-        write_vtp(path, solver.mesh,
-                  cell_data={"cp": result.cp, "velocity": result.velocity,
-                             "potential": result.potential})
+        cells = {"cp": result.cp, "velocity": result.velocity, "potential": result.potential}
+        if st.sheet_panels:
+            cells.update(cp_back=result.cp_back, velocity_back=result.velocity_back)
+        write_vtp(path, solver.mesh, cell_data=cells)
         out["output"] = str(path)
     return out
 
@@ -128,7 +136,7 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
           speed: float = 1.0, density: float = 1.225, reference_area: Optional[float] = None,
           reference_length: float = 1.0, reference_point: Vec = (0.0, 0.0, 0.0),
           backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
-          fixed_wake: bool = False) -> dict:
+          thin_sheets: bool = True, fixed_wake: bool = False) -> dict:
     """Solves every (alpha, beta) pair.
 
     With fixed_wake the wakes stream along +x for every condition, so the whole sweep costs at
@@ -137,6 +145,7 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
     t0 = time.perf_counter()
     m = _load(mesh)
     solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
+                    thin_sheets=thin_sheets,
                     wake_direction=(1.0, 0.0, 0.0) if fixed_wake else None)
     pairs = [(a, b) for b in betas_deg for a in alphas_deg]
     conds = [Conditions(velocity=freestream(speed, a, b), reference_point=tuple(reference_point),
@@ -150,6 +159,7 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
     return {
         "panels": st.panels,
         "trailing_edges": st.trailing_edges,
+        "sheet_panels": st.sheet_panels,
         "backend": st.backend,
         "rows": rows,
         "seconds": time.perf_counter() - t0,
