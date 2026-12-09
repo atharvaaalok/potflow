@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -51,6 +52,11 @@ bool spin_until(Done done) {
     }
 }
 
+// Each worker waits on its own flag, so a region wakes only the workers it has chunks for and
+// waits only for them: a region of 8 tasks on 32 threads wakes 7 workers, not 31 through one lock
+// (c7i.8xlarge, 129k-panel wing: the preconditioner's solves, regions of 1 to 8 tasks, ran slower on
+// 32 threads than on 4). Waits spin first, then sleep on the flag (C++20 atomic wait: a futex on
+// Linux, no mutex).
 class Pool {
 public:
     explicit Pool(int threads) { start(threads); }
@@ -71,41 +77,49 @@ public:
         n_ = n;
         grain_ = std::max<std::size_t>(1, grain);
         next_.store(0, std::memory_order_relaxed);
-        pending_.store(static_cast<int>(workers_.size()), std::memory_order_relaxed);
-        publish();
+        const std::size_t chunks = (n + grain_ - 1) / grain_;
+        const auto helpers = static_cast<std::uint32_t>(std::min(workers_.size(), chunks - 1));
+        pending_.store(helpers, std::memory_order_relaxed);
+        for (std::uint32_t w = 0; w < helpers; ++w) {
+            wake(w);
+        }
         work();
         const auto finished = [&] { return pending_.load(std::memory_order_acquire) == 0; };
         if (!spin_until(finished)) {
-            std::unique_lock g(mutex_);
-            done_.wait(g, finished);
+            for (std::uint32_t left; (left = pending_.load(std::memory_order_acquire)) != 0;) {
+                pending_.wait(left, std::memory_order_acquire);
+            }
         }
     }
 
 private:
+    struct alignas(64) Flag {
+        std::atomic<std::uint32_t> generation{0};
+    };
+
     void start(int threads) {
         quit_ = false;
-        for (int i = 1; i < threads; ++i) {
-            workers_.emplace_back([this] { loop(); });
+        const auto count = static_cast<std::size_t>(std::max(0, threads - 1));
+        flags_ = std::make_unique<Flag[]>(count);
+        for (std::size_t w = 0; w < count; ++w) {
+            workers_.emplace_back([this, w] { loop(flags_[w].generation); });
         }
     }
 
     void stop() {
         quit_ = true;
-        publish();
+        for (std::size_t w = 0; w < workers_.size(); ++w) {
+            wake(w);
+        }
         for (auto& t : workers_) {
             t.join();
         }
         workers_.clear();
     }
 
-    // Starts the next generation: spinning workers see it at once, sleeping ones are woken. The
-    // mutex orders the change before any worker's check-and-sleep.
-    void publish() {
-        {
-            std::lock_guard g(mutex_);
-            generation_.fetch_add(1, std::memory_order_release);
-        }
-        wake_.notify_all();
+    void wake(std::size_t w) {
+        flags_[w].generation.fetch_add(1, std::memory_order_release);
+        flags_[w].generation.notify_one();
     }
 
     void work() {
@@ -120,38 +134,35 @@ private:
         t_in_parallel = false;
     }
 
-    void loop() {
+    void loop(std::atomic<std::uint32_t>& generation) {
 #if defined(__APPLE__)
         // Ask for performance cores: these threads run the solver's compute-bound loops.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-        std::uint64_t seen = 0;
+        std::uint32_t seen = 0;
         for (;;) {
             const auto changed = [&] {
-                return generation_.load(std::memory_order_acquire) != seen;
+                return generation.load(std::memory_order_acquire) != seen;
             };
             if (!spin_until(changed)) {
-                std::unique_lock g(mutex_);
-                wake_.wait(g, changed);
+                generation.wait(seen, std::memory_order_acquire);
             }
-            seen = generation_.load(std::memory_order_acquire);
+            seen = generation.load(std::memory_order_acquire);
             if (quit_) {
                 return;
             }
             work();
             if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard g(mutex_);
-                done_.notify_one();
+                pending_.notify_one();
             }
         }
     }
 
     std::vector<std::thread> workers_;
-    std::mutex run_mutex_, mutex_;
-    std::condition_variable wake_, done_;
-    std::atomic<std::uint64_t> generation_{0};
+    std::unique_ptr<Flag[]> flags_;
+    std::mutex run_mutex_;
     std::atomic<bool> quit_{false};
-    std::atomic<int> pending_{0};
+    std::atomic<std::uint32_t> pending_{0};
     void (*body_)(void*, std::size_t, std::size_t) = nullptr;
     void* context_ = nullptr;
     std::size_t n_ = 0, grain_ = 1;
