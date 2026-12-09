@@ -36,8 +36,10 @@ Trust: lift, induced effects and pressures on attached flow (wings, drones, stre
 Potential flow has no viscosity: it predicts no friction drag and no separation, so drag on bluff
 bodies (cars, buildings, furniture) is not meaningful, though windward pressures are.
 
-Start with mesh_info to check the mesh (holes, trailing edges, size), then solve_flow or
-sweep_angles. Pass reference_area (and reference_length) to get coefficients.
+Start with mesh_info to check the mesh (holes, trailing edges, size, oversized panels), then
+solve_flow or sweep_angles. Pass reference_area (and reference_length) to get coefficients. Read
+the warnings each tool returns: a CAD program's STL export (large flat triangles, needles), for
+one, must be remeshed with a surface mesher such as gmsh before its results mean anything.
 """
 
 
