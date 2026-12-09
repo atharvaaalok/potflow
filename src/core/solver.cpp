@@ -13,6 +13,7 @@
 #include "core/gmres.hpp"
 #include "core/parallel.hpp"
 #include "core/preconditioner.hpp"
+#include "core/symmetry.hpp"
 
 namespace potflow {
 namespace {
@@ -24,9 +25,14 @@ constexpr double kInv4Pi = 0.25 / std::numbers::pi;
 constexpr std::size_t kGpuMinPanels = 5000;
 
 struct Solver::Impl {
-    TriMesh mesh;
+    TriMesh mesh;  // as solved: with symmetry planes, own and its mirror images
     SolverOptions options;
     RepairReport repair;
+    // With symmetry planes: the mesh the results follow, and how many copies of it mesh holds
+    // (its faces come first).
+    TriMesh own;
+    std::size_t copies = 1;
+    [[nodiscard]] std::size_t own_faces() const { return mesh.num_faces() / copies; }
 
     // Built for one wake direction at a time; geometry without wakes serves every direction.
     bool built = false;
@@ -307,7 +313,7 @@ struct Solver::Impl {
 
     Result finish(const Conditions& c, std::vector<double> mu, const detail::GmresStats& stats) {
         const detail::PanelSet& b = geo.body;
-        const std::size_t n = b.count();
+        const std::size_t n = own_faces();  // the rest are mirror images
         Result r;
         r.conditions = c;
         r.iterations = stats.iterations;
@@ -334,7 +340,7 @@ struct Solver::Impl {
                 }
             }
             std::vector<Vec3d> grad(at.size());
-            std::vector<double> sigma(n);
+            std::vector<double> sigma(b.count());
             sources(c, sigma.data());
             backend->velocity(at.data(), at.size(), mu.data(), sigma.data(), grad.data());
             for (std::size_t i = 0, q = 0; i < n; ++i) {
@@ -392,6 +398,7 @@ struct Solver::Impl {
             r.moment += cross(b.centroid[i] - ref, f);
         }
         r.supersonic_fraction = area > 0 ? supersonic / area : 0.0;
+        mu.resize(n);
         r.potential = std::move(mu);
         return r;
     }
@@ -404,6 +411,20 @@ Solver::Solver(TriMesh mesh, SolverOptions options) : impl_(std::make_unique<Imp
     }
     if (mesh.num_faces() == 0) {
         throw std::invalid_argument("potflow: the mesh has no faces");
+    }
+    if (!options.symmetry_planes.empty()) {
+        if (options.wake_direction) {
+            Conditions along;
+            along.velocity = *options.wake_direction;
+            if (!detail::symmetric(along, options.symmetry_planes)) {
+                throw std::invalid_argument(
+                    "potflow: the wake direction must lie along the symmetry planes");
+            }
+        }
+        detail::Mirrored m = detail::mirror(mesh, options.symmetry_planes);
+        impl_->own = std::move(m.own);
+        impl_->copies = m.copies;
+        mesh = std::move(m.all);
     }
     impl_->mesh = std::move(mesh);
 }
@@ -419,6 +440,13 @@ Result Solver::solve(const Conditions& conditions) {
 }
 
 std::vector<Result> Solver::solve_all(std::span<const Conditions> conditions) {
+    for (const Conditions& c : conditions) {
+        if (!detail::symmetric(c, impl_->options.symmetry_planes)) {
+            throw std::invalid_argument(
+                "potflow: with symmetry planes the flow must be symmetric about them: the "
+                "freestream along each plane and the rotation about its normal");
+        }
+    }
     std::vector<Result> results(conditions.size());
     std::vector<bool> done(conditions.size(), false);
     for (std::size_t first = 0; first < conditions.size(); ++first) {
@@ -491,8 +519,8 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
     const Conditions& c = result.conditions;
     impl_->prepare(c.velocity, c.mach);
     const detail::Geometry& g = impl_->geo;
-    const std::size_t n = g.body.count();
-    if (result.potential.size() != n) {
+    const std::size_t n = g.body.count(), own = impl_->own_faces();
+    if (result.potential.size() != own) {
         throw std::invalid_argument("potflow: result does not belong to this solver's mesh");
     }
     const Vec3d ref = c.reference_point - g.origin;
@@ -503,34 +531,46 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
         local[i] = points[i] - g.origin;
         at[i] = impl_->to_solved_point(local[i]);
     }
-    // The potential of the problem solved: beta times the physical one.
+    // The potential of the problem solved: on every mirror image as on the mesh (the flow is
+    // symmetric), and beta times the physical one.
     std::vector<double> mu;
-    if (impl_->mach > 0) {
-        mu = result.potential;
-        for (double& m : mu) {
-            m *= impl_->beta;
+    if (impl_->mach > 0 || n != own) {
+        mu.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            mu[i] = result.potential[i % own] * impl_->beta;
         }
     }
-    impl_->backend->velocity(at.data(), at.size(),
-                             impl_->mach > 0 ? mu.data() : result.potential.data(), sigma.data(),
-                             grad.data());
+    impl_->backend->velocity(at.data(), at.size(), mu.empty() ? result.potential.data() : mu.data(),
+                             sigma.data(), grad.data());
     for (std::size_t i = 0; i < points.size(); ++i) {
         grad[i] = Impl::onset(c, local[i], ref) + impl_->to_physical(grad[i] * kInv4Pi);
     }
     return grad;
 }
 
-const TriMesh& Solver::mesh() const { return impl_->mesh; }
+const TriMesh& Solver::mesh() const { return impl_->copies > 1 ? impl_->own : impl_->mesh; }
 
 Stats Solver::stats() const {
     Stats s;
-    s.panels = impl_->mesh.num_faces();
+    const std::size_t own = impl_->own_faces();
+    s.panels = own;
     s.repair = impl_->repair;
     if (impl_->built) {
-        s.wake_strips = impl_->geo.wake.count();
-        s.trailing_edges = impl_->geo.wake.edges.size();
-        s.sheet_panels = impl_->geo.sheet_panels;
-        s.hole_edges = impl_->geo.hole_edges;
+        // The mesh's own: strips and trailing edges at its panels (once for those it shares with
+        // an image, across a plane), its sheets' panels, and its share of the holes.
+        const detail::Geometry& g = impl_->geo;
+        const auto mine = [&](std::size_t i) {
+            return g.wake.upper[i] < own ||
+                   (g.wake.lower[i] != detail::kNoPanel && g.wake.lower[i] < own);
+        };
+        for (std::size_t i = 0; i < g.wake.count(); ++i) {
+            s.wake_strips += mine(i) ? 1 : 0;
+            s.trailing_edges += i < g.wake.edges.size() && mine(i) ? 1 : 0;
+        }
+        for (std::size_t i = 0; i < own; ++i) {
+            s.sheet_panels += g.is_sheet(i) ? 1 : 0;
+        }
+        s.hole_edges = g.hole_edges / impl_->copies;
         s.backend = impl_->backend ? impl_->backend->name() : "";
     }
     return s;

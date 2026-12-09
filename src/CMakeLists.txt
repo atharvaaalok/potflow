@@ -13,6 +13,7 @@ add_library(potflow_core STATIC
     core/reference_backend.cpp
     core/shapes.cpp
     core/solver.cpp
+    core/symmetry.cpp
 )
 add_library(potflow::core ALIAS potflow_core)
 

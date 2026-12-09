@@ -19,6 +19,12 @@ enum class Backend {
     Reference,  // dense double-precision matrices: exact and slow, for checking the others
 };
 
+// The plane through `point` at right angles to `normal`.
+struct Plane {
+    Vec3d point{0, 0, 0};
+    Vec3d normal{0, 0, 1};
+};
+
 struct SolverOptions {
     Backend backend = Backend::Auto;
 
@@ -34,6 +40,15 @@ struct SolverOptions {
     // compressible conditions' correction (see Conditions::mach), which is then approximate by
     // second order in the freestream's angle to it.
     std::optional<Vec3d> wake_direction;
+
+    // Symmetry planes, up to three at right angles to one another: the flow is its own mirror
+    // image across each, as if the plane were a wall, so a plane stands for a model's other half
+    // (a half aircraft and its centre plane) or for the ground (a car, a building). The mesh lies
+    // on one side of each; faces on a plane are left out, and open edges on it close against the
+    // mirror image (a building needs no floor). Conditions must be symmetric: freestream along
+    // each plane, rotation about its normal. The body and its images are solved together, so a
+    // half model costs what the whole one does.
+    std::vector<Plane> symmetry_planes;
 
     // Faces meeting at more than this angle do not share surface-gradient stencils.
     double feature_angle = 50.0;
@@ -102,7 +117,8 @@ struct Result {
     Conditions conditions;          // what was solved for
 };
 
-// Facts about a solver's problem: all but panels and repair once it has solved or prepare()d.
+// Facts about a solver's problem: all but panels and repair once it has solved or prepare()d. With
+// symmetry planes, the mesh's own (not its images').
 struct Stats {
     std::size_t panels = 0;
     std::size_t wake_strips = 0;  // one semi-infinite strip per trailing edge
@@ -136,7 +152,8 @@ public:
     // Velocity at points in the flow, for a result of this solver.
     std::vector<Vec3d> velocity_at(std::span<const Vec3d> points, const Result& result);
 
-    // The mesh as solved (after repair), whose faces the per-face results follow.
+    // The mesh as solved (after repair, without faces on symmetry planes), whose faces the per-face
+    // results follow.
     [[nodiscard]] const TriMesh& mesh() const;
     [[nodiscard]] Stats stats() const;
 
