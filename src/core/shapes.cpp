@@ -101,6 +101,34 @@ TriMesh box(double lx, double ly, double lz, int n) {
     return m;
 }
 
+TriMesh plate(double chord, double span, int chordwise, int spanwise) {
+    if (chordwise < 1 || spanwise < 1) {
+        throw std::invalid_argument("plate: need chordwise >= 1 and spanwise >= 1");
+    }
+    auto cosine = [](int i, int n) { return 0.5 * (1 - std::cos(std::numbers::pi * i / n)); };
+    TriMesh mesh;
+    for (int j = 0; j <= spanwise; ++j) {
+        for (int i = 0; i <= chordwise; ++i) {
+            mesh.vertices.push_back(
+                {chord * cosine(i, chordwise), span * (cosine(j, spanwise) - 0.5), 0.0});
+        }
+    }
+    auto id = [&](int i, int j) { return static_cast<std::uint32_t>(j * (chordwise + 1) + i); };
+    for (int j = 0; j < spanwise; ++j) {
+        for (int i = 0; i < chordwise; ++i) {
+            const auto a = id(i, j), b = id(i + 1, j), c = id(i + 1, j + 1), d = id(i, j + 1);
+            if (2 * j < spanwise) {
+                mesh.faces.push_back({a, b, c});
+                mesh.faces.push_back({a, c, d});
+            } else {
+                mesh.faces.push_back({a, b, d});
+                mesh.faces.push_back({b, c, d});
+            }
+        }
+    }
+    return mesh;
+}
+
 TriMesh naca_wing(const char* naca, double chord, double span, int chordwise, int spanwise) {
     const std::string code(naca);
     if (code.size() != 4 || code.find_first_not_of("0123456789") != std::string::npos) {

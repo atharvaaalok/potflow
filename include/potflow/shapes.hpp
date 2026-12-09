@@ -21,4 +21,10 @@ namespace potflow::shapes {
 [[nodiscard]] TriMesh naca_wing(const char* naca, double chord, double span, int chordwise,
                                 int spanwise);
 
+// Flat rectangular plate of zero thickness, an open surface the solver takes as a thin sheet:
+// chord along +x from the leading edge at x = 0, span along y centred on 0, normal +z. `chordwise`
+// by `spanwise` quads of two triangles, cosine-spaced both ways (fine at the edges), with their
+// diagonals mirrored across mid-span: the mesh is symmetric for even `spanwise`.
+[[nodiscard]] TriMesh plate(double chord, double span, int chordwise, int spanwise);
+
 }  // namespace potflow::shapes
