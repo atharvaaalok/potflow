@@ -53,6 +53,7 @@ def test_sweep_fixed_wake(wing, capsys):
 def test_info_and_errors(wing, capsys):
     out = run(capsys, "info", wing)
     assert out["faces"] > 0 and out["repair"]["boundary_edges"] == 0
+    assert out["trailing_edges"] == 10
     assert cli.main(["solve", "nowhere.stl"]) == 1
     assert "error" in json.loads(capsys.readouterr().err)
 

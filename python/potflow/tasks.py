@@ -59,8 +59,8 @@ def info(mesh: MeshLike, trailing_edge_angle: float = 135.0, speed: float = 1.0,
          alpha_deg: float = 0.0, beta_deg: float = 0.0) -> dict:
     """Mesh facts after repair, and the trailing edges that shed wakes for a freestream."""
     m = _load(mesh)
-    solver = Solver(m, trailing_edge_angle=trailing_edge_angle,
-                    wake_direction=freestream(1.0, alpha_deg, beta_deg))
+    solver = Solver(m, trailing_edge_angle=trailing_edge_angle)
+    solver.prepare(freestream(1.0, alpha_deg, beta_deg))
     verts = np.asarray(solver.mesh.vertices)
     lo, hi = verts.min(axis=0), verts.max(axis=0)
     st = solver.stats

@@ -281,7 +281,9 @@ NB_MODULE(_core, m) {
         .def_ro("residual", &Result::residual, "Final relative residual.")
         .def_ro("conditions", &Result::conditions, "The condition solved for.");
 
-    nb::class_<Stats>(m, "Stats", "Facts about a solver's problem.")
+    nb::class_<Stats>(m, "Stats",
+                      "Facts about a solver's problem: all but panels and repair once it has "
+                      "solved or prepared.")
         .def_ro("panels", &Stats::panels)
         .def_ro("wake_strips", &Stats::wake_strips)
         .def_ro("trailing_edges", &Stats::trailing_edges)
@@ -322,6 +324,15 @@ NB_MODULE(_core, m) {
             "feature_angle"_a = 50.0, "far_field"_a = 10.0, "tree_theta"_a = nb::none(),
             "preconditioner_radius"_a = nb::none(),
             "tolerance"_a = 1e-6, "max_iterations"_a = 500, "repair"_a = true)
+        .def(
+            "prepare",
+            [](Solver& s, Vec3d velocity) {
+                nb::gil_scoped_release release;
+                s.prepare(velocity);
+            },
+            "velocity"_a = Vec3d{1, 0, 0},
+            "Finds the wakes (for a freestream in this direction) and thin sheets without solving, "
+            "so that stats describes them; solving does this itself.")
         .def(
             "solve",
             [](Solver& s, Vec3d velocity, Vec3d rotation, Vec3d reference_point, double density) {

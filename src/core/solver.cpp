@@ -44,10 +44,20 @@ struct Solver::Impl {
         w.min_angle_deg = options.trailing_edge_angle;
         w.sheets = options.thin_sheets;
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
+        backend.reset();
+        preconditioner.reset();
+        // Wakes couple surfaces strongly, and a sheet's condition (its normal velocity) is less
+        // well conditioned than a closed body's.
+        needs_preconditioner = geo.wake.count() > 0 || geo.sheet_panels > 0;
+        built = true;
+        wake_dir = dir;
+    }
+
+    // The backend for the geometry built.
+    void make_backend() {
         detail::BackendOptions bo;
         bo.far_field_ratio = options.far_field;
         bo.tree_theta = options.tree_theta;
-        backend.reset();
         switch (options.backend) {
         case Backend::Reference:
             backend = detail::make_reference_backend(geo);
@@ -103,12 +113,6 @@ struct Solver::Impl {
         const std::string name = backend->name();
         const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
         radius = options.preconditioner_radius.value_or(gpu ? 1.0 : 2.0);
-        preconditioner.reset();
-        // Wakes couple surfaces strongly, and a sheet's condition (its normal velocity) is less
-        // well conditioned than a closed body's.
-        needs_preconditioner = geo.wake.count() > 0 || geo.sheet_panels > 0;
-        built = true;
-        wake_dir = dir;
     }
 
     // Whether the geometry (its wakes) depends on the freestream direction.
@@ -116,8 +120,8 @@ struct Solver::Impl {
         return options.wakes && !options.wake_direction && geo.sharp_edges > 0;
     }
 
-    // Makes the geometry right for a freestream direction.
-    void prepare(const Vec3d& velocity) {
+    // Makes the geometry right for a freestream direction, and with `solving` the backend.
+    void prepare(const Vec3d& velocity, bool solving = true) {
         Vec3d dir =
             options.wake_direction ? normalized(*options.wake_direction) : normalized(velocity);
         if (norm(dir) == 0) {
@@ -125,6 +129,9 @@ struct Solver::Impl {
         }
         if (!built || (direction_dependent() && norm(dir - wake_dir) > 1e-9)) {
             build(dir);
+        }
+        if (solving && !backend) {
+            make_backend();
         }
     }
 
@@ -310,6 +317,8 @@ Solver::~Solver() = default;
 Solver::Solver(Solver&&) noexcept = default;
 Solver& Solver::operator=(Solver&&) noexcept = default;
 
+void Solver::prepare(const Vec3d& freestream) { impl_->prepare(freestream, false); }
+
 Result Solver::solve(const Conditions& conditions) {
     return std::move(solve_all(std::span<const Conditions>(&conditions, 1)).front());
 }
@@ -421,7 +430,7 @@ Stats Solver::stats() const {
         s.trailing_edges = impl_->geo.wake.edges.size();
         s.sheet_panels = impl_->geo.sheet_panels;
         s.hole_edges = impl_->geo.hole_edges;
-        s.backend = impl_->backend->name();
+        s.backend = impl_->backend ? impl_->backend->name() : "";
     }
     return s;
 }

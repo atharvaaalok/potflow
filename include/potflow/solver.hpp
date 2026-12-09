@@ -90,6 +90,7 @@ struct Result {
     Conditions conditions;          // what was solved for
 };
 
+// Facts about a solver's problem: all but panels and repair once it has solved or prepare()d.
 struct Stats {
     std::size_t panels = 0;
     std::size_t wake_strips = 0;  // one semi-infinite strip per trailing edge
@@ -115,6 +116,10 @@ public:
     // Solves for many conditions, sharing work: with fixed wakes (or none) every condition comes
     // from at most six solves, one per unit freestream and rotation.
     std::vector<Result> solve_all(std::span<const Conditions> conditions);
+
+    // Finds the wakes (for wakes along a freestream in this direction) and thin sheets without
+    // solving, so that stats() describes them; solving does this itself.
+    void prepare(const Vec3d& freestream);
 
     // Velocity at points in the flow, for a result of this solver.
     std::vector<Vec3d> velocity_at(std::span<const Vec3d> points, const Result& result);
