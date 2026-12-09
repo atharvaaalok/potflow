@@ -66,6 +66,22 @@ def test_compressible(tmp_path, capsys):
     assert "Mach" in json.loads(capsys.readouterr().err)["error"]
 
 
+def test_building_on_the_ground(tmp_path, capsys):
+    box = potflow.shapes.box(2.0, 2.0, 2.0, 4)
+    v, f = box.vertices, box.faces
+    path = tmp_path / "building.stl"
+    write_stl(path, potflow.Mesh(v, f[v[f].mean(axis=1)[:, 2] > 0]))  # no floor
+    assert run(capsys, "info", path)["sheet_panels"] > 0  # on its own: an open shell
+    out = run(capsys, "info", path, "--symmetry", "z=0")
+    assert out["sheet_panels"] == 0 and out["hole_edges"] == 0 and out["warnings"] == []
+    out = run(capsys, "solve", path, "--symmetry", "z=0", "--velocity", 10, 4, 0)
+    assert out["force"][2] > 0 and out["warnings"] == []  # suction on the roof
+    assert cli.main(["solve", str(path), "--symmetry", "z=0", "--alpha", "5"]) == 1
+    assert "symmetric" in json.loads(capsys.readouterr().err)["error"]
+    assert cli.main(["solve", str(path), "--symmetry", "w"]) == 1
+    capsys.readouterr()
+
+
 def test_sweep_fixed_wake(wing, capsys):
     out = run(capsys, "sweep", wing, "--alpha", 0, 4, 8, "--area", 5, "--fixed-wake")
     cl = [r["coefficients"]["CL"] for r in out["rows"]]

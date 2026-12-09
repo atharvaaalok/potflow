@@ -74,6 +74,24 @@ def test_compressible_sphere():
         solver.solve(mach=1.0)
 
 
+def test_half_wing_on_its_symmetry_plane():
+    wing = potflow.shapes.naca_wing("2412", 1.0, 6.0, 12, 10)
+    v, f = wing.vertices, wing.faces
+    keep = v[f].mean(axis=1)[:, 1] > 0
+    half = potflow.Mesh(v, f[keep])
+    a = math.radians(4.0)
+    vel = (math.cos(a), 0.0, math.sin(a))
+    whole = potflow.Solver(wing).solve(velocity=vel)
+    solver = potflow.Solver(half, symmetry_planes=[potflow.Plane(normal=(0, 1, 0))])
+    r = solver.solve(velocity=vel)
+    assert r.cp.shape == (keep.sum(),) and solver.stats.trailing_edges == 5
+    # The whole wing's halves are mirror images: equal but for single-precision rounding.
+    cl = potflow.coefficients(r, reference_area=3.0)["CL"]
+    assert cl == pytest.approx(potflow.coefficients(whole, reference_area=6.0)["CL"], rel=2e-4)
+    with pytest.raises(ValueError):
+        solver.solve(velocity=(1.0, 0.1, 0.0))  # sideslip is not symmetric
+
+
 def test_wing_lifts():
     solver = potflow.Solver(potflow.shapes.naca_wing("2412", 1.0, 6.0, 16, 12))
     a = math.radians(4.0)

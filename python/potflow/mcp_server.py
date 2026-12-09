@@ -23,6 +23,11 @@ compressibility is corrected for by linear theory (Prandtl-Glauert, in 3D). The 
 supersonic_fraction, the share of the surface where the flow turns supersonic; there the correction
 does not hold.
 
+Symmetry planes (symmetry_planes, such as "y=0" or "z=-0.4") mirror the flow, as if the plane were a
+wall: a half model on its centre plane, or a car or building on the ground (no floor needed). The
+flow must then be symmetric: no sideslip across a centre plane y=0, no angle of attack into the
+ground z=0 (rotate the mesh instead).
+
 Axes are the mesh's own. At zero angles the freestream blows along +x; alpha (angle of attack)
 tilts it toward +z, beta (sideslip) toward +y. Units are those of the mesh and the speed; forces
 use the density given (default 1.225, air in kg/m^3).
@@ -56,13 +61,15 @@ def build():
 
     @mcp.tool()
     def mesh_info(mesh_path: str, alpha_deg: float = 0.0, beta_deg: float = 0.0,
-                  trailing_edge_angle: float = 135.0) -> dict:
+                  trailing_edge_angle: float = 135.0,
+                  symmetry_planes: Optional[List[str]] = None) -> dict:
         """Facts about a mesh file: size, bounding box, repairs made, problems (holes,
         non-manifold edges), faces of thin sheets (open surfaces such as plates and sails, solved
         with flow on both sides), and how many trailing edges shed wakes for the given freestream
         direction."""
         return tasks.info(mesh_path, trailing_edge_angle=trailing_edge_angle,
-                          alpha_deg=alpha_deg, beta_deg=beta_deg)
+                          alpha_deg=alpha_deg, beta_deg=beta_deg,
+                          symmetry=symmetry_planes or ())
 
     @mcp.tool()
     def solve_flow(mesh_path: str, speed: float = 1.0, alpha_deg: float = 0.0,
@@ -70,6 +77,7 @@ def build():
                    reference_point: Optional[List[float]] = None, density: float = 1.225,
                    mach: float = 0.0, reference_area: Optional[float] = None,
                    reference_length: float = 1.0, wakes: bool = True,
+                   symmetry_planes: Optional[List[str]] = None,
                    output_vtp: Optional[str] = None) -> dict:
         """Solves the flow around a mesh for one freestream (speed, alpha, beta, and Mach number
         for subsonic compressibility) and optional body rotation (rad per unit time about
@@ -80,7 +88,8 @@ def build():
                            rotation=tuple(rotation or (0.0, 0.0, 0.0)),
                            reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
                            density=density, mach=mach, reference_area=reference_area,
-                           reference_length=reference_length, wakes=wakes, output=output_vtp)
+                           reference_length=reference_length, wakes=wakes,
+                           symmetry=symmetry_planes or (), output=output_vtp)
 
     @mcp.tool()
     def sweep_angles(mesh_path: str, alphas_deg: List[float],
@@ -89,6 +98,7 @@ def build():
                      reference_area: Optional[float] = None,
                      reference_length: float = 1.0,
                      reference_point: Optional[List[float]] = None,
+                     symmetry_planes: Optional[List[str]] = None,
                      fixed_wake: bool = False) -> dict:
         """Solves every combination of angles of attack and sideslip angles; returns one row of
         forces and coefficients per combination (a lift curve, say). fixed_wake streams the wakes
@@ -98,7 +108,7 @@ def build():
                            density=density, mach=mach, reference_area=reference_area,
                            reference_length=reference_length,
                            reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
-                           fixed_wake=fixed_wake)
+                           symmetry=symmetry_planes or (), fixed_wake=fixed_wake)
 
     return mcp
 

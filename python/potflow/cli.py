@@ -2,6 +2,8 @@
 
     potflow solve wing.stl --speed 30 --alpha 4 --area 6 --out wing.vtp
     potflow solve wing.stl --speed 200 --mach 0.6 --alpha 2 --area 6
+    potflow solve half_wing.stl --symmetry y=0 --alpha 4 --area 3
+    potflow solve building.stl --symmetry z=0 --velocity 10 4 0
     potflow sweep wing.stl --alpha -4 0 4 8 --area 6
     potflow info wing.stl
     potflow mcp                      # serve the tools to AI assistants over MCP (stdio)
@@ -33,7 +35,14 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help="trailing edge: min angle between face normals, degrees (default 135)")
     p.add_argument("--no-sheets", action="store_true",
                    help="take open surfaces as closed bodies with holes, not thin sheets")
+    _symmetry(p)
     p.add_argument("--pretty", action="store_true", help="indent the JSON")
+
+
+def _symmetry(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--symmetry", nargs="+", default=[], metavar="PLANE",
+                   help="symmetry planes the flow is mirrored across: y=0 for a half model's "
+                   "centre plane, z=0 (or z=OFFSET) for the ground")
 
 
 def main(argv=None) -> int:
@@ -67,6 +76,7 @@ def main(argv=None) -> int:
     p.add_argument("--beta", type=float, default=0.0)
     p.add_argument("--te-angle", type=float, default=135.0)
     p.add_argument("--no-sheets", action="store_true")
+    _symmetry(p)
     p.add_argument("--pretty", action="store_true")
 
     p = sub.add_parser("mcp", help="run the MCP server (needs the 'mcp' extra)")
@@ -86,17 +96,18 @@ def main(argv=None) -> int:
                               reference_area=args.area, reference_length=args.length,
                               backend=args.backend, wakes=not args.no_wakes,
                               trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
-                              output=args.out)
+                              symmetry=args.symmetry, output=args.out)
         elif args.command == "sweep":
             out = tasks.sweep(args.mesh, args.alpha, args.beta, speed=args.speed,
                               density=args.density, mach=args.mach, reference_area=args.area,
                               reference_length=args.length, reference_point=args.ref,
                               backend=args.backend, wakes=not args.no_wakes,
                               trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
-                              fixed_wake=args.fixed_wake)
+                              symmetry=args.symmetry, fixed_wake=args.fixed_wake)
         else:
             out = tasks.info(args.mesh, trailing_edge_angle=args.te_angle, alpha_deg=args.alpha,
-                             beta_deg=args.beta, thin_sheets=not args.no_sheets)
+                             beta_deg=args.beta, thin_sheets=not args.no_sheets,
+                             symmetry=args.symmetry)
     except (OSError, RuntimeError, ValueError) as e:
         print(json.dumps({"error": str(e)}), file=sys.stderr)
         return 1

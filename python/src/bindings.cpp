@@ -232,6 +232,21 @@ NB_MODULE(_core, m) {
            "Flat rectangular plate of zero thickness (a thin sheet) in z = 0: chord along x from "
            "0, span along y centred on 0.");
 
+    nb::class_<Plane>(m, "Plane",
+                      "The plane through point at right angles to normal, as a symmetry plane.")
+        .def(
+            "__init__", [](Plane* p, Vec3d point, Vec3d normal) { new (p) Plane{point, normal}; },
+            "point"_a = Vec3d{0, 0, 0}, "normal"_a = Vec3d{0, 0, 1})
+        .def_rw("point", &Plane::point)
+        .def_rw("normal", &Plane::normal)
+        .def("__repr__", [](const Plane& p) {
+            auto v = [](const Vec3d& a) {
+                return "(" + std::to_string(a.x) + ", " + std::to_string(a.y) + ", " +
+                       std::to_string(a.z) + ")";
+            };
+            return "Plane(point=" + v(p.point) + ", normal=" + v(p.normal) + ")";
+        });
+
     nb::class_<Conditions>(m, "Conditions", "A flight or wind condition.")
         .def(
             "__init__",
@@ -334,8 +349,9 @@ NB_MODULE(_core, m) {
         .def(
             "__init__",
             [](Solver* s, TriMesh mesh, const std::string& backend, bool wakes,
-               double trailing_edge_angle, std::optional<Vec3d> wake_direction, bool thin_sheets,
-               double feature_angle, double far_field, std::optional<double> tree_theta,
+               double trailing_edge_angle, std::optional<Vec3d> wake_direction,
+               std::vector<Plane> symmetry_planes, bool thin_sheets, double feature_angle,
+               double far_field, std::optional<double> tree_theta,
                std::optional<double> preconditioner_radius, double tolerance, int max_iterations,
                bool repair_mesh) {
                 SolverOptions o;
@@ -344,6 +360,7 @@ NB_MODULE(_core, m) {
                 o.thin_sheets = thin_sheets;
                 o.trailing_edge_angle = trailing_edge_angle;
                 o.wake_direction = wake_direction;
+                o.symmetry_planes = std::move(symmetry_planes);
                 o.feature_angle = feature_angle;
                 o.far_field = far_field;
                 o.tree_theta = tree_theta;
@@ -356,7 +373,8 @@ NB_MODULE(_core, m) {
             },
             "mesh"_a, nb::kw_only(), "backend"_a = "auto", "wakes"_a = true,
             "trailing_edge_angle"_a = 135.0, "wake_direction"_a = nb::none(),
-            "thin_sheets"_a = true, "feature_angle"_a = 50.0, "far_field"_a = 10.0, "tree_theta"_a = nb::none(),
+            "symmetry_planes"_a = std::vector<Plane>{}, "thin_sheets"_a = true,
+            "feature_angle"_a = 50.0, "far_field"_a = 10.0, "tree_theta"_a = nb::none(),
             "preconditioner_radius"_a = nb::none(),
             "tolerance"_a = 1e-6, "max_iterations"_a = 500, "repair"_a = true)
         .def(

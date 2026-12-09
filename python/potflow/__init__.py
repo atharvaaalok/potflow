@@ -19,6 +19,7 @@ from __future__ import annotations
 from ._core import (
     Conditions,
     Mesh,
+    Plane,
     RepairReport,
     Result,
     Solver,
@@ -32,6 +33,7 @@ from ._core import (
 __all__ = [
     "Conditions",
     "Mesh",
+    "Plane",
     "RepairReport",
     "Result",
     "Solver",

@@ -15,7 +15,7 @@ from typing import Iterable, Optional, Sequence, Union
 
 import numpy as np
 
-from . import Conditions, Mesh, Solver, coefficients, read_mesh, write_vtp
+from . import Conditions, Mesh, Plane, Solver, coefficients, read_mesh, write_vtp
 
 Vec = Sequence[float]
 MeshLike = Union[str, Path, Mesh]
@@ -24,6 +24,18 @@ MeshLike = Union[str, Path, Mesh]
 def freestream(speed: float, alpha_deg: float = 0.0, beta_deg: float = 0.0) -> tuple:
     a, b = math.radians(alpha_deg), math.radians(beta_deg)
     return (speed * math.cos(a) * math.cos(b), speed * math.sin(b), speed * math.sin(a) * math.cos(b))
+
+
+def plane(spec: str) -> Plane:
+    """An axis-aligned symmetry plane from text: "y" or "y=0" (a half model's centre plane),
+    "z=-0.4" (the ground under a body)."""
+    axis, _, offset = spec.replace(" ", "").lower().partition("=")
+    if axis not in ("x", "y", "z"):
+        raise ValueError(f"symmetry plane {spec!r}: expected x, y or z, then optionally =offset")
+    i = "xyz".index(axis)
+    point, normal = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    point[i], normal[i] = float(offset) if offset else 0.0, 1.0
+    return Plane(point=tuple(point), normal=tuple(normal))
 
 
 def _load(mesh: MeshLike) -> Mesh:
@@ -71,11 +83,13 @@ def _vec(v) -> list:
 
 
 def info(mesh: MeshLike, trailing_edge_angle: float = 135.0, speed: float = 1.0,
-         alpha_deg: float = 0.0, beta_deg: float = 0.0, thin_sheets: bool = True) -> dict:
+         alpha_deg: float = 0.0, beta_deg: float = 0.0, thin_sheets: bool = True,
+         symmetry: Sequence[str] = ()) -> dict:
     """Mesh facts after repair, thin sheets, and the trailing edges that shed wakes for a
-    freestream."""
+    freestream; with symmetry planes, of the mesh mirrored across them."""
     m = _load(mesh)
-    solver = Solver(m, trailing_edge_angle=trailing_edge_angle, thin_sheets=thin_sheets)
+    solver = Solver(m, trailing_edge_angle=trailing_edge_angle, thin_sheets=thin_sheets,
+                    symmetry_planes=[plane(s) for s in symmetry])
     solver.prepare(freestream(1.0, alpha_deg, beta_deg))
     verts = np.asarray(solver.mesh.vertices)
     lo, hi = verts.min(axis=0), verts.max(axis=0)
@@ -116,15 +130,17 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
           reference_point: Vec = (0.0, 0.0, 0.0), density: float = 1.225, mach: float = 0.0,
           reference_area: Optional[float] = None, reference_length: float = 1.0,
           backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
-          thin_sheets: bool = True, output: Optional[Union[str, Path]] = None) -> dict:
+          thin_sheets: bool = True, symmetry: Sequence[str] = (),
+          output: Optional[Union[str, Path]] = None) -> dict:
     """Solves one condition and summarises it; optionally writes the surface fields to .vtp
     (on thin sheets also cp_back and velocity_back, their other side's). mach > 0 corrects for
-    subsonic compressibility."""
+    subsonic compressibility; symmetry planes (see plane()) mirror the flow, as for a half model
+    or the ground."""
     t0 = time.perf_counter()
     m = _load(mesh)
     t1 = time.perf_counter()
     solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
-                    thin_sheets=thin_sheets)
+                    thin_sheets=thin_sheets, symmetry_planes=[plane(s) for s in symmetry])
     v = tuple(velocity) if velocity is not None else freestream(speed, alpha_deg, beta_deg)
     result = solver.solve(velocity=v, rotation=tuple(rotation),
                           reference_point=tuple(reference_point), density=density, mach=mach)
@@ -154,7 +170,7 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
           reference_area: Optional[float] = None, reference_length: float = 1.0,
           reference_point: Vec = (0.0, 0.0, 0.0), backend: str = "auto", wakes: bool = True,
           trailing_edge_angle: float = 135.0, thin_sheets: bool = True,
-          fixed_wake: bool = False) -> dict:
+          symmetry: Sequence[str] = (), fixed_wake: bool = False) -> dict:
     """Solves every (alpha, beta) pair.
 
     With fixed_wake the wakes stream along +x for every condition (and the compressibility
@@ -164,7 +180,7 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
     t0 = time.perf_counter()
     m = _load(mesh)
     solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
-                    thin_sheets=thin_sheets,
+                    thin_sheets=thin_sheets, symmetry_planes=[plane(s) for s in symmetry],
                     wake_direction=(1.0, 0.0, 0.0) if fixed_wake else None)
     pairs = [(a, b) for b in betas_deg for a in alphas_deg]
     conds = [Conditions(velocity=freestream(speed, a, b), reference_point=tuple(reference_point),
