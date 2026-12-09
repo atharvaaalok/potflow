@@ -240,34 +240,65 @@ TreeCode make_treecode(const PanelData& d, double theta) {
         }
     }
 
-    // Interaction lists, group by group.
-    const std::size_t groups = d.npad / kTreeGroup;
-    std::vector<std::vector<std::uint32_t>> far(groups), near(groups);
-    parallel_for(groups, [&](std::size_t g) {
+    // Interaction lists, group by group. A group's targets lie in a few leaves, which lie far
+    // apart where the group straddles subtrees: a cluster is far from the group if it is far from
+    // the ball about all its targets, or from each of the balls about each leaf's.
+    std::vector<std::uint32_t> cuts;  // where leaves begin
+    for (const KdTree::Node& nd : tree) {
+        if (nd.left < 0) {
+            cuts.push_back(nd.begin);
+        }
+    }
+    std::sort(cuts.begin(), cuts.end());
+    struct Ball {
+        Vec3d c;
+        double r;
+    };
+    const auto ball = [&](std::size_t s0, std::size_t s1) {
         Vec3d l{1e300, 1e300, 1e300}, h{-1e300, -1e300, -1e300};
-        for (std::size_t s = g * kTreeGroup; s < (g + 1) * kTreeGroup; ++s) {
+        for (std::size_t s = s0; s < s1; ++s) {
             const Vec3d p{d.tx[s], d.ty[s], d.tz[s]};
             l = {std::min(l.x, p.x), std::min(l.y, p.y), std::min(l.z, p.z)};
             h = {std::max(h.x, p.x), std::max(h.y, p.y), std::max(h.z, p.z)};
         }
-        const Vec3d cg = (l + h) * 0.5;
+        Ball b{(l + h) * 0.5, 0.0};
+        for (std::size_t s = s0; s < s1; ++s) {
+            b.r = std::max(b.r, norm(Vec3d{d.tx[s], d.ty[s], d.tz[s]} - b.c));
+        }
+        return b;
+    };
+    const std::size_t groups = d.npad / kTreeGroup;
+    std::vector<std::vector<std::uint32_t>> far(groups), near(groups);
+    parallel_for(groups, [&](std::size_t g) {
+        const std::size_t begin = g * kTreeGroup, end = begin + kTreeGroup;
+        const Ball all = ball(begin, end);
+        Ball part[kTreeGroup];
+        std::size_t parts = 0;
+        auto cut = std::upper_bound(cuts.begin(), cuts.end(), begin);
+        for (std::size_t s = begin; s < end; ++cut) {
+            const std::size_t e = cut == cuts.end() ? end : std::min<std::size_t>(*cut, end);
+            part[parts++] = ball(s, e);
+            s = e;
+        }
         bool sheet = false;  // the group holds a thin sheet's target (kSheetTheta)
-        for (std::size_t s = g * kTreeGroup; !d.qx.empty() && s < (g + 1) * kTreeGroup; ++s) {
+        for (std::size_t s = begin; !d.qx.empty() && s < end; ++s) {
             sheet = sheet || d.qx[s] != 0.0f || d.qy[s] != 0.0f || d.qz[s] != 0.0f;
         }
         const double th = sheet ? theta * kSheetTheta : theta;
-        double rg = 0;
-        for (std::size_t s = g * kTreeGroup; s < (g + 1) * kTreeGroup; ++s) {
-            rg = std::max(rg, norm(Vec3d{d.tx[s], d.ty[s], d.tz[s]} - cg));
-        }
+        // Whether cluster a, centre c, is far from ball b: its radius at most th times the
+        // distance from c to b's nearest point.
+        const auto far_from = [&](std::size_t a, const Vec3d& c, const Ball& b) {
+            return radius[a] <= th * (norm(c - b.c) - b.r);
+        };
         std::int32_t stack[128];
         int top = 0;
         stack[top++] = 0;
         while (top > 0) {
             const auto a = static_cast<std::size_t>(stack[--top]);
             const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
-            const double gap = norm(c - cg) - rg;  // distance from the nearest target to c
-            if (radius[a] <= th * gap) {
+            if (far_from(a, c, all) ||
+                (parts > 1 && std::all_of(part, part + parts,
+                                          [&](const Ball& b) { return far_from(a, c, b); }))) {
                 far[g].push_back(static_cast<std::uint32_t>(a));
             } else if (t.left[a] < 0) {
                 auto& nr = near[g];
