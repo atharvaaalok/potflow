@@ -162,6 +162,13 @@ TEST_CASE("cuda backend matches the reference operators") {
     MESSAGE(gpu->name());
     compare(g, *ref, *gpu, 2e-5);
     compare(g, *ref, *detail::make_cuda_backend(g, {}), 2e-3);
+    exact.tree_theta = 0.4;
+    auto tree = detail::make_cuda_backend(g, exact);
+    CHECK(tree->name().ends_with("-tree"));
+    compare(g, *ref, *tree, 3e-4);
+    detail::BackendOptions o;
+    o.tree_theta = 0.5;
+    compare(g, *ref, *detail::make_cuda_backend(g, o), 2e-3);
 }
 #endif
 

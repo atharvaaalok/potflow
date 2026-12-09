@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <memory>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "backends/panel_data.hpp"
+#include "backends/treecode.hpp"
 #include "core/backend.hpp"
 
 namespace potflow::detail {
@@ -105,6 +107,9 @@ struct Device {
     CUcontext ctx = nullptr;
     CUfunction apply[kMaxK + 1] = {};
     CUfunction source[kMaxK + 1] = {};
+    CUfunction apply_tree[kMaxK + 1] = {};
+    CUfunction source_tree[kMaxK + 1] = {};
+    CUfunction leaf_moments = nullptr, shift_moments = nullptr;
     CUfunction velocity = nullptr;
     std::string name;
     std::size_t threads = 0;  // resident threads the GPU can hold
@@ -155,12 +160,18 @@ struct Device {
         for (int k = 1; k <= kMaxK; ++k) {
             const std::string kk = std::to_string(k);
             if (api.cuModuleGetFunction(&apply[k], mod, ("pf_apply" + kk).c_str()) != 0 ||
-                api.cuModuleGetFunction(&source[k], mod, ("pf_source" + kk).c_str()) != 0) {
+                api.cuModuleGetFunction(&source[k], mod, ("pf_source" + kk).c_str()) != 0 ||
+                api.cuModuleGetFunction(&apply_tree[k], mod, ("pf_apply_tree" + kk).c_str()) !=
+                    0 ||
+                api.cuModuleGetFunction(&source_tree[k], mod, ("pf_source_tree" + kk).c_str()) !=
+                    0) {
                 error = "CUDA kernel missing";
                 return;
             }
         }
-        if (api.cuModuleGetFunction(&velocity, mod, "pf_velocity") != 0) {
+        if (api.cuModuleGetFunction(&velocity, mod, "pf_velocity") != 0 ||
+            api.cuModuleGetFunction(&leaf_moments, mod, "pf_leaf_moments") != 0 ||
+            api.cuModuleGetFunction(&shift_moments, mod, "pf_shift_moments") != 0) {
             error = "CUDA kernel missing";
         }
     }
@@ -262,12 +273,26 @@ private:
     std::size_t count_ = 0;
 };
 
+// The treecode's arguments, as kernels.cu declares them.
+struct TreeArgs {
+    CUdeviceptr centre, far_offset, far, near_offset, near, moments;
+    std::uint32_t nodes;
+};
+
 class CudaBackend final : public Backend {
 public:
+    // The treecode pays off from about this many panels (L40S, solves: 1.3 times as fast at 37k
+    // panels, 1.5 at 129k, 2.4 at 329k the first time, 1.8, 2.2 and 4.0 again; the host's set-up
+    // of the treecode about cancels its gain below 30k).
+    static constexpr std::size_t kTreeMinPanels = 30000;
+    static constexpr std::size_t kTreeSplits = 16;
+
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), panels_(dev),
           tx_(dev), ty_(dev), tz_(dev), strips_(dev), s_(dev), sw_(dev), sigma_(dev), points_(dev),
-          out_(dev), hs_(dev), hsw_(dev), hout_(dev) {
+          out_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
+          area_(dev), moments_(dev), basis_(dev), leaves_(dev), leaf_range_(dev), left_(dev),
+          right_(dev), level_(dev), hs_(dev), hsw_(dev), hout_(dev) {
         // Small problems split each target's panel sum over several blocks, so that the GPU has
         // about twice the threads it can hold resident.
         splits_ = std::clamp<std::size_t>(2 * dev.threads / d_.npad, 1,
@@ -282,9 +307,34 @@ public:
         params_.npad = static_cast<std::uint32_t>(d_.npad);
         params_.strips = static_cast<std::uint32_t>(d_.strips.size());
         std::memcpy(params_.dir, d_.dir, sizeof(params_.dir));
+        if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
+            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
+            const TreeCode& t = *tree_;
+            tree_args_.centre = centre_.upload(t.center.data(), t.center.size() * sizeof(float));
+            tree_args_.far_offset = far_offset_.upload(t.far_offset.data(),
+                                                       t.far_offset.size() * sizeof(std::uint32_t));
+            tree_args_.far = far_.upload(t.far.data(), t.far.size() * sizeof(std::uint32_t));
+            tree_args_.near_offset = near_offset_.upload(
+                t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
+            tree_args_.near = near_.upload(t.near.data(), t.near.size() * sizeof(std::uint32_t));
+            area_.upload(d_.area.data(), d_.area.size() * sizeof(float));
+            basis_.upload(t.basis.data(), t.basis.size() * sizeof(float));
+            leaves_.upload(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
+            leaf_range_.upload(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
+            left_.upload(t.left.data(), t.left.size() * sizeof(std::int32_t));
+            right_.upload(t.right.data(), t.right.size() * sizeof(std::int32_t));
+            level_.upload(t.level.data(), t.level.size() * sizeof(std::uint32_t));
+            tree_args_.nodes = static_cast<std::uint32_t>(t.nodes);
+            // Each group's lists are split over several warps, which keeps the GPU full and evens
+            // out the groups' unequal work (L40S, 129k panels: 7.6 ms unsplit, 2.6 in 16 splits;
+            // 37k: 3.6 and 0.8).
+            tree_splits_ = kTreeSplits;
+        }
     }
 
-    [[nodiscard]] std::string name() const override { return "cuda-" + dev_.name; }
+    [[nodiscard]] std::string name() const override {
+        return "cuda-" + dev_.name + (tree_ ? "-tree" : "");
+    }
 
     void apply(const double* mu, double* y, int k) override {
         const std::lock_guard lock(mutex_);
@@ -303,8 +353,15 @@ public:
             CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
             CUdeviceptr dst = strips_.get();
             CUdeviceptr dout = out_.ensure(out_count(kk) * sizeof(double));
-            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_};
-            launch(dev_.apply[kk], args);
+            if (tree_) {
+                compute_moments(ds, kk, true);
+                void* args[] = {&dp,  &dx,   &dy,      &dz,         &ds,
+                                &dst, &dsw,  &dout,    &params_, &tree_args_};
+                launch(dev_.apply_tree[kk], args, tree_splits_);
+            } else {
+                void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_};
+                launch(dev_.apply[kk], args, splits_);
+            }
             scatter(kk, y + off);
         }
     }
@@ -321,8 +378,15 @@ public:
             CUdeviceptr ds = s_.upload(s, count * sizeof(float));
             CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
             CUdeviceptr dout = out_.ensure(out_count(kk) * sizeof(double));
-            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dout, &params_};
-            launch(dev_.source[kk], args);
+            if (tree_) {
+                compute_moments(ds, kk, false);
+                CUdeviceptr da = area_.get();
+                void* args[] = {&dp, &dx, &dy, &dz, &ds, &da, &dout, &params_, &tree_args_};
+                launch(dev_.source_tree[kk], args, tree_splits_);
+            } else {
+                void* args[] = {&dp, &dx, &dy, &dz, &ds, &dout, &params_};
+                launch(dev_.source[kk], args, splits_);
+            }
             scatter(kk, b + off);
         }
     }
@@ -373,12 +437,42 @@ private:
 
     // Runs a kernel over npad targets x splits, adding into the zeroed output; the download that
     // follows waits for it.
-    void launch(CUfunction f, void** args) {
+    void launch(CUfunction f, void** args, std::size_t splits) {
         dev_.check(dev_.api.cuMemsetD8(out_.get(), 0, out_.size()), "memset");
         dev_.check(dev_.api.cuLaunchKernel(f, static_cast<unsigned>(d_.npad / kGroup),
-                                           static_cast<unsigned>(splits_), 1, kGroup, 1, 1, 0,
+                                           static_cast<unsigned>(splits), 1, kGroup, 1, 1, 0,
                                            nullptr, args, nullptr),
                    "launch");
+    }
+
+    // The treecode's moments of the k strength vectors s (sorted, on the GPU): the leaves from
+    // their panels, then the other nodes a level at a time from the deepest.
+    void compute_moments(CUdeviceptr s, int k, bool doublet) {
+        const TreeCode& t = *tree_;
+        auto blocks = [](std::size_t threads) {
+            return static_cast<unsigned>((threads + kGroup - 1) / kGroup);
+        };
+        tree_args_.moments =
+            moments_.ensure(static_cast<std::size_t>(k) * t.nodes * kTreeTerms * sizeof(float));
+        CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get(), basis = basis_.get();
+        CUdeviceptr panels = panels_.get(), area = area_.get(), mom = tree_args_.moments;
+        auto count = static_cast<std::uint32_t>(t.leaves.size());
+        auto n = static_cast<std::uint32_t>(d_.n), nodes = static_cast<std::uint32_t>(t.nodes);
+        auto kk = static_cast<std::uint32_t>(k), dbl = static_cast<std::uint32_t>(doublet);
+        void* leaf_args[] = {&leaves, &range, &basis, &panels, &area, &s, &mom, &count, &n,
+                             &nodes,  &kk,    &dbl};
+        dev_.check(dev_.api.cuLaunchKernel(dev_.leaf_moments, blocks(count * kk), 1, 1, kGroup, 1,
+                                           1, 0, nullptr, leaf_args, nullptr),
+                   "launch");
+        CUdeviceptr left = left_.get(), right = right_.get(), centre = tree_args_.centre;
+        for (std::size_t lv = 0; lv + 1 < t.level_offset.size(); ++lv) {
+            CUdeviceptr level = level_.get() + t.level_offset[lv] * sizeof(std::uint32_t);
+            auto c = static_cast<std::uint32_t>(t.level_offset[lv + 1] - t.level_offset[lv]);
+            void* args[] = {&level, &left, &right, &centre, &mom, &c, &nodes, &kk};
+            dev_.check(dev_.api.cuLaunchKernel(dev_.shift_moments, blocks(c * kk), 1, 1, kGroup,
+                                               1, 1, 0, nullptr, args, nullptr),
+                       "launch");
+        }
     }
 
     // y (k x n, original order) <- the results (k x npad, sorted).
@@ -397,9 +491,13 @@ private:
 
     Device& dev_;
     PanelData d_;
-    std::size_t splits_ = 1;
+    std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
     DeviceBuffer panels_, tx_, ty_, tz_, strips_, s_, sw_, sigma_, points_, out_;
+    std::unique_ptr<TreeCode> tree_;
+    TreeArgs tree_args_{};
+    DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;
+    DeviceBuffer basis_, leaves_, leaf_range_, left_, right_, level_;
     HostBuffer<float> hs_, hsw_;
     HostBuffer<double> hout_;
     std::mutex mutex_;  // one operation at a time: the buffers are shared
