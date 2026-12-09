@@ -116,3 +116,16 @@ What remains shows up where the solution is most sensitive. On a NACA 2412 wing 
 solved to a residual of 1e-10 with exact kernels everywhere, float Cp differs from double by
 2e-4 RMS but by 6e-3 to 7e-3 on the last panel before the trailing edge, where the surface gradient
 of the doublet strength is taken over a panel a few thousandths of the chord long.
+
+## GMRES on NVIDIA GPUs
+
+The CUDA backend keeps GMRES's vectors on the GPU, in double and in the k-d tree's order of the
+panels (the iteration does not depend on the order). Each step downloads only the Hessenberg
+column, k (m + 2) doubles. Orthogonalization is classical Gram-Schmidt applied twice. Dot products
+and norms are summed in a fixed order, in chunks of 2,048 elements, so a solve repeats bit for bit.
+
+The preconditioner's dense blocks (src/backends/blocks.hpp) are assembled from the float kernels,
+factored with partial pivoting and solved in float. GMRES is flexible: it keeps each preconditioned
+basis vector and updates the solution from them, so the float factors limit how fast it converges,
+not the residual it reaches. On the 129k-panel wing a block solve reads its 300 MB of factors in
+0.49 ms on an L40S, near the memory bandwidth, against 2.0 ms for an operator application.

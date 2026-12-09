@@ -79,32 +79,35 @@ Until the package is on PyPI, replace `potflow[mcp]` with the path to this direc
 Whole solves of one condition, in milliseconds: the first on a new mesh (setup included: wakes,
 backend, preconditioner) and a repeated one on the same mesh. A NACA 0012 wing of aspect ratio 6 at
 4 degrees and a sphere, default options, the better of two runs
-([`bench/solve_times.cpp`](bench/solve_times.cpp)). CPUs take fewer iterations than GPUs: their
-preconditioner is wider, where GPUs' iterations cost too little to pay for one.
+([`bench/solve_times.cpp`](bench/solve_times.cpp)). Iterations differ with the preconditioner:
+NVIDIA GPUs take the fewest, with dense blocks of nearby panels, and CPUs fewer than Apple GPUs,
+whose iterations cost too little to pay for a wider one.
 
-| Case | Panels | Iterations, CPU / GPU | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
+| Case | Panels | Iterations, CPU / M4 Max GPU / L40S | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 3 / 3–4 | 9 / 8 | 4 / 2 | 10 / 5 | 5 / 1 |
-| Sphere | 20,480 | 3 / 3 | 29 / 24 | 9 / 3 | 29 / 17 | 16 / 5 |
-| Sphere | 81,920 | 3 / 3 | 116 / 103 | 31 / 11 | 126 / 69 | 79 / 10 |
-| Wing | 12,476 | 17 / 24 | 87 / 67 | 26 / 18 | 115 / 71 | 40 / 21 |
-| Wing | 37,244 | 21 / 28 | 390 / 333 | 73 / 52 | 392 / 256 | 128 / 51 |
-| Wing | 128,636 | 27 / 32 | 1,931 / 1,779 | 268 / 212 | 1,477 / 1,123 | 519 / 240 |
-| Wing | 328,700 | 30 / 37 | 6,207 / 5,905 | 795 / 637 | 4,183 / 3,283 | 1,507 / 744 |
+| Sphere | 5,120 | 3 / 3–4 / 3 | 9 / 8 | 4 / 2 | 10 / 5 | 5 / 1 |
+| Sphere | 20,480 | 3 / 3 / 3 | 29 / 24 | 9 / 3 | 29 / 17 | 16 / 5 |
+| Sphere | 81,920 | 3 / 3 / 3 | 116 / 103 | 31 / 11 | 126 / 69 | 79 / 8 |
+| Wing | 12,476 | 17 / 24 / 14 | 87 / 67 | 26 / 18 | 115 / 71 | 20 / 9 |
+| Wing | 37,244 | 21 / 28 / 18 | 390 / 333 | 73 / 52 | 392 / 256 | 63 / 19 |
+| Wing | 128,636 | 27 / 32 / 23 | 1,931 / 1,779 | 268 / 212 | 1,477 / 1,123 | 227 / 77 |
+| Wing | 328,700 | 30 / 37 / 28 | 6,207 / 5,905 | 795 / 637 | 4,183 / 3,283 | 672 / 223 |
 
 The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
-c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs do the setup, the
-preconditioner and GMRES's vector work: from about 40,000 panels on they take more of the time than
-the GPU, and a larger instance shortens them.
+c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs only do the setup
+(wakes, the treecode's lists, the preconditioner's layout): GMRES and its preconditioner run on the
+GPU. Most of a first solve there is that setup.
 
 Panels near a target are integrated exactly, and from 10 panel radii on act as points. Distant
 clusters act through a treecode (Cartesian Taylor expansions of order 4, opening angle 0.4) from
 6,000 panels on CPUs, 5,000 on Apple GPUs and 30,000 on NVIDIA GPUs, so an operator application
 grows as n log n instead of n². At 128,636 panels one takes 5.1 ms on the M4 Max GPU (55 ms with
 direct sums), 2.5 ms on the L40S (16.1 ms) and 30 ms on the c7i; at 801,596 panels, 16 ms on the
-L40S (481 ms). A near-field incomplete-LU preconditioner (panels within 2 panel radii on CPUs, 1 on
-GPUs), factored and applied on all cores in nested-dissection order, keeps GMRES short: the
-128,636-panel wing takes 193 iterations without it.
+L40S (481 ms). A preconditioner keeps GMRES short: the 128,636-panel wing takes 193 iterations
+without it. On CPUs and Apple GPUs it is a near-field incomplete LU (panels within 2 panel radii on
+CPUs, 1 on GPUs), factored and applied on all cores in nested-dissection order. On NVIDIA GPUs it is
+restricted additive Schwarz: clusters of up to 256 panels, each with the panels within one panel
+size of it (up to 384 in all), as dense blocks the GPU assembles, factors and solves.
 The default backend, `auto`, picks a GPU from 5,000 panels. Sweeps with fixed wakes cost at most
 three solves (six with body rotation) however many conditions they hold. The benchmarks are in
 [`bench/`](bench).
