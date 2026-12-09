@@ -73,7 +73,7 @@ Results cover the faces given, and so do forces: take the half's reference area 
 Constant-strength panels must be small wherever the flow changes, and should grade smoothly. A CAD
 program's STL export is neither: it tessellates each face with as few triangles as the face's
 curvature allows, so flat faces become fans of needles, a fuselage strips its length and a trailing
-edge a few long segments. Solved as exported, the gallery's aircraft lifts at CL 0.26 or -3.3,
+edge a few long segments. Solved as exported, the gallery's aircraft lifts at CL 0.25 or -3.4,
 depending on the export's settings, against 0.55 on a mesher's panels, and its cube's pressures are
 off by 1.6 RMS. Remesh such surfaces with a surface mesher (gmsh, as the gallery does). The share of
 the surface in panels longer than a fifth of their body or than 8 times the smallest panel they
