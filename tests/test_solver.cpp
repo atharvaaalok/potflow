@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 
@@ -44,6 +45,36 @@ SolverOptions reference() {
     SolverOptions o;
     o.backend = Backend::Reference;
     return o;
+}
+
+// Splits the quads that faces 2q and 2q + 1 make, where both face down (-z), along their other
+// diagonal.
+TriMesh flip_lower_diagonals(TriMesh m) {
+    for (std::size_t q = 0; q + 1 < m.num_faces(); q += 2) {
+        auto& f1 = m.faces[q];
+        auto& f2 = m.faces[q + 1];
+        auto down = [&](const std::array<std::uint32_t, 3>& f) {
+            const Vec3d a = m.vertices[f[0]], b = m.vertices[f[1]], c = m.vertices[f[2]];
+            return cross(b - a, c - a).z < 0;
+        };
+        if (!down(f1) || !down(f2)) {
+            continue;
+        }
+        // f1 = (u, v, o) with edge u -> v shared: f2 holds v -> u and its own vertex w.
+        for (int k = 0; k < 3; ++k) {
+            const std::uint32_t u = f1[k], v = f1[(k + 1) % 3], o = f1[(k + 2) % 3];
+            for (int l = 0; l < 3; ++l) {
+                if (f2[l] == v && f2[(l + 1) % 3] == u) {
+                    const std::uint32_t w = f2[(l + 2) % 3];
+                    f1 = {u, w, o};
+                    f2 = {w, v, o};
+                    k = 3;
+                    break;
+                }
+            }
+        }
+    }
+    return m;
 }
 
 }  // namespace
@@ -159,6 +190,29 @@ TEST_CASE("swept wing with long panels: every span station sheds a wake") {
     const double cl = (r.force.z * std::cos(al) - r.force.x * std::sin(al)) / (r.dynamic_pressure * 6);
     MESSAGE("CL " << cl);
     CHECK(cl > 0.2);  // without its wake the wing would lift nothing
+}
+
+TEST_CASE("a wing's lift does not depend on how its quads are split near the trailing edge") {
+    // The generator splits both surfaces' quads along the same diagonal, so near the trailing
+    // edge, where the wing is thinner than its panels, each upper panel lies over a lower one.
+    // Split the other way, every upper panel's centroid lies over a lower diagonal: with Dirichlet
+    // rows there the lift fell 8.2% (16% with half the spanwise panels).
+    const TriMesh alike = shapes::naca_wing("2412", 1.0, 6.0, 80, 60);
+    const TriMesh crossed = flip_lower_diagonals(alike);
+    REQUIRE(crossed.faces != alike.faces);
+    const double al = 4 * kPi / 180;
+    Conditions c;
+    c.velocity = {std::cos(al), 0, std::sin(al)};
+    SolverOptions o;
+    o.backend = Backend::Cpu;
+    o.tree_theta = 0;
+    auto lift = [&](const TriMesh& m) {
+        const Result r = Solver(m, o).solve(c);
+        return (r.force.z * std::cos(al) - r.force.x * std::sin(al)) / (r.dynamic_pressure * 6);
+    };
+    const double a = lift(alike), b = lift(crossed);
+    MESSAGE("CL " << a << " alike, " << b << " crossed");
+    CHECK(std::abs(b / a - 1) < 0.015);
 }
 
 TEST_CASE("near-field preconditioning: same lifting solution in far fewer iterations") {

@@ -84,7 +84,6 @@ struct Target {
     float far_scale;
 };
 
-constexpr float kSheetFar2 = 4.0f;
 
 template <bool Sheets>
 __device__ __forceinline__ Target target(const float* __restrict__ tx,
@@ -97,7 +96,7 @@ __device__ __forceinline__ Target target(const float* __restrict__ tx,
         const float4 q = qn[i];
         t.q = make_v3(q.x, q.y, q.z);
         t.neumann = q.x != 0.0f || q.y != 0.0f || q.z != 0.0f;
-        t.far_scale = t.neumann ? kSheetFar2 : 1.0f;
+        t.far_scale = t.neumann ? q.w : 1.0f;  // kSheetFar2 at thin sheets' targets
     }
     return t;
 }
@@ -156,11 +155,16 @@ __device__ __noinline__ float near_doublet_q(const PanelRecord* __restrict__ pan
     return pf::dot(t.q, pf::solid_angle_grad_d(k.d0, k.d1, k.d2));
 }
 
+// A target's own source takes its limit from inside, 2 pi q.n: in float its centroid lies on
+// either side of the panel.
 __device__ __noinline__ float near_source_q(const PanelRecord* __restrict__ panels, unsigned j,
-                                            const Target& t) {
+                                            unsigned i, const Target& t) {
     const PanelRecord& p = panels[j];
     const V3<float> area = v3(p.area);
     const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
+    if (j == i) {
+        return kTwoPi * pf::dot(t.q, normal);
+    }
     const Corners k = corners(p, t);
     return pf::dot(t.q, pf::source_doublet_d(k.d0, k.d1, k.d2, normal, area).source_grad);
 }
@@ -209,10 +213,10 @@ __device__ __forceinline__ float near_doublet_at(const PanelRecord* __restrict__
 
 template <bool Sheets>
 __device__ __forceinline__ float near_source_at(const PanelRecord* __restrict__ panels,
-                                                unsigned j, const Target& t) {
+                                                unsigned j, unsigned i, const Target& t) {
     if constexpr (Sheets) {
         if (t.neumann) {
-            return near_source_q(panels, j, t);
+            return near_source_q(panels, j, i, t);
         }
     }
     return near_source(panels, j, t.x, t.y, t.z, t.xl, t.yl, t.zl);
@@ -419,7 +423,7 @@ source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
         [&](float r2, float rx, float ry, float rz, float4 a) {
             return point_source<Sheets>(t, a.x, rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_source_at<Sheets>(panels, j, t); });
+        [&](unsigned j) { return near_source_at<Sheets>(panels, j, i, t); });
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
         atomicAdd(&b[c * prm.npad + i], acc[c]);
@@ -564,7 +568,7 @@ source_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx
         [&](unsigned j, float r2, float rx, float ry, float rz) {
             return point_source<Sheets>(t, __ldg(&area[j]), rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_source_at<Sheets>(panels, j, t); });
+        [&](unsigned j) { return near_source_at<Sheets>(panels, j, i, t); });
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
         atomicAdd(&b[c * prm.npad + i], acc[c]);

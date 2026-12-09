@@ -52,9 +52,10 @@ IB lane_index(std::size_t i0) {
 enum class Rows { Dirichlet, Neumann, Mixed };
 
 // A batch of targets: points (t + tl, two floats), Neumann vectors q (zero in Dirichlet lanes),
-// which lanes are Neumann.
+// which lanes are Neumann, and far2's factor for each (Data::reach).
 struct Targets {
     V t, tl, q;
+    B reach;
     pf::Mask<W> neumann;
     Rows rows = Rows::Dirichlet;
 };
@@ -64,9 +65,11 @@ Targets load_targets(const Data& d, std::size_t i0) {
     b.t = targets(d, i0);
     b.tl = target_lo(d, i0);
     b.q = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
+    b.reach = B(1.0f);
     b.neumann = B(0.0f) > B(0.0f);
     if (!d.qx.empty()) {
         b.q = pf::make_v3(B::load(&d.qx[i0]), B::load(&d.qy[i0]), B::load(&d.qz[i0]));
+        b.reach = B::load(&d.reach[i0]);
         b.neumann = pf::dot(b.q, b.q) > B(0.0f);
         b.rows = !pf::pf_any(b.neumann)  ? Rows::Dirichlet
                  : !pf::pf_any(!b.neumann) ? Rows::Neumann
@@ -75,16 +78,14 @@ Targets load_targets(const Data& d, std::size_t i0) {
     return b;
 }
 
-// The squared distance within which a source panel takes its exact kernels: far2, wider at
-// Neumann lanes (kSheetFar2).
+// The squared distance within which a source panel takes its exact kernels: far2, wider at thin
+// sheets' lanes (kSheetFar2).
 template <Rows R>
 B near_limit(const Targets& b, float far2) {
     if constexpr (R == Rows::Dirichlet) {
         return B(far2);
-    } else if constexpr (R == Rows::Neumann) {
-        return B(far2 * kSheetFar2);
     } else {
-        return pf::pf_select(b.neumann, B(far2 * kSheetFar2), B(far2));
+        return B(far2) * b.reach;
     }
 }
 
@@ -161,12 +162,19 @@ template <Rows R>
         [&] { return pf::dot(b.q, pf::solid_angle_grad_d(k.d0, k.d1, k.d2)); });
 }
 
+// A Neumann lane's own source takes its limit from inside, 2 pi q.n: in float its centroid lies on
+// either side of the panel.
 template <Rows R>
-[[gnu::noinline]] B near_source(const Targets& b, const PanelRecord& p, float inv_a) {
+[[gnu::noinline]] B near_source(const Targets& b, const PanelRecord& p, float inv_a,
+                                std::size_t i0, std::size_t j) {
     const V normal = pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a), B(p.area[2] * inv_a));
     const Corners c = corners(p, offset(b.t, b.tl, p));
     const auto k = pf::source_doublet_d(c.d0, c.d1, c.d2, normal, broadcast(p.area));
-    return by_rows<R>(b, [&] { return k.source; }, [&] { return pf::dot(b.q, k.source_grad); });
+    return by_rows<R>(b, [&] { return k.source; }, [&] {
+        return pf::pf_select(lane_index(i0) == IB(static_cast<std::int32_t>(j)),
+                             B(2.0f * std::numbers::pi_v<float>) * pf::dot(b.q, normal),
+                             pf::dot(b.q, k.source_grad));
+    });
 }
 
 // Float partial sums of K vectors for a batch of targets. They move into double every kTile terms,
@@ -333,7 +341,7 @@ auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
 }
 
 template <Rows R>
-auto source_kernels(const Data& d, const Targets& b) {
+auto source_kernels(const Data& d, const Targets& b, std::size_t i0) {
     auto far = [&d, &b](std::size_t j, B& k) {
         const PanelRecord& p = d.panels[j];
         const V r = b.t - broadcast(p.c);
@@ -344,12 +352,12 @@ auto source_kernels(const Data& d, const Targets& b) {
         k = point_source<R>(b, d.area[j], r, r2);
         return false;
     };
-    auto near = [&d, &b](std::size_t j) {
+    auto near = [&d, &b, i0](std::size_t j) {
         const PanelRecord& p = d.panels[j];
         const V r = b.t - broadcast(p.c);
         const B r2 = pf::dot(r, r);
         return pf::pf_select(r2 <= near_limit<R>(b, p.far2),
-                             near_source<R>(b, p, 1.0f / d.area[j]),
+                             near_source<R>(b, p, 1.0f / d.area[j], i0, j),
                              point_source<R>(b, d.area[j], r, r2));
     };
     return std::make_pair(far, near);
@@ -428,7 +436,7 @@ void source_k(const Data& d, const float* sigma, double* out) {
         const Targets b = load_targets(d, i0);
         with_rows(b.rows, [&]<Rows R>() {
             Sums<K> sums;
-            auto [far, near] = source_kernels<R>(d, b);
+            auto [far, near] = source_kernels<R>(d, b, i0);
             add_panels(sums, sigma, d.n, 0, d.n, far, near);
             sums.flush(sigma, d.n, near);
             sums.store(out, d.npad, i0);
@@ -466,7 +474,7 @@ void source_tree_k(const Data& d, const TreeCode& tc, const float* mo, const flo
         with_rows(b.rows, [&]<Rows R>() {
             Sums<K> sums;
             add_clusters<K, R>(sums, tc, mo, tc.far_offset[g], tc.far_offset[g + 1], b);
-            auto [far, near] = source_kernels<R>(d, b);
+            auto [far, near] = source_kernels<R>(d, b, i0);
             for (std::uint32_t q = tc.near_offset[g]; q < tc.near_offset[g + 1]; q += 2) {
                 add_panels(sums, sigma, d.n, tc.near[q], tc.near[q + 1], far, near);
             }

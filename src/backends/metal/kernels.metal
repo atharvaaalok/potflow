@@ -120,8 +120,6 @@ struct Target {
     float far_scale;
 };
 
-constant constexpr float kSheetFar2 = 4.0f;
-
 inline Target target(device const float* tx, device const float* ty, device const float* tz,
                      device const float4* tlo, device const float4* q, uint i) {
     Target b;
@@ -129,7 +127,7 @@ inline Target target(device const float* tx, device const float* ty, device cons
     b.tl = tlo[i].xyz;
     b.q = kSheets ? q[i].xyz : float3(0.0f);
     b.neumann = kSheets && metal::any(b.q != 0.0f);
-    b.far_scale = b.neumann ? kSheetFar2 : 1.0f;
+    b.far_scale = b.neumann ? q[i].w : 1.0f;  // kSheetFar2 at thin sheets' targets
     return b;
 }
 
@@ -202,12 +200,17 @@ inline float near_doublet(Target b, device const PanelRecord& p, device const Pa
                              metal::precise::sqrt(pf::dot(k.d2, k.d2)), v3(f3(p.area)), precise);
 }
 
-inline float near_source(Target b, device const PanelRecord& p, float area) {
+// A Neumann row's own source takes its limit from inside, 2 pi q.n: in float its centroid lies on
+// either side of the panel.
+inline float near_source(Target b, device const PanelRecord& p, float area, uint j, uint i) {
     const V3<float> av = v3(f3(p.area));
+    const V3<float> normal = av * (1.0f / area);
     const Corners c = corners(p, offset(b.t, b.tl, p));
-    const pf::SourceDoublet<float> k =
-        pf::source_doublet_d(c.d0, c.d1, c.d2, av * (1.0f / area), av);
-    return b.neumann ? pf::dot(v3(b.q), k.source_grad) : k.source;
+    const pf::SourceDoublet<float> k = pf::source_doublet_d(c.d0, c.d1, c.d2, normal, av);
+    if (b.neumann) {
+        return pf::dot(v3(b.q), j == i ? normal * (2.0f * M_PI_F) : k.source_grad);
+    }
+    return k.source;
 }
 
 // A wake strip's kernel at a target: its edge's start relative to the target, and the edge.
@@ -245,7 +248,7 @@ inline float point_source(Target b, float area, float3 r, float inv) {
 }
 
 // The source kernel likewise; the tile's per-panel vector holds the area in x.
-inline float source(threadgroup const Tile& tile, uint q, uint j, Target b,
+inline float source(threadgroup const Tile& tile, uint q, uint j, uint i, Target b,
                     device const PanelRecord* panels) {
     const float4 cf = tile.c[q];
     const float area = tile.w[q].x;
@@ -255,7 +258,7 @@ inline float source(threadgroup const Tile& tile, uint q, uint j, Target b,
     const bool near = r2 <= cf.w * b.far_scale;
     if (metal::simd_any(near)) {
         if (near) {
-            h = near_source(b, panels[j], area);
+            h = near_source(b, panels[j], area, j, i);
         }
     }
     return h;
@@ -355,11 +358,11 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
         if (cnt == kGroup) {
 #pragma unroll(4)
             for (uint q = 0; q < kGroup; ++q) {
-                accumulate(part, source(tile, q, j0 + q, t, panels), tile, q);
+                accumulate(part, source(tile, q, j0 + q, i, t, panels), tile, q);
             }
         } else {
             for (uint q = 0; q < cnt; ++q) {
-                accumulate(part, source(tile, q, j0 + q, t, panels), tile, q);
+                accumulate(part, source(tile, q, j0 + q, i, t, panels), tile, q);
             }
         }
         for (uint c = 0; c < K; ++c) {
@@ -438,14 +441,14 @@ inline float doublet_at(device const PanelRecord& p, device const PanelLo& lo, u
     return om;
 }
 
-inline float source_at(device const PanelRecord& p, float area, Target t) {
+inline float source_at(device const PanelRecord& p, float area, uint j, uint i, Target t) {
     const float3 r = t.t - float3(p.c[0], p.c[1], p.c[2]);
     const float r2 = metal::dot(r, r);
     float h = point_source(t, area, r, metal::fast::rsqrt(r2));
     const bool near = r2 <= p.far2 * t.far_scale;
     if (metal::simd_any(near)) {
         if (near) {
-            h = near_source(t, p, area);
+            h = near_source(t, p, area, j, i);
         }
     }
     return h;
@@ -494,8 +497,9 @@ struct DoubletAt {
 struct SourceAt {
     device const PanelRecord* panels;
     device const float* area;
+    uint i;
     Target t;
-    float operator()(uint j) const { return source_at(panels[j], area[j], t); }
+    float operator()(uint j) const { return source_at(panels[j], area[j], j, i, t); }
 };
 
 kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
@@ -571,7 +575,7 @@ kernel void pf_source_tree(device const PanelRecord* panels [[buffer(0)]],
         part[c] = 0.0f;
     }
     add_clusters(acc, part, tl, g, p, P, t, prm.nodes);
-    add_near(acc, part, tl, g, p, P, prm.n, sigma, SourceAt{panels, area, t});
+    add_near(acc, part, tl, g, p, P, prm.n, sigma, SourceAt{panels, area, i, t});
     for (uint c = 0; c < K; ++c) {
         b[(p * K + c) * prm.npad + i] = acc[c];
     }

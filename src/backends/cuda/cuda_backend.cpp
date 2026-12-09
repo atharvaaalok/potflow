@@ -384,6 +384,7 @@ public:
                 q[4 * s] = d_.qx[s];
                 q[4 * s + 1] = d_.qy[s];
                 q[4 * s + 2] = d_.qz[s];
+                q[4 * s + 3] = d_.reach[s];
             }
             dq_ = q_.upload(q);
             ops_ = &dev.sheets;

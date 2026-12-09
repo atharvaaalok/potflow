@@ -16,7 +16,8 @@ namespace potflow::detail {
 // would cost them 0.2-0.5% of CLa at 20k panels. Their targets therefore take the exact kernels
 // out to twice the far-field radius (far2 times this) and, in the treecode, clusters at most this
 // fraction of theta (a flat plate of 20k panels: CLa within 0.06% of exact panel integrals,
-// against 0.54% at theta 0.4 and far_field 10).
+// against 0.54% at theta 0.4 and far_field 10). Closed bodies' Neumann rows, a few near each
+// trailing edge, need neither: with or without, a wing's lift agrees to 1e-5.
 inline constexpr float kSheetFar2 = 4.0f;
 inline constexpr double kSheetTheta = 0.6;
 
@@ -70,9 +71,10 @@ struct PanelData {
     std::vector<float> size;           // centroid-to-farthest-vertex distance, sorted
     std::vector<float> tx, ty, tz;     // collocation points (centroids), sorted, padded to npad
     std::vector<float> lx, ly, lz;     // their rounding errors, likewise
-    // Thin sheets' targets (Neumann rows) take every kernel's derivative along their scaled normal
-    // (Geometry::sheet), zero at other targets; sorted, padded to npad, and empty without sheets.
-    std::vector<float> qx, qy, qz;
+    // Neumann rows' targets take every kernel's derivative along their scaled normal
+    // (Geometry::neumann), zero at other targets; sorted, padded to npad, and empty without them.
+    // reach: far2's factor for each target, kSheetFar2 at thin sheets' and 1 elsewhere.
+    std::vector<float> qx, qy, qz, reach;
     std::vector<StripRecord> strips;
     std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions; lower may be kNoPanel
     float dir[3] = {1, 0, 0};                             // wake direction
@@ -102,7 +104,7 @@ PanelData make_panel_data(const Geometry& geometry, double far_field_ratio, std:
 // pairs that may need it, sorted, and a pair's solid angle in double from the 48-bit positions.
 // A pair needs it only when its target is close to one of the panel's edges compared with the
 // edge (num^2 + den^2 small against (r0 r1 r2)^2); the pairs are found in double with a margin of
-// 100 over the kernels' float test, and leave out thin sheets' targets, which take derivatives.
+// 100 over the kernels' float test, and leave out Neumann rows' targets, which take derivatives.
 [[nodiscard]] std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d);
 [[nodiscard]] double precise_solid_angle(const PanelData& d, std::size_t i, std::size_t j);
 

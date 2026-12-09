@@ -281,8 +281,8 @@ TreeCode make_treecode(const PanelData& d, double theta) {
             s = e;
         }
         bool sheet = false;  // the group holds a thin sheet's target (kSheetTheta)
-        for (std::size_t s = begin; !d.qx.empty() && s < end; ++s) {
-            sheet = sheet || d.qx[s] != 0.0f || d.qy[s] != 0.0f || d.qz[s] != 0.0f;
+        for (std::size_t s = begin; !d.reach.empty() && s < end; ++s) {
+            sheet = sheet || d.reach[s] > 1.0f;
         }
         const double th = sheet ? theta * kSheetTheta : theta;
         // Whether cluster a, centre c, is far from ball b: its radius at most th times the

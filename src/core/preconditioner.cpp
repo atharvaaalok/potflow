@@ -279,13 +279,13 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
     parallel_for(n_, [&](std::size_t i) {
         const std::uint32_t pi = order_[i];
         const pf::V3<double> x = v(b.centroid[pi]);
-        const bool sheet = g.is_sheet(pi);  // a Neumann row: scaled normal velocities
-        const pf::V3<double> q = sheet ? v(g.sheet[pi]) : pf::make_v3(0.0, 0.0, 0.0);
+        const bool neumann = g.is_neumann(pi);  // scaled normal velocities
+        const pf::V3<double> q = neumann ? v(g.neumann[pi]) : pf::make_v3(0.0, 0.0, 0.0);
         for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
             const std::uint32_t j = col_[e];
             const std::uint32_t pj = order_[j];
             double a;
-            if (sheet) {
+            if (neumann) {
                 a = pf::dot(q, pf::solid_angle_grad(x, v(b.v0[pj]), v(b.v1[pj]), v(b.v2[pj])));
                 for (const auto& [s, sign] : strips_of[j]) {
                     a += sign * pf::dot(q, pf::solid_angle_strip_grad(x, v(w.a[s]), v(w.b[s]),

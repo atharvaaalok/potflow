@@ -16,6 +16,13 @@ inline constexpr std::uint32_t kNoPanel = 0xffffffffu;
 // for a hemispherical shell, 0.2 for an open box, under 0.01 for a closed body with a gap.
 inline constexpr double kSheetOpening = 0.1;
 
+// Closed bodies' panels within this many vertex steps of a trailing edge take Neumann rows (see
+// Geometry::neumann). On NACA 2412 wings split three ways (both surfaces' quads along the same
+// diagonal, along crossing ones, at random), the lifts' spread is 3.0% at 1,628 panels, 2.0% at
+// 4,956, 1.5% at 19,516 and 0.8% at 154,876 (with Dirichlet rows: 9.6-20%). Two steps leave 1.7%
+// on the finest of those meshes, four 6.2% on a coarse one of 356 panels.
+inline constexpr int kTrailingLayers = 3;
+
 // Flat triangles in a frame centred on the body (coordinates stay small, which keeps float kernels
 // accurate). Structure of arrays, as the backends copy it.
 struct PanelSet {
@@ -72,6 +79,20 @@ struct Geometry {
     std::size_t hole_edges = 0;
     [[nodiscard]] bool is_sheet(std::size_t i) const {
         return !sheet.empty() && dot(sheet[i], sheet[i]) > 0;
+    }
+
+    // Rows that take every term's derivative along neumann[i], a scaled normal as sheet[i] is (the
+    // normal velocity, from inside on closed bodies), instead of its value; zero elsewhere. Thin
+    // sheets' panels, and closed bodies' within kTrailingLayers vertex steps of a trailing edge:
+    // there the two surfaces are closer than a panel's size, and both surfaces' Dirichlet rows see
+    // nearly the same thing, the mean of the two sides' mu. The jump between them, which carries
+    // the lift, is left to their small differences: it then depends on how the two surfaces'
+    // panels line up (quads split along crossing diagonals lost 8-20% of a wing's lift). A normal
+    // velocity sets the jump directly, as a vortex lattice's does.
+    std::vector<Vec3d> neumann;
+    std::size_t neumann_rows = 0;
+    [[nodiscard]] bool is_neumann(std::size_t i) const {
+        return !neumann.empty() && dot(neumann[i], neumann[i]) > 0;
     }
 
     // Least-squares surface-gradient stencils, CSR: gradient of a panel field f at panel p is

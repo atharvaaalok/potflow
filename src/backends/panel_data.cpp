@@ -43,10 +43,11 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     d.lx.resize(d.npad);
     d.ly.resize(d.npad);
     d.lz.resize(d.npad);
-    if (g.sheet_panels > 0) {
+    if (g.neumann_rows > 0) {
         d.qx.assign(d.npad, 0.0f);
         d.qy.assign(d.npad, 0.0f);
         d.qz.assign(d.npad, 0.0f);
+        d.reach.assign(d.npad, 1.0f);
     }
     for (std::size_t s = 0; s < d.npad; ++s) {
         const std::uint32_t i = d.order[std::min(s, d.n - 1)];
@@ -61,11 +62,12 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
         if (s >= d.n) {
             continue;
         }
-        if (g.is_sheet(i)) {
-            put(c, g.sheet[i]);
+        if (g.is_neumann(i)) {
+            put(c, g.neumann[i]);
             d.qx[s] = c[0];
             d.qy[s] = c[1];
             d.qz[s] = c[2];
+            d.reach[s] = g.is_sheet(i) ? kSheetFar2 : 1.0f;
         }
         PanelRecord& p = d.panels[s];
         put(p.c, b.centroid[i]);

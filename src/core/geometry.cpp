@@ -587,8 +587,8 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     }
 }
 
-// A sheet panel's row scale (Geometry::sheet): its normal times -2 pi over the normal velocity its
-// own vortex ring induces at its centroid.
+// A Neumann row's scale (Geometry::sheet, Geometry::neumann): the panel's normal times -2 pi over
+// the normal velocity its own vortex ring induces at its centroid.
 Vec3d sheet_scale(const PanelSet& b, std::size_t f) {
     const auto v = [](const Vec3d& p) { return pf::make_v3(p.x, p.y, p.z); };
     const auto grad = pf::solid_angle_grad(v(b.centroid[f]), v(b.v0[f]), v(b.v1[f]), v(b.v2[f]));
@@ -705,6 +705,45 @@ void shed_sheet_wakes(const TriMesh& mesh, const std::vector<Vec3d>& pos,
             g.wake.edges.push_back({ia, ib});
             sheds[f][k] = true;
         }
+    }
+}
+
+// Geometry::neumann: the sheets' rows, and closed bodies' panels within kTrailingLayers vertex
+// steps of a trailing edge.
+void mark_neumann_rows(const TriMesh& mesh, Geometry& g) {
+    const std::size_t n = mesh.num_faces();
+    std::vector<char> row(n, 0);
+    std::vector<char> near(mesh.vertices.size(), 0);
+    for (std::size_t e = 0; e < g.wake.edges.size(); ++e) {
+        near[g.wake.edges[e][0]] = near[g.wake.edges[e][1]] = 1;
+    }
+    for (int layer = 0; layer < kTrailingLayers && !g.wake.edges.empty(); ++layer) {
+        for (std::size_t f = 0; f < n; ++f) {
+            const auto& v = mesh.faces[f];
+            row[f] = row[f] || near[v[0]] || near[v[1]] || near[v[2]];
+        }
+        for (std::size_t f = 0; f < n; ++f) {
+            if (row[f]) {
+                for (const std::uint32_t k : mesh.faces[f]) {
+                    near[k] = 1;
+                }
+            }
+        }
+    }
+    g.neumann.assign(n, Vec3d{});
+    g.neumann_rows = 0;
+    for (std::size_t f = 0; f < n; ++f) {
+        if (g.is_sheet(f)) {
+            g.neumann[f] = g.sheet[f];
+        } else if (row[f]) {
+            g.neumann[f] = sheet_scale(g.body, f);
+        } else {
+            continue;
+        }
+        ++g.neumann_rows;
+    }
+    if (g.neumann_rows == 0) {
+        g.neumann.clear();
     }
 }
 
@@ -885,6 +924,7 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
     if (g.sheet_panels > 0) {
         sheet_gradients(mesh, nb, sheds, g);
     }
+    mark_neumann_rows(mesh, g);
     return g;
 }
 
@@ -895,13 +935,18 @@ Geometry stretched(const Geometry& g, const Vec3d& axis, double factor) {
     t.length = g.length;
     t.sharp_edges = g.sharp_edges;
     t.sheet_panels = g.sheet_panels;
+    t.neumann_rows = g.neumann_rows;
     t.hole_edges = g.hole_edges;
     t.body.resize(g.body.count());
     t.sheet.resize(g.sheet.size());
+    t.neumann.resize(g.neumann.size());
     parallel_for(g.body.count(), [&](std::size_t i) {
         t.body.set(i, s(g.body.v0[i]), s(g.body.v1[i]), s(g.body.v2[i]));
         if (g.is_sheet(i)) {
             t.sheet[i] = sheet_scale(t.body, i);
+        }
+        if (g.is_neumann(i)) {
+            t.neumann[i] = sheet_scale(t.body, i);
         }
     });
     t.wake = g.wake;

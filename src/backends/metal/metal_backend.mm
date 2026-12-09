@@ -101,7 +101,7 @@ struct Device {
         return p;
     }
 
-    // The pipelines with thin sheets' Neumann rows compiled in, built on first use.
+    // The pipelines with Neumann rows compiled in, built on first use.
     const Pipelines& sheet_pipelines() {
         std::call_once(sheets_once_, [this] {
             @autoreleasepool {
@@ -203,7 +203,7 @@ public:
                 q[4 * s] = d_.qx[s];
                 q[4 * s + 1] = d_.qy[s];
                 q[4 * s + 2] = d_.qz[s];
-                q[4 * s + 3] = 0.0f;
+                q[4 * s + 3] = d_.reach[s];
             }
         } else {
             q_ = buffer(nullptr, 16);  // bound but unread

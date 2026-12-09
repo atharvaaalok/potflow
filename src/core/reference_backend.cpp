@@ -24,9 +24,10 @@ public:
             double* arow = &a_[i * n_];
             double* srow = &s_[i * n_];
             const Wake& w = g.wake;
-            if (g.is_sheet(i)) {
-                // Neumann: the scaled normal velocity, the panel's own ring included.
-                const pf::V3<double> q = v(g.sheet[i]);
+            if (g.is_neumann(i)) {
+                // Neumann: the scaled normal velocity, the panel's own ring included, and its own
+                // source's from inside (2 pi along the normal; its in-plane part is normal to q).
+                const pf::V3<double> q = v(g.neumann[i]);
                 for (std::size_t j = 0; j < n_; ++j) {
                     const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
                                                       v(b.normal[j]), v(b.area[j]));
@@ -34,6 +35,7 @@ public:
                                                               v(b.v2[j])));
                     srow[j] = pf::dot(q, k.source_grad);
                 }
+                srow[i] = 2 * std::numbers::pi * pf::dot(q, v(b.normal[i]));
                 for (std::size_t j = 0; j < w.count(); ++j) {
                     add_strip(arow, w, j,
                               pf::dot(q, pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]),
