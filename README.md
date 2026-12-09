@@ -108,6 +108,7 @@ tilts it toward +z and beta toward +y.
 potflow info wing.stl                                    # repairs, sheets, wakes, oversized panels
 potflow solve wing.stl --speed 30 --alpha 4 --area 6 --out wing.vtp
 potflow sweep wing.stl --alpha -4 0 4 8 --area 6         # a lift curve
+potflow solve wing.stl --alpha 4 --area 6 --accuracy high # far field 9 times as accurate
 potflow solve wing.stl --speed 200 --mach 0.6 --alpha 2 --area 6   # subsonic compressible
 potflow solve half_wing.stl --symmetry y=0 --alpha 4 --area 3       # half a wing, mirrored
 potflow solve building.stl --symmetry z=0 --velocity 10 4 0         # on the ground
@@ -192,10 +193,14 @@ differs from the reference by 4e-5 RMS and at most 3e-4 on a 2,396-panel wing. O
 and 2412 wings of 16,600 panels, whose surfaces come within 1e-5 chord of each other at the trailing
 edge, the lift is within 0.12% of the reference's with direct sums. The treecode at its default
 `tree_theta=0.4` adds to that on fine meshes of thin wings: the 0004 wing's lift is about 0.4% low,
-and the 0012's and 2412's, swept 30 degrees or not, within 0.17%. `tree_theta=0.3` halves that and
-takes about 40% longer; `tree_theta=0` turns the treecode off. The far-field approximation (10 panel radii by default) changes sphere Cp by at most
-7e-4. A thin sheet's condition takes the kernels' derivatives,
-whose approximations are less accurate, and its operator amplifies smooth errors such as lift's, so
+and the 0012's and 2412's, swept 30 degrees or not, within 0.17%. `tree_theta=0.25` cuts that about
+ninefold for about 40% more time on CPUs and 36-55% on the M4 Max GPU: a 32,396-panel 0004 wing's
+lift, 0.36% low at 0.4, is 0.04% low, and a 0012 wing's 0.007% (0.04% at 0.4). The command line and
+MCP tools set it with `--accuracy high` (`accuracy="high"`). `tree_theta=0` turns the treecode off,
+which is slower still and, with panels beyond `far_field` radii summed as points, less accurate
+(0.08% low). The far-field approximation (10 panel radii by default) changes sphere Cp by at most
+7e-4. A thin sheet's condition takes the kernels' derivatives, whose approximations are less
+accurate, and its operator amplifies smooth errors such as lift's, so
 sheets get exact kernels out to twice the far-field radius and a treecode 0.6 times as coarse: a
 20,480-panel plate's lift slope is then within 0.05% of exact integrals (0.5% without). The kernels,
 their float forms and the expansions are described in [`docs/kernels.md`](docs/kernels.md).

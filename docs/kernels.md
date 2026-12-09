@@ -121,8 +121,12 @@ On a NACA 0012 wing of 128,636 panels at 4 degrees, against exact integrals for 
 GPU), the lift coefficient is within 1.5e-4 (direct sums with point forms from 10 radii: 9.2e-4)
 and Cp within 1.6e-3 RMS (1.7e-3) away from the tips and trailing edge. Fine meshes of thin wings
 feel it more: on a NACA 0004 wing of 16,600 panels the circulation is 0.42% below the double
-reference's at theta 0.4, 0.20% at 0.3, and within 0.12% with direct sums. Order 5 (56 terms) cuts the treecode's error about
-threefold for 39% more time per operator on CPUs and 22% on Apple GPUs; order 4 stays the default.
+reference's at theta 0.4, 0.20% at 0.3, and within 0.12% with direct sums. On one of 32,396 panels
+the lift is 0.36% low at theta 0.4, 0.15% at 0.3, 0.04% at 0.25 and 0.016% at 0.2; direct sums
+with point forms from 10 radii leave 0.08%, exact integrals for every pair 0.004%. Theta 0.25 (the
+command line's `--accuracy high`) costs about 40% more on CPUs and 36-55% on the M4 Max GPU. Order
+5 (56 terms) cuts the treecode's error about threefold for 39% more time per operator on CPUs and
+22% on Apple GPUs; order 4 stays the default.
 
 ## Neumann rows: thin sheets and trailing edges
 
