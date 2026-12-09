@@ -46,4 +46,10 @@ std::unique_ptr<Backend> make_cpu_backend(const Geometry& geometry, const Backen
 std::unique_ptr<Backend> make_metal_backend(const Geometry& geometry, const BackendOptions& options,
                                             std::string* why_not = nullptr);
 
+// Float kernels on an NVIDIA GPU (POTFLOW_CUDA_DEVICE, default 0), through the driver library
+// opened at run time. Null when there is no usable GPU or driver (the reason in *why_not) or the
+// library was built without CUDA (POTFLOW_HAVE_CUDA undefined).
+std::unique_ptr<Backend> make_cuda_backend(const Geometry& geometry, const BackendOptions& options,
+                                           std::string* why_not = nullptr);
+
 }  // namespace potflow::detail

@@ -16,7 +16,10 @@ if(APPLE)
 else()
     set(POTFLOW_METAL OFF)
 endif()
-option(POTFLOW_CUDA "Build the CUDA backend plugin" OFF)
+# CUDA: the kernels are compiled to PTX with nvcc at build time; at run time the library opens the
+# NVIDIA driver if there is one, so the build runs everywhere. AUTO builds it when nvcc is found.
+set(POTFLOW_CUDA AUTO CACHE STRING "Build the CUDA (NVIDIA GPU) backend: ON, OFF or AUTO")
+set_property(CACHE POTFLOW_CUDA PROPERTY STRINGS AUTO ON OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)

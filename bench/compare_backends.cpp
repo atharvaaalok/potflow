@@ -1,5 +1,5 @@
 // Compares a fast backend with the double-precision reference on reference shapes, and times both.
-// Usage: compare_backends [cpu|metal] [far_field ...]
+// Usage: compare_backends [cpu|metal|cuda] [far_field ...]
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +25,9 @@ int main(int argc, char** argv) {
     Backend fast = Backend::Cpu;
     if (argc > 1 && std::string(argv[1]) == "metal") {
         fast = Backend::Metal;
+        first = 2;
+    } else if (argc > 1 && std::string(argv[1]) == "cuda") {
+        fast = Backend::Cuda;
         first = 2;
     } else if (argc > 1 && std::string(argv[1]) == "cpu") {
         first = 2;

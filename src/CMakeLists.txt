@@ -63,3 +63,40 @@ if(POTFLOW_METAL)
     target_compile_definitions(potflow_core PRIVATE POTFLOW_HAVE_METAL=1)
     target_link_libraries(potflow_core PUBLIC "-framework Metal" "-framework Foundation")
 endif()
+
+# The CUDA backend: kernels compiled to PTX here, embedded, and compiled for the GPU by the driver.
+if(NOT APPLE AND NOT WIN32 AND NOT POTFLOW_CUDA STREQUAL "OFF")
+    find_program(POTFLOW_NVCC nvcc HINTS ENV CUDA_PATH ENV CUDA_HOME PATH_SUFFIXES bin
+                 PATHS /usr/local/cuda/bin)
+    if(POTFLOW_NVCC)
+        set(cuda_kernels ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda/kernels.cu)
+        set(cuda_ptx ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_kernels.ptx)
+        set(cuda_inc ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_ptx.inc)
+        file(GLOB kernel_headers ${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.hpp)
+        # compute_75 (Turing) PTX runs on every GPU CUDA still supports; the driver's compiler
+        # tunes it for the GPU at hand.
+        add_custom_command(OUTPUT ${cuda_ptx}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
+            COMMAND ${POTFLOW_NVCC} -ptx -std=c++17 -O3 -arch=compute_75
+                    -I${CMAKE_CURRENT_SOURCE_DIR} ${cuda_kernels} -o ${cuda_ptx}
+            DEPENDS ${cuda_kernels} ${kernel_headers}
+            COMMENT "Compiling the CUDA kernels to PTX"
+            VERBATIM)
+        add_custom_command(OUTPUT ${cuda_inc}
+            COMMAND ${CMAKE_COMMAND} -DOUTPUT=${cuda_inc} -DINPUTS=${cuda_ptx}
+                    -P ${PROJECT_SOURCE_DIR}/cmake/EmbedSources.cmake
+            DEPENDS ${cuda_ptx} ${PROJECT_SOURCE_DIR}/cmake/EmbedSources.cmake
+            VERBATIM)
+        target_sources(potflow_core PRIVATE backends/cuda/cuda_backend.cpp ${cuda_inc})
+        set_source_files_properties(backends/cuda/cuda_backend.cpp PROPERTIES
+            INCLUDE_DIRECTORIES ${CMAKE_CURRENT_BINARY_DIR}/generated)
+        target_compile_definitions(potflow_core PRIVATE POTFLOW_HAVE_CUDA=1)
+        target_link_libraries(potflow_core PUBLIC ${CMAKE_DL_LIBS})
+        set(POTFLOW_HAVE_CUDA ON PARENT_SCOPE)
+        message(STATUS "potflow: CUDA backend on (${POTFLOW_NVCC})")
+    elseif(POTFLOW_CUDA STREQUAL "ON")
+        message(FATAL_ERROR "POTFLOW_CUDA=ON but nvcc was not found (set CUDA_PATH)")
+    else()
+        message(STATUS "potflow: CUDA backend off (no nvcc)")
+    endif()
+endif()

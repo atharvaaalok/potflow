@@ -57,14 +57,29 @@ struct Solver::Impl {
             }
             break;
         }
+        case Backend::Cuda: {
+            std::string why = "this build has no CUDA backend";
+#if defined(POTFLOW_HAVE_CUDA)
+            backend = detail::make_cuda_backend(geo, bo, &why);
+#endif
+            if (!backend) {
+                throw std::runtime_error("potflow: CUDA backend unavailable: " + why);
+            }
+            break;
+        }
         case Backend::Auto:
-#if defined(POTFLOW_HAVE_METAL)
-            // Below a few thousand panels launch latency outweighs the GPU's throughput (M4 Max:
+            // Below a few thousand panels launch latency outweighs a GPU's throughput (M4 Max:
             // even at 5k panels, 2.5-4.5x faster at 13k-33k).
             if (geo.body.count() >= kGpuMinPanels) {
-                backend = detail::make_metal_backend(geo, bo);
-            }
+#if defined(POTFLOW_HAVE_CUDA)
+                backend = detail::make_cuda_backend(geo, bo);
 #endif
+#if defined(POTFLOW_HAVE_METAL)
+                if (!backend) {
+                    backend = detail::make_metal_backend(geo, bo);
+                }
+#endif
+            }
             if (!backend) {
                 backend = detail::make_cpu_backend(geo, bo);
             }

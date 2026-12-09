@@ -1,5 +1,5 @@
 // Throughput of one backend's operators: panel-panel interactions per second for one pass.
-// Usage: operator_throughput [backend=cpu|metal|reference] [subdivisions ...]
+// Usage: operator_throughput [backend=cpu|metal|cuda|reference] [subdivisions ...]
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -51,6 +51,14 @@ int main(int argc, char** argv) {
         } else if (which == "metal") {
 #if defined(POTFLOW_HAVE_METAL)
             b = detail::make_metal_backend(g, {});
+#endif
+        } else if (which == "cuda") {
+#if defined(POTFLOW_HAVE_CUDA)
+            std::string why;
+            b = detail::make_cuda_backend(g, {}, &why);
+            if (!b) {
+                std::printf("cuda: %s\n", why.c_str());
+            }
 #endif
         } else {
             b = detail::make_cpu_backend(g, {});
