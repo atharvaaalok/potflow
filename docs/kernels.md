@@ -75,6 +75,37 @@ A at its centroid c, with r = p - c:
 relative error O((size / distance)^2). On a 5,120-panel sphere the maximum Cp change against exact
 kernels everywhere is 1.7e-3 at 5 radii, 7.2e-4 at 10, 2.7e-4 at 20 and 3.9e-5 at 40.
 
+## Treecode
+
+From a few thousand panels on, distant clusters of panels act through expansions (Lindsay and
+Krasny 2001). For a cluster with centre c and a target x, with r = x - c and h = y - c for a point
+y of the cluster,
+
+    1 / |x - y| ~ sum over |k| <= p of a_k(r) h^k
+
+where k is a multi-index and a_k are the Taylor coefficients of 1/|x - y| in y about c. They follow
+from a_0 = 1/|r| and a_k = 0 for negative indices by the recurrence
+
+    |r|^2 a_k = c_m sum_i r_i a_(k - e_i) - d_m sum_i a_(k - 2 e_i),   m = |k|,
+    c_m = (2m - 1) / m,   d_m = (m - 1) / m.
+
+A cluster's moments are the integrals over its panels of the strength times h^k for sources, and,
+for doublets of strength mu on a panel of normal n, of mu n.grad h^k = mu sum_i n_i k_i h^(k - e_i).
+A flat triangle integrates h^k exactly, up to degree 5, with Radon's 7-point rule; a cluster's
+moments are its two children's, moved to its centre by the binomial expansion of (h + d)^k. The
+expansion, the moment shifts and the doublet layers are generated as straight-line code shared by
+all backends (`tools/gen_expansion.py`, which writes `src/kernels/expansion.hpp`).
+
+Order p = 4 (35 terms). Targets are taken in groups of 32 consecutive panels in the tree's order (a
+GPU warp or SIMD-group), sharing one list of clusters: a cluster of radius rho acts on a group of
+radius R by its expansion when rho <= theta (d - R), d the distance between their centres, with
+theta = 0.4 by default; panels in no such cluster are summed directly, exactly or as points as
+above. The truncation error is O(theta^(p + 1)) relative to the cluster's influence.
+
+On a NACA 0012 wing of 128,636 panels, against exact integrals for every pair, the lift coefficient
+is within 2.3e-4 (direct sums with point forms from 10 radii: 1.0e-3) and Cp within 7.7e-4 RMS
+(9.2e-4) away from the tips and trailing edge. Order 5 gains little.
+
 ## Accumulation
 
 Float kernels sum tiles of 256 source panels in float, then add each tile into double (CPU) or a

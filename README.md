@@ -2,7 +2,7 @@
 
 Fast 3D potential-flow solver: surface pressure, velocity and forces on anything you can mesh, from
 wings and drones to cars, buildings and furniture. One C++20 core with SIMD CPU, Apple GPU (Metal)
-and, next, NVIDIA GPU (CUDA) backends, usable from Python, the shell, C++ and AI assistants (MCP).
+and NVIDIA GPU (CUDA) backends, usable from Python, the shell, C++ and AI assistants (MCP).
 
 ```python
 import potflow
@@ -32,6 +32,9 @@ From source (needs a C++20 compiler; wheels on PyPI will follow):
 pip install ./potflow            # or: uv pip install ./potflow
 pip install "./potflow[mcp]"     # with the MCP server
 ```
+
+On Linux the NVIDIA backend is built when `nvcc` is found (or `CUDA_PATH` points at a CUDA
+toolkit); it needs only the NVIDIA driver at run time.
 
 ## Command line
 
@@ -64,20 +67,36 @@ Until the package is on PyPI, replace `potflow[mcp]` with the path to this direc
 
 ## Performance
 
-Apple M4 Max (16 CPU cores, 40 GPU cores), one condition, whole solve including setup:
+Whole solves of one condition, in milliseconds: the first on a new mesh (setup included: wakes,
+backend, preconditioner) and a repeated one on the same mesh. A NACA 0012 wing of aspect ratio 6 at
+4 degrees and a sphere, default options, best of three
+([`bench/solve_times.cpp`](bench/solve_times.cpp)).
 
-| Case | Panels | Iterations | CPU backend | Metal backend |
-|---|---|---|---|---|
-| Sphere | 5,120 | 3 | 11 ms | 11 ms |
-| Sphere | 20,480 | 3 | 116 ms | 26 ms |
-| NACA 0012 wing, 4 degrees | 12,476 | 17 | 284 ms | 130 ms |
-| NACA 0012 wing, 4 degrees | 37,244 | 21 | 2,187 ms | 574 ms |
+| Case | Panels | Iterations | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| Sphere | 5,120 | 3 | 11 / 8 | 5 / 2 | 9 / 5 | 7 / 1 |
+| Sphere | 20,480 | 3 | 35 / 24 | 16 / 4 | 36 / 16 | 25 / 5 |
+| Sphere | 81,920 | 3 | 148 / 99 | 67 / 16 | 169 / 68 | 137 / 10 |
+| Wing | 12,476 | 24 | 103 / 91 | 45 / 27 | 98 / 76 | 55 / 27 |
+| Wing | 37,244 | 28 | 449 / 434 | 134 / 95 | 364 / 294 | 159 / 56 |
+| Wing | 128,636 | 32 | 2,341 / 2,194 | 356 / 263 | 1,563 / 1,326 | 620 / 269 |
+| Wing | 328,700 | 36 | 7,194 / 6,859 | 1,010 / 655 | 4,527 / 3,814 | 1,884 / 783 |
 
-The operator runs at 21 G panel pairs/s on the CPU and up to 213 G/s on the GPU (910 G/s with six
-right-hand sides). The default backend, `auto`, picks the GPU from 5,000 panels. A near-field
-incomplete-LU preconditioner keeps GMRES short: the two wings above take 105 and 149 iterations
-without it. Sweeps with fixed wakes cost at most three solves (six with body rotation) however many
-conditions they hold. The benchmarks are in [`bench/`](bench).
+The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
+c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs do the setup, the
+preconditioner and GMRES's vector work: from about 40,000 panels on they take more of the time than
+the GPU, and a larger instance shortens them.
+
+Panels near a target are integrated exactly, and from 10 panel radii on act as points. Distant
+clusters act through a treecode (Cartesian Taylor expansions of order 4, opening angle 0.4) from
+6,000 panels on CPUs, 5,000 on Apple GPUs and 30,000 on NVIDIA GPUs, so an operator application
+grows as n log n instead of n². At 128,636 panels one takes 5.5 ms on the M4 Max GPU (55 ms with
+direct sums), 2.6 ms on the L40S (15.9 ms) and 32 ms on the c7i; at 801,596 panels, 16 ms on the
+L40S (483 ms). A near-field incomplete-LU preconditioner, factored and applied on all cores in
+nested-dissection order, keeps GMRES short: the 128,636-panel wing takes 193 iterations without it.
+The default backend, `auto`, picks a GPU from 5,000 panels. Sweeps with fixed wakes cost at most
+three solves (six with body rotation) however many conditions they hold. The benchmarks are in
+[`bench/`](bench).
 
 ## Accuracy
 
@@ -89,7 +108,11 @@ The CPU and GPU backends evaluate kernels in float and accumulate in double (or 
 operators agree with the double-precision reference to 2e-5 or better. Solved Cp differs from the
 reference by about 2e-4 RMS on a wing, and by up to 6e-3 on the last panel before a sharp trailing
 edge. The far-field approximation (10 panel radii by default) changes sphere Cp by at most 7e-4.
-The kernels and their float forms are described in [`docs/kernels.md`](docs/kernels.md).
+The treecode costs no accuracy against these: on the wing above at 128,636 panels, against exact
+integrals for every pair, the lift coefficient is within 2.3e-4 with the treecode and 1.0e-3 with
+direct sums, and Cp within 7.7e-4 and 9.2e-4 RMS away from the tips and trailing edge.
+`tree_theta=0` turns the treecode off. The kernels, their float forms and the expansions are
+described in [`docs/kernels.md`](docs/kernels.md).
 
 ## C++
 
