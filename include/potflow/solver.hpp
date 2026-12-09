@@ -36,6 +36,11 @@ struct SolverOptions {
     // Faces meeting at more than this angle do not share surface-gradient stencils.
     double feature_angle = 50.0;
 
+    // Open pieces of the mesh (with edges only one face uses: a sail, a plate, a wing modelled as
+    // a surface) are thin sheets of zero thickness, with flow on both sides, and shed wakes from
+    // their edges that face downstream. Off, they are taken as closed bodies with holes.
+    bool thin_sheets = true;
+
     // Panels farther than this many panel radii from a point act as point doublets and sources
     // (fast backends only). Larger is more accurate and slower.
     double far_field = 10.0;
@@ -69,7 +74,14 @@ struct Conditions {
 struct Result {
     std::vector<double> cp;         // pressure coefficient per face
     std::vector<Vec3d> velocity;    // surface velocity per face
-    std::vector<double> potential;  // perturbation potential per face (the doublet strength)
+    // A thin sheet's faces have two sides: cp and velocity are on the side the face's normal
+    // points to, these on the other (on closed bodies, equal to cp and velocity). Empty when the
+    // mesh has no thin sheets.
+    std::vector<double> cp_back;
+    std::vector<Vec3d> velocity_back;
+    // Perturbation potential per face (the doublet strength); on a thin sheet, its jump from the
+    // back side to the front.
+    std::vector<double> potential;
     Vec3d force{};                  // pressure force on the body
     Vec3d moment{};                 // about the reference point
     double dynamic_pressure = 0;    // 0.5 * density * |velocity|^2
@@ -82,6 +94,10 @@ struct Stats {
     std::size_t panels = 0;
     std::size_t wake_strips = 0;  // one semi-infinite strip per trailing edge
     std::size_t trailing_edges = 0;
+    std::size_t sheet_panels = 0;  // faces of thin sheets
+    // Open edges of pieces taken as closed bodies with holes: pieces whose openings span under a
+    // tenth of their area (CAD gaps, say), solved as closed bodies; results near holes suffer.
+    std::size_t hole_edges = 0;
     std::string backend;
     RepairReport repair;
 };

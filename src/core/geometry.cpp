@@ -11,16 +11,19 @@
 
 #include "core/edge_sort.hpp"
 #include "core/parallel.hpp"
+#include "kernels/panel.hpp"
 
 namespace potflow::detail {
 namespace {
 
-constexpr std::uint32_t kNone = 0xffffffffu;
+constexpr std::uint32_t kNone = kNoPanel;
 
 // For each face edge k (from vertex k to k+1), the face across it, or kNone.
 using Neighbours = std::vector<std::array<std::uint32_t, 3>>;
 
-Neighbours face_neighbours(const TriMesh& mesh) {
+// The face across each face edge, where exactly two faces share it; open[f][k] marks the edges
+// only face f uses (not those three or more share).
+Neighbours face_neighbours(const TriMesh& mesh, std::vector<std::array<bool, 3>>* open = nullptr) {
     struct Use {
         std::uint64_t key;
         std::uint32_t face, edge;
@@ -35,6 +38,9 @@ Neighbours face_neighbours(const TriMesh& mesh) {
     }
     sort_edge_uses(uses, mesh.vertices.size());
     Neighbours nb(mesh.num_faces(), {kNone, kNone, kNone});
+    if (open) {
+        open->assign(mesh.num_faces(), {false, false, false});
+    }
     for (std::size_t i = 0; i < uses.size();) {
         std::size_t j = i;
         while (j < uses.size() && uses[j].key == uses[i].key) {
@@ -43,6 +49,8 @@ Neighbours face_neighbours(const TriMesh& mesh) {
         if (j - i == 2) {  // manifold edges only
             nb[uses[i].face][uses[i].edge] = uses[i + 1].face;
             nb[uses[i + 1].face][uses[i + 1].edge] = uses[i].face;
+        } else if (j - i == 1 && open) {
+            (*open)[uses[i].face][uses[i].edge] = true;
         }
         i = j;
     }
@@ -160,7 +168,10 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     for (std::size_t s = 0; s < strips; ++s) {
         ++te_uses[g.wake.edges[s][0]];
         ++te_uses[g.wake.edges[s][1]];
-        te_face[g.wake.upper[s]] = te_face[g.wake.lower[s]] = true;
+        te_face[g.wake.upper[s]] = true;
+        if (g.wake.lower[s] != kNone) {
+            te_face[g.wake.lower[s]] = true;
+        }
     }
     auto area_vector = [&](std::uint32_t f) {
         const auto& v = mesh.faces[f];
@@ -576,6 +587,154 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     }
 }
 
+// Marks the panels of open pieces as thin sheets: pieces of faces joined across edges two faces
+// share, with an edge only one face uses. Each sheet panel's row is scaled so that its diagonal,
+// the normal velocity its own vortex ring induces at its centroid, is -2 pi.
+void find_sheets(const TriMesh& mesh, const Neighbours& nb,
+                 const std::vector<std::array<bool, 3>>& open, Geometry& g) {
+    const std::size_t n = mesh.num_faces();
+    std::vector<std::uint32_t> piece(n, kNone), stack;
+    std::vector<bool> piece_open;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> edges;  // a piece's open edges, a -> b
+    for (std::uint32_t f0 = 0; f0 < n; ++f0) {
+        if (piece[f0] != kNone) {
+            continue;
+        }
+        const auto id = static_cast<std::uint32_t>(piece_open.size());
+        double area = 0;
+        edges.clear();
+        piece[f0] = id;
+        stack.push_back(f0);
+        while (!stack.empty()) {
+            const std::uint32_t f = stack.back();
+            stack.pop_back();
+            area += norm(g.body.area[f]);
+            for (std::uint32_t k = 0; k < 3; ++k) {
+                if (open[f][k]) {
+                    edges.emplace_back(mesh.faces[f][k], mesh.faces[f][(k + 1) % 3]);
+                }
+                const std::uint32_t o = nb[f][k];
+                if (o != kNone && piece[o] == kNone) {
+                    piece[o] = id;
+                    stack.push_back(o);
+                }
+            }
+        }
+        // The open edges' loops and their vector areas, 1/2 sum a x b (relative to a point of the
+        // piece, for precision; a chain that does not close is taken as it is).
+        double opening = 0;
+        if (!edges.empty()) {
+            const Vec3d o = mesh.vertices[edges[0].first];
+            std::unordered_multimap<std::uint32_t, std::size_t> from;
+            for (std::size_t e = 0; e < edges.size(); ++e) {
+                from.emplace(edges[e].first, e);
+            }
+            std::vector<bool> used(edges.size(), false);
+            for (std::size_t e0 = 0; e0 < edges.size(); ++e0) {
+                Vec3d loop{};
+                for (std::size_t e = e0; !used[e];) {
+                    used[e] = true;
+                    const auto [a, b] = edges[e];
+                    loop = loop + cross(mesh.vertices[a] - o, mesh.vertices[b] - o) * 0.5;
+                    auto [lo, hi] = from.equal_range(b);
+                    while (lo != hi && used[lo->second]) {
+                        ++lo;
+                    }
+                    if (lo == hi) {
+                        break;
+                    }
+                    e = lo->second;
+                }
+                opening += norm(loop);
+            }
+        }
+        const bool sheet = !edges.empty() && opening >= kSheetOpening * area;
+        if (!sheet) {
+            g.hole_edges += edges.size();
+        }
+        piece_open.push_back(sheet);
+    }
+    if (std::ranges::none_of(piece_open, [](bool b) { return b; })) {
+        return;
+    }
+    g.sheet.assign(n, Vec3d{});
+    const PanelSet& b = g.body;
+    for (std::size_t f = 0; f < n; ++f) {
+        if (!piece_open[piece[f]]) {
+            continue;
+        }
+        const auto grad = pf::solid_angle_grad(pf::make_v3(b.centroid[f].x, b.centroid[f].y,
+                                                           b.centroid[f].z),
+                                               pf::make_v3(b.v0[f].x, b.v0[f].y, b.v0[f].z),
+                                               pf::make_v3(b.v1[f].x, b.v1[f].y, b.v1[f].z),
+                                               pf::make_v3(b.v2[f].x, b.v2[f].y, b.v2[f].z));
+        const double self = dot(b.normal[f], Vec3d{grad.x, grad.y, grad.z});
+        g.sheet[f] = b.normal[f] * (-2 * std::numbers::pi / self);
+        ++g.sheet_panels;
+    }
+}
+
+// A thin sheet sheds a wake from the edges the flow leaves it across: those whose outward direction
+// in the sheet's plane is within 80 degrees of the wake's (a swept trailing edge's is its sweep; a
+// circular wing's, the whole rear half but its ends). Its side edges (a wing's tips) run with the
+// flow, and its leading edges face upstream.
+void shed_sheet_wakes(const TriMesh& mesh, const std::vector<Vec3d>& pos,
+                      const std::vector<std::array<bool, 3>>& open, Geometry& g,
+                      std::vector<std::array<bool, 3>>& sheds) {
+    const Vec3d d = g.wake.direction;
+    for (std::uint32_t f = 0; f < mesh.num_faces(); ++f) {
+        if (!g.is_sheet(f)) {
+            continue;
+        }
+        for (std::uint32_t k = 0; k < 3; ++k) {
+            if (!open[f][k]) {
+                continue;
+            }
+            ++g.sharp_edges;  // a sheet's edge is as sharp as an edge can be
+            const std::uint32_t ia = mesh.faces[f][k], ib = mesh.faces[f][(k + 1) % 3];
+            const Vec3d out = cross(normalized(pos[ib] - pos[ia]), g.body.normal[f]);
+            if (dot(out, d) <= std::sin(10 * std::numbers::pi / 180)) {
+                continue;
+            }
+            // The face walks a -> b; the wake continues its surface, so it walks b -> a.
+            g.wake.a.push_back(pos[ib]);
+            g.wake.b.push_back(pos[ia]);
+            g.wake.upper.push_back(f);
+            g.wake.lower.push_back(kNone);
+            g.wake.edges.push_back({ia, ib});
+            sheds[f][k] = true;
+        }
+    }
+}
+
+// The sheets' Green-Gauss gradients (Geometry::sheet_grad_*); sheds marks trailing edges.
+void sheet_gradients(const TriMesh& mesh, const Neighbours& nb,
+                     const std::vector<std::array<bool, 3>>& sheds, Geometry& g) {
+    const PanelSet& b = g.body;
+    const std::size_t n = mesh.num_faces();
+    g.sheet_grad_offset.assign(n + 1, 0);
+    for (std::uint32_t f = 0; f < n; ++f) {
+        if (g.is_sheet(f)) {
+            const double inv_a = 1 / norm(b.area[f]);
+            const Vec3d v[3] = {b.v0[f], b.v1[f], b.v2[f]};
+            Vec3d own{};
+            for (std::uint32_t k = 0; k < 3; ++k) {
+                const Vec3d out = cross(v[(k + 1) % 3] - v[k], b.normal[f]) * inv_a;  // nu l / A
+                if (const std::uint32_t o = nb[f][k]; o != kNone) {
+                    own += out * 0.5;
+                    g.sheet_grad_index.push_back(o);
+                    g.sheet_grad_weight.push_back(out * 0.5);
+                } else if (sheds[f][k]) {
+                    own += out;
+                }
+            }
+            g.sheet_grad_index.push_back(f);
+            g.sheet_grad_weight.push_back(own);
+        }
+        g.sheet_grad_offset[f + 1] = static_cast<std::uint32_t>(g.sheet_grad_index.size());
+    }
+}
+
 }  // namespace
 
 void PanelSet::resize(std::size_t n) {
@@ -617,10 +776,19 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
         g.body.set(i, pos[f[0]], pos[f[1]], pos[f[2]]);
     });
 
-    const Neighbours nb = face_neighbours(mesh);
+    std::vector<std::array<bool, 3>> open;
+    const Neighbours nb = face_neighbours(mesh, &open);
     // Edges that stencils must not cross: trailing edges and sharp feature edges.
     Barriers barrier(mesh.num_faces(), {false, false, false});
     const double cos_feature = std::cos(feature_angle_deg * std::numbers::pi / 180);
+    std::vector<std::array<bool, 3>> sheds(mesh.num_faces(), {false, false, false});
+    if (options.sheets) {
+        find_sheets(mesh, nb, open, g);
+    } else {
+        for (const auto& f : open) {
+            g.hole_edges += static_cast<std::size_t>(std::ranges::count(f, true));
+        }
+    }
 
     if (wakes) {
         const Vec3d d = normalized(options.direction);
@@ -666,6 +834,9 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
                 }
             }
         }
+        if (g.sheet_panels > 0) {
+            shed_sheet_wakes(mesh, pos, open, g, sheds);
+        }
         if (options.attach) {
             attach_wakes(mesh, pos, nb, g, barrier);
         }
@@ -708,6 +879,9 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
         std::ranges::copy(chunk_weight[c],
                           g.grad_weight.begin() + static_cast<std::ptrdiff_t>(at));
     });
+    if (g.sheet_panels > 0) {
+        sheet_gradients(mesh, nb, sheds, g);
+    }
     return g;
 }
 

@@ -21,10 +21,14 @@ public:
 
     // y = A mu: at each collocation point (panel centroid, approached from inside), the solid-angle
     // sum of all body doublets, -2 pi mu_i for the panel itself, and the wake doublets
-    // mu[upper] - mu[lower].
+    // mu[upper] - mu[lower] (mu[upper] for a thin sheet's, which has no lower panel). A thin
+    // sheet's row (Geometry::sheet[i] = q, nonzero) takes the derivative along q of every term
+    // instead: the normal velocity there, a panel's own included.
     virtual void apply(const double* mu, double* y, int k) = 0;
 
-    // b = S sigma: the source-potential sum at each collocation point.
+    // b = S sigma: the source-potential sum at each collocation point, or its derivative along q in
+    // a thin sheet's row. sigma must be zero on sheets (the solver's is): a sheet's own source
+    // jumps across it, so its term in its own row is not defined.
     virtual void source(const double* sigma, double* b, int k) = 0;
 
     // Gradient of the perturbation potential (times 4 pi) at m field points, for one solution.

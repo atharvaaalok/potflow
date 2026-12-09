@@ -8,6 +8,14 @@
 
 namespace potflow::detail {
 
+// No panel: the lower side of a thin sheet's trailing edge.
+inline constexpr std::uint32_t kNoPanel = 0xffffffffu;
+
+// An open piece of mesh is a thin sheet if the loops of its open edges span at least this fraction
+// of its area (the sum of the loops' vector areas' magnitudes): about 1 for a plate or a sail, 0.5
+// for a hemispherical shell, 0.2 for an open box, under 0.01 for a closed body with a gap.
+inline constexpr double kSheetOpening = 0.1;
+
 // Flat triangles in a frame centred on the body (coordinates stay small, which keeps float kernels
 // accurate). Structure of arrays, as the backends copy it.
 struct PanelSet {
@@ -25,9 +33,9 @@ struct PanelSet {
 // Wakes shed from trailing edges: one semi-infinite strip per trailing edge, from edge a -> b
 // streaming to infinity along `direction`, with (a, b, infinity) counter-clockwise about the strip's
 // normal, which points to the `upper` panel's side. Each strip carries the Kutta condition: its
-// doublet strength is mu[upper] - mu[lower] of the two body panels meeting at its edge. Strips past
-// the trailing edges' (edges.size() of them) join wakes to bodies, with their trailing edge's
-// strength.
+// doublet strength is mu[upper] - mu[lower] of the two body panels meeting at its edge, or
+// mu[upper] where a thin sheet ends (lower is kNoPanel). Strips past the trailing edges'
+// (edges.size() of them) join wakes to bodies, with their trailing edge's strength.
 struct Wake {
     Vec3d direction{1, 0, 0};
     std::vector<Vec3d> a, b;
@@ -41,6 +49,7 @@ struct WakeOptions {
     Vec3d direction{1, 0, 0};    // unit vector the wake streams along
     double min_angle_deg = 135;  // trailing edge: angle between the two face normals at least this
     bool attach = true;          // join wakes to the bodies their trailing edges end on
+    bool sheets = true;          // open pieces of the mesh are thin sheets (see Geometry::sheet)
 };
 
 struct Geometry {
@@ -51,10 +60,32 @@ struct Geometry {
     // Convex edges sharp enough to shed a wake for some freestream direction.
     std::size_t sharp_edges = 0;
 
+    // Thin sheets: the panels of open pieces of the mesh (pieces with edges only one face uses)
+    // whose openings span at least kSheetOpening of their area; pieces less open are closed bodies
+    // with holes, such as CAD gaps (hole_edges counts their open edges). Sheets are surfaces of
+    // zero thickness with flow on both sides, a doublet layer whose strength is the jump in
+    // potential across it, and their condition is zero normal velocity (Neumann) rather than zero
+    // potential inside (Dirichlet). sheet[i] is panel i's unit normal times the scale that makes
+    // its row's diagonal -2 pi, as a Dirichlet row's is; zero on closed bodies.
+    std::vector<Vec3d> sheet;
+    std::size_t sheet_panels = 0;
+    std::size_t hole_edges = 0;
+    [[nodiscard]] bool is_sheet(std::size_t i) const {
+        return !sheet.empty() && dot(sheet[i], sheet[i]) > 0;
+    }
+
     // Least-squares surface-gradient stencils, CSR: gradient of a panel field f at panel p is
     // sum_k weight[k] * (f[index[k]] - f[p]) for k in [offset[p], offset[p + 1]).
     std::vector<std::uint32_t> grad_offset, grad_index;
     std::vector<Vec3d> grad_weight;
+
+    // On thin sheets the gradient of the jump mu is sum_k weight[k] * mu[index[k]] for k in
+    // [offset[p], offset[p + 1]) instead (empty rows elsewhere): Green-Gauss over the panel's
+    // edges, with mu on an edge the mean of its two panels', the panel's own on a trailing edge
+    // (the wake continues it) and zero on the sheet's other edges, where the jump ends. Summed
+    // over a sheet these telescope to its trailing edges' circulation, as Kutta-Joukowski's lift.
+    std::vector<std::uint32_t> sheet_grad_offset, sheet_grad_index;
+    std::vector<Vec3d> sheet_grad_weight;
 };
 
 // Builds panels from a repaired mesh, finds trailing edges and sheds wakes along the wake direction,

@@ -23,6 +23,24 @@ public:
             const pf::V3<double> p = v(b.centroid[i]);
             double* arow = &a_[i * n_];
             double* srow = &s_[i * n_];
+            const Wake& w = g.wake;
+            if (g.is_sheet(i)) {
+                // Neumann: the scaled normal velocity, the panel's own ring included.
+                const pf::V3<double> q = v(g.sheet[i]);
+                for (std::size_t j = 0; j < n_; ++j) {
+                    const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
+                                                      v(b.normal[j]), v(b.area[j]));
+                    arow[j] = pf::dot(q, pf::solid_angle_grad(p, v(b.v0[j]), v(b.v1[j]),
+                                                              v(b.v2[j])));
+                    srow[j] = pf::dot(q, k.source_grad);
+                }
+                for (std::size_t j = 0; j < w.count(); ++j) {
+                    add_strip(arow, w, j,
+                              pf::dot(q, pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]),
+                                                                    v(w.direction))));
+                }
+                return;
+            }
             for (std::size_t j = 0; j < n_; ++j) {
                 const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
                                                   v(b.normal[j]), v(b.area[j]));
@@ -30,11 +48,9 @@ public:
                 srow[j] = k.source;
             }
             arow[i] = -2 * std::numbers::pi;  // the panel itself, seen from inside
-            const Wake& w = g.wake;
             for (std::size_t j = 0; j < w.count(); ++j) {
-                const double om = pf::solid_angle_strip(p, v(w.a[j]), v(w.b[j]), v(w.direction));
-                arow[w.upper[j]] += om;
-                arow[w.lower[j]] -= om;
+                add_strip(arow, w, j,
+                          pf::solid_angle_strip(p, v(w.a[j]), v(w.b[j]), v(w.direction)));
             }
         });
     }
@@ -58,7 +74,7 @@ public:
                 sum = sum + go * mu[j] - k.source_grad * sigma[j];
             }
             for (std::size_t j = 0; j < w.count(); ++j) {
-                const double mw = mu[w.upper[j]] - mu[w.lower[j]];
+                const double mw = mu[w.upper[j]] - (w.lower[j] != kNoPanel ? mu[w.lower[j]] : 0.0);
                 sum = sum + pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]), v(w.direction)) * mw;
             }
             grad[i] = v(sum);
@@ -66,6 +82,14 @@ public:
     }
 
 private:
+    // Adds strip j's influence on a row to its panels' columns.
+    static void add_strip(double* row, const Wake& w, std::size_t j, double influence) {
+        row[w.upper[j]] += influence;
+        if (w.lower[j] != kNoPanel) {
+            row[w.lower[j]] -= influence;
+        }
+    }
+
     void gemv(const std::vector<double>& m, const double* x, double* y, int k) const {
         parallel_for(n_, [&](std::size_t i) {
             const double* row = &m[i * n_];

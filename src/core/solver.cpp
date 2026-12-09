@@ -42,11 +42,16 @@ struct Solver::Impl {
         detail::WakeOptions w;
         w.direction = dir;
         w.min_angle_deg = options.trailing_edge_angle;
+        w.sheets = options.thin_sheets;
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
         detail::BackendOptions bo;
         bo.far_field_ratio = options.far_field;
         bo.tree_theta = options.tree_theta;
         backend.reset();
+        // Thin sheets' rows are on the reference backend only, so far.
+        if (geo.sheet_panels > 0 && options.backend != Backend::Reference) {
+            throw std::runtime_error("potflow: thin sheets need the reference backend so far");
+        }
         switch (options.backend) {
         case Backend::Reference:
             backend = detail::make_reference_backend(geo);
@@ -77,7 +82,7 @@ struct Solver::Impl {
         case Backend::Auto:
             // Below a few thousand panels launch latency outweighs a GPU's throughput (M4 Max:
             // even at 5k panels, 2.5-4.5x faster at 13k-33k).
-            if (geo.body.count() >= kGpuMinPanels) {
+            if (geo.body.count() >= kGpuMinPanels && geo.sheet_panels == 0) {
 #if defined(POTFLOW_HAVE_CUDA)
                 backend = detail::make_cuda_backend(geo, bo);
 #endif
@@ -103,7 +108,9 @@ struct Solver::Impl {
         const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
         radius = options.preconditioner_radius.value_or(gpu ? 1.0 : 2.0);
         preconditioner.reset();
-        needs_preconditioner = geo.wake.count() > 0;
+        // Wakes couple surfaces strongly, and a sheet's condition (its normal velocity) is less
+        // well conditioned than a closed body's.
+        needs_preconditioner = geo.wake.count() > 0 || geo.sheet_panels > 0;
         built = true;
         wake_dir = dir;
     }
@@ -128,6 +135,16 @@ struct Solver::Impl {
     // Onset flow seen by the body at a body-frame point: V - w x (r - r_ref).
     static Vec3d onset(const Conditions& c, const Vec3d& r_local, const Vec3d& ref_local) {
         return c.velocity - cross(c.rotation, r_local - ref_local);
+    }
+
+    // sigma (n) <- the source strengths for a condition: minus the onset flow's normal component
+    // on closed bodies; none on thin sheets.
+    void sources(const Conditions& c, double* sigma) const {
+        const detail::PanelSet& b = geo.body;
+        const Vec3d ref = c.reference_point - geo.origin;
+        for (std::size_t i = 0; i < b.count(); ++i) {
+            sigma[i] = geo.is_sheet(i) ? 0.0 : -dot(b.normal[i], onset(c, b.centroid[i], ref));
+        }
     }
 
     // Smooth closed bodies converge in a handful of iterations without preconditioning, faster than
@@ -167,12 +184,20 @@ struct Solver::Impl {
         std::vector<double> sigma(n * conds.size()), rhs(n * conds.size()),
             mu(n * conds.size(), 0.0);
         for (std::size_t c = 0; c < conds.size(); ++c) {
-            const Vec3d ref = conds[c].reference_point - geo.origin;
-            for (std::size_t i = 0; i < n; ++i) {
-                sigma[c * n + i] = -dot(b.normal[i], onset(conds[c], b.centroid[i], ref));
-            }
+            sources(conds[c], sigma.data() + c * n);
         }
         backend->source(sigma.data(), rhs.data(), k);
+        // A sheet's row: its (scaled) normal velocity from the panels equals minus the onset
+        // flow's, times 4 pi as the operators are.
+        for (std::size_t c = 0; c < conds.size() && geo.sheet_panels > 0; ++c) {
+            const Vec3d ref = conds[c].reference_point - geo.origin;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (geo.is_sheet(i)) {
+                    rhs[c * n + i] -=
+                        4 * std::numbers::pi * dot(geo.sheet[i], onset(conds[c], b.centroid[i], ref));
+                }
+            }
+        }
         detail::GmresOptions go;
         go.tolerance = options.tolerance;
         go.max_iterations = options.max_iterations;
@@ -209,20 +234,63 @@ struct Solver::Impl {
         r.residual = stats.residual;
         r.cp.resize(n);
         r.velocity.resize(n);
+        const bool sheets = geo.sheet_panels > 0;
+        if (sheets) {
+            r.cp_back.resize(n);
+            r.velocity_back.resize(n);
+        }
         const double v2 = dot(c.velocity, c.velocity);
         const double inv_v2 = v2 > 0 ? 1.0 / v2 : 1.0;
         r.dynamic_pressure = 0.5 * c.density * v2;
         const Vec3d ref = c.reference_point - geo.origin;
+        // On a sheet the potential jumps by mu, so the tangential velocity by its gradient: each
+        // side's is the mean of the two, the flow's at the sheet, plus or minus half of that.
+        std::vector<Vec3d> mean(sheets ? n : 0);
+        if (sheets) {
+            std::vector<Vec3d> at;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (geo.is_sheet(i)) {
+                    at.push_back(b.centroid[i]);
+                }
+            }
+            std::vector<Vec3d> grad(at.size());
+            std::vector<double> sigma(n);
+            sources(c, sigma.data());
+            backend->velocity(at.data(), at.size(), mu.data(), sigma.data(), grad.data());
+            for (std::size_t i = 0, q = 0; i < n; ++i) {
+                if (geo.is_sheet(i)) {
+                    mean[i] = onset(c, b.centroid[i], ref) + grad[q++] * kInv4Pi;
+                }
+            }
+        }
         for (std::size_t i = 0; i < n; ++i) {
             Vec3d g{};
             for (std::uint32_t k = geo.grad_offset[i]; k < geo.grad_offset[i + 1]; ++k) {
                 g += geo.grad_weight[k] * (mu[geo.grad_index[k]] - mu[i]);
             }
-            const Vec3d on = onset(c, b.centroid[i], ref);
-            const Vec3d vel = on - b.normal[i] * dot(on, b.normal[i]) + g;
-            r.velocity[i] = vel;
-            r.cp[i] = 1.0 - dot(vel, vel) * inv_v2;
-            const Vec3d f = b.area[i] * (-r.cp[i] * r.dynamic_pressure);
+            Vec3d f;
+            if (geo.is_sheet(i)) {
+                g = {};
+                for (std::uint32_t k = geo.sheet_grad_offset[i]; k < geo.sheet_grad_offset[i + 1];
+                     ++k) {
+                    g += geo.sheet_grad_weight[k] * mu[geo.sheet_grad_index[k]];
+                }
+                const Vec3d tangential = mean[i] - b.normal[i] * dot(mean[i], b.normal[i]);
+                r.velocity[i] = tangential + g * 0.5;
+                r.velocity_back[i] = tangential - g * 0.5;
+                r.cp[i] = 1.0 - dot(r.velocity[i], r.velocity[i]) * inv_v2;
+                r.cp_back[i] = 1.0 - dot(r.velocity_back[i], r.velocity_back[i]) * inv_v2;
+                f = b.area[i] * ((r.cp_back[i] - r.cp[i]) * r.dynamic_pressure);
+            } else {
+                const Vec3d on = onset(c, b.centroid[i], ref);
+                r.velocity[i] = on - b.normal[i] * dot(on, b.normal[i]) + g;
+                r.cp[i] = 1.0 - dot(r.velocity[i], r.velocity[i]) * inv_v2;
+                f = b.area[i] * (-r.cp[i] * r.dynamic_pressure);
+                if (sheets) {
+                    r.velocity_back[i] = r.velocity[i];
+                    r.cp_back[i] = r.cp[i];
+                }
+            }
             r.force += f;
             r.moment += cross(b.centroid[i] - ref, f);
         }
@@ -333,9 +401,7 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
     }
     const Vec3d ref = c.reference_point - g.origin;
     std::vector<double> sigma(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        sigma[i] = -dot(g.body.normal[i], Impl::onset(c, g.body.centroid[i], ref));
-    }
+    impl_->sources(c, sigma.data());
     std::vector<Vec3d> local(points.size()), grad(points.size());
     for (std::size_t i = 0; i < points.size(); ++i) {
         local[i] = points[i] - g.origin;
@@ -357,6 +423,8 @@ Stats Solver::stats() const {
     if (impl_->built) {
         s.wake_strips = impl_->geo.wake.count();
         s.trailing_edges = impl_->geo.wake.edges.size();
+        s.sheet_panels = impl_->geo.sheet_panels;
+        s.hole_edges = impl_->geo.hole_edges;
         s.backend = impl_->backend->name();
     }
     return s;
