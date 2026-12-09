@@ -59,6 +59,14 @@ its critical Mach number): results report the share of the surface where it does
 (`supersonic_fraction`), and the command line and MCP tools warn above 0.1%. With `wake_direction`
 set, the body is stretched along it for every freestream, so sweeps share one solve, approximately.
 
+Symmetry planes (`symmetry_planes`, up to three at right angles) take half a model, or a quarter or
+an eighth, as the whole: the solver mirrors the mesh across them and solves the whole, so the half
+costs what the whole does but is half the mesh to make. A building or a car on the ground takes the
+ground as a plane, with or without floor faces on it (faces lying on a plane are dropped), and a
+wing set at its incidence above one is in ground effect. The flow must be symmetric about every
+plane, the freestream along it and any rotation about its normal; the solver refuses anything else.
+Results cover the faces given, and so do forces: take the half's reference area for a half model.
+
 [`examples/gallery`](examples/gallery) solves seven cases, from a sphere to an aircraft and a city
 block, draws them with PyVista and Matplotlib, and shows how to open the results in ParaView.
 
@@ -87,6 +95,8 @@ potflow info wing.stl                                    # size, repairs, holes,
 potflow solve wing.stl --speed 30 --alpha 4 --area 6 --out wing.vtp
 potflow sweep wing.stl --alpha -4 0 4 8 --area 6         # a lift curve
 potflow solve wing.stl --speed 200 --mach 0.6 --alpha 2 --area 6   # subsonic compressible
+potflow solve half_wing.stl --symmetry y=0 --alpha 4 --area 3       # half a wing, mirrored
+potflow solve building.stl --symmetry z=0 --velocity 10 4 0         # on the ground
 ```
 
 ## AI assistants (MCP)
