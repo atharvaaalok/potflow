@@ -21,6 +21,12 @@ python render.py                       # the pictures, output/<case>/*.png
 | `box` | 19,830 | Cp; pressure and streamlines in the centre plane |
 | `table` | 36,914 | Cp; flow over and under the top |
 
+`cad_export.py` exports the aircraft as a CAD program would write its STL (OpenCASCADE's
+tessellation of the same solid, at standard and fine settings), solves both and draws the coarser
+beside gmsh's mesh: CL 0.25 and -3.4 against 0.55, with 24% and 11% of the surface in oversized
+panels, which `potflow` warns of above 5%. It needs `pip install cadquery-ocp` and `run.py aircraft`
+first, and writes `output/aircraft_cad/`.
+
 ## What each case writes
 
 `output/<case>/`:
