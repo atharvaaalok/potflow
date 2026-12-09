@@ -75,11 +75,12 @@ if(NOT APPLE AND NOT WIN32 AND NOT POTFLOW_CUDA STREQUAL "OFF")
         set(cuda_ptx ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_kernels.ptx)
         set(cuda_inc ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_ptx.inc)
         file(GLOB kernel_headers ${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.hpp)
+        separate_arguments(nvcc_flags UNIX_COMMAND "${POTFLOW_NVCC_FLAGS}")
         # compute_75 (Turing) PTX runs on every GPU CUDA still supports; the driver's compiler
         # tunes it for the GPU at hand.
         add_custom_command(OUTPUT ${cuda_ptx}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
-            COMMAND ${POTFLOW_NVCC} -ptx -std=c++17 -O3 -arch=compute_75
+            COMMAND ${POTFLOW_NVCC} -ptx -std=c++17 -O3 -arch=compute_75 ${nvcc_flags}
                     -I${CMAKE_CURRENT_SOURCE_DIR} ${cuda_kernels} -o ${cuda_ptx}
             DEPENDS ${cuda_kernels} ${kernel_headers}
             COMMENT "Compiling the CUDA kernels to PTX"

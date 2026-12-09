@@ -20,6 +20,7 @@ endif()
 # NVIDIA driver if there is one, so the build runs everywhere. AUTO builds it when nvcc is found.
 set(POTFLOW_CUDA AUTO CACHE STRING "Build the CUDA (NVIDIA GPU) backend: ON, OFF or AUTO")
 set_property(CACHE POTFLOW_CUDA PROPERTY STRINGS AUTO ON OFF)
+set(POTFLOW_NVCC_FLAGS "" CACHE STRING "Extra nvcc flags, e.g. -ccbin=/usr/bin/g++")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
