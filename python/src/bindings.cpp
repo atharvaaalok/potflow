@@ -299,8 +299,9 @@ NB_MODULE(_core, m) {
             "__init__",
             [](Solver* s, TriMesh mesh, const std::string& backend, bool wakes,
                double trailing_edge_angle, std::optional<Vec3d> wake_direction,
-               double feature_angle, double far_field, std::optional<double> preconditioner_radius,
-               double tolerance, int max_iterations, bool repair_mesh) {
+               double feature_angle, double far_field, std::optional<double> tree_theta,
+               std::optional<double> preconditioner_radius, double tolerance, int max_iterations,
+               bool repair_mesh) {
                 SolverOptions o;
                 o.backend = parse_backend(backend);
                 o.wakes = wakes;
@@ -308,6 +309,7 @@ NB_MODULE(_core, m) {
                 o.wake_direction = wake_direction;
                 o.feature_angle = feature_angle;
                 o.far_field = far_field;
+                o.tree_theta = tree_theta;
                 o.preconditioner_radius = preconditioner_radius;
                 o.tolerance = tolerance;
                 o.max_iterations = max_iterations;
@@ -317,7 +319,8 @@ NB_MODULE(_core, m) {
             },
             "mesh"_a, nb::kw_only(), "backend"_a = "auto", "wakes"_a = true,
             "trailing_edge_angle"_a = 135.0, "wake_direction"_a = nb::none(),
-            "feature_angle"_a = 50.0, "far_field"_a = 10.0, "preconditioner_radius"_a = nb::none(),
+            "feature_angle"_a = 50.0, "far_field"_a = 10.0, "tree_theta"_a = nb::none(),
+            "preconditioner_radius"_a = nb::none(),
             "tolerance"_a = 1e-6, "max_iterations"_a = 500, "repair"_a = true)
         .def(
             "solve",

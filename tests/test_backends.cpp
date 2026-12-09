@@ -156,6 +156,26 @@ TEST_CASE("cuda backend matches the reference operators") {
 }
 #endif
 
+TEST_CASE("the treecode solves like the dense sums") {
+    const TriMesh mesh = shapes::naca_wing("0012", 1, 6, 48, 64);
+    Conditions c;
+    c.velocity = {std::cos(0.07), 0, std::sin(0.07)};
+    SolverOptions o;
+    o.backend = potflow::Backend::Cpu;
+    o.tree_theta = 0;
+    const Result dense = Solver(mesh, o).solve(c);
+    o.tree_theta = 0.4;
+    Solver tree(mesh, o);
+    const Result r = tree.solve(c);
+    CHECK(tree.stats().backend.ends_with("-tree"));
+    double sq = 0;
+    for (std::size_t i = 0; i < r.cp.size(); ++i) {
+        sq += (r.cp[i] - dense.cp[i]) * (r.cp[i] - dense.cp[i]);
+    }
+    CHECK(std::sqrt(sq / static_cast<double>(r.cp.size())) < 5e-3);
+    CHECK(std::abs(r.force.z - dense.force.z) < 2e-3 * std::abs(dense.force.z));
+}
+
 TEST_CASE("cpu backend solves like the reference") {
     SolverOptions ro;
     ro.backend = potflow::Backend::Reference;
