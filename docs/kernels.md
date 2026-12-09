@@ -106,6 +106,38 @@ On a NACA 0012 wing of 128,636 panels, against exact integrals for every pair, t
 is within 2.8e-4 (direct sums with point forms from 10 radii: 1.0e-3) and Cp within 7.4e-4 RMS
 (9.2e-4) away from the tips and trailing edge. Order 5 gains little.
 
+## Thin sheets
+
+A thin sheet's panel has flow on both sides, so its condition is zero normal velocity at its
+centroid (Neumann) rather than zero potential inside (Dirichlet). Its row takes the derivative of
+every kernel along q = n (-2 pi / (n . grad Omega_ii)), the normal scaled so that the diagonal is
+-2 pi, as a Dirichlet row's is: the vortex rings' velocities, finite at a panel's own centroid, and
+the strips' (the Doublet velocity and Wake strips sections above). A sheet's wake strip carries the
+sheet's own strength, as it has no lower panel. Sheets carry no sources; the onset flow's normal
+velocity goes into the right-hand side. In the far field,
+
+    q.grad (A n . r / |r|^3) = (q . A n - 3 (A n . r)(q . r) / |r|^2) / |r|^3
+    q.grad (A / |r|)         = -A (q . r) / |r|^3
+
+and the treecode's coefficients become q . grad_r of the expansion,
+b_k = -sum_i q_i (k_i + 1) a_(k + e_i), from the a_k of one order more (`taylor_derivative`, from
+the same generator). Each approximation loses an order by the derivative, and the sheet's operator
+(hypersingular, as the vortex lattice's is) magnifies the smooth errors that lift is made of: on a
+20,480-panel flat plate, point forms from 10 radii cost 0.22% of the lift slope and the treecode at
+theta 0.4 0.54%. Sheets' targets therefore take exact kernels out to twice the far-field radius and
+clusters 0.6 times as small (`kSheetFar2`, `kSheetTheta` in `src/backends/panel_data.hpp`): 0.02%
+and 0.05%. Closed bodies' rows are unchanged; on the CPUs a SIMD batch with both kinds of targets
+evaluates both.
+
+The pressures on the two sides follow from the jump mu: the tangential velocity there is the mean of
+the two sides' (the velocity of all the singularities at the centroid, plus the onset flow) plus or
+minus half the surface gradient of mu. That gradient is Green-Gauss over the panel's edges, with mu
+on an edge the mean of its two panels' inside the sheet, the panel's own on a shedding edge (the
+wake continues it) and zero on the other open edges (leading edges and tips, where the jump
+vanishes). Constant-strength panels with centroid collocation are the vortex lattice shifted by a
+quarter panel: exact for the 2D flat plate's lift on any spacing, and first order in panel size
+in 3D, where the tips and leading edges are singular.
+
 ## Accumulation
 
 Float kernels sum tiles of 256 source panels in float, then add each tile into double (CPU) or a

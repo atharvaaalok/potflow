@@ -20,6 +20,18 @@ panel method (Morino's formulation: constant source and doublet triangles, the b
 the panels). Lifting bodies shed semi-infinite wakes from their sharp trailing edges, found
 automatically, with the Kutta condition built in.
 
+Open surfaces are thin sheets: plates, sails, membranes, a wing modelled as its camber surface.
+They have zero thickness and flow on both sides. Each face has a pressure on each side
+(`cp` on the side its normal points to, `cp_back` on the other), and the edges the flow leaves
+across shed wakes. A sheet's force is the pressure jump across it. With no leading-edge suction in
+that, a sheet's drag is not its induced drag (lift and pressures are right). A flat plate of aspect
+ratio 6 has a lift slope of 4.15 per radian at 720 panels and finer; a circular wing converges to
+Kinner's 1.79 at first order on an even mesh (1.83 at 25k panels). Panels clustered toward the
+leading edges, as `shapes.plate` makes them, converge faster. An open piece counts as a sheet when
+its openings span a tenth of its area or more; less open pieces (a body with a CAD gap) are solved
+as closed bodies, with a warning. `thin_sheets=False` treats every open piece that way. Where a
+sheet meets a body it is not joined to it.
+
 Trust it for lift, induced effects, moments and pressures where the flow stays attached: wings,
 propeller-free drones, streamlined bodies, windward faces. It has no viscosity, so it predicts no
 friction drag and no separation: drag on bluff bodies (cars, buildings, tables) is not meaningful.
@@ -54,7 +66,7 @@ Everything prints JSON. Axes are the mesh's: at zero angles the freestream blows
 tilts it toward +z and beta toward +y.
 
 ```sh
-potflow info wing.stl                                    # size, repairs, holes, trailing edges
+potflow info wing.stl                                    # size, repairs, holes, sheets, wakes
 potflow solve wing.stl --speed 30 --alpha 4 --area 6 --out wing.vtp
 potflow sweep wing.stl --alpha -4 0 4 8 --area 6         # a lift curve
 ```
@@ -128,8 +140,11 @@ edge. The far-field approximation (10 panel radii by default) changes sphere Cp 
 The treecode costs no accuracy against these: on the wing above at 128,636 panels, against exact
 integrals for every pair, the lift coefficient is within 2.8e-4 with the treecode and 1.0e-3 with
 direct sums, and Cp within 7.4e-4 and 9.2e-4 RMS away from the tips and trailing edge.
-`tree_theta=0` turns the treecode off. The kernels, their float forms and the expansions are
-described in [`docs/kernels.md`](docs/kernels.md).
+`tree_theta=0` turns the treecode off. A thin sheet's condition takes the kernels' derivatives,
+whose approximations are less accurate, and its operator amplifies smooth errors such as lift's,
+so sheets get exact kernels out to twice the far-field radius and a treecode 0.6 times as coarse:
+a 20,480-panel plate's lift slope is then within 0.05% of exact integrals (0.5% without). The
+kernels, their float forms and the expansions are described in [`docs/kernels.md`](docs/kernels.md).
 
 ## C++
 
