@@ -33,8 +33,11 @@ pip install ./potflow            # or: uv pip install ./potflow
 pip install "./potflow[mcp]"     # with the MCP server
 ```
 
-On Linux the NVIDIA backend is built when `nvcc` is found (or `CUDA_PATH` points at a CUDA
-toolkit); it needs only the NVIDIA driver at run time.
+Wheels (`pipx run cibuildwheel`, or the `Wheels` workflow) cover Linux x86_64 and aarch64 and macOS,
+CPython 3.9 and later. The Linux x86_64 wheels include the NVIDIA backend, which needs only the
+driver (version 520 or later): machine code for Turing to Hopper GPUs, and PTX for the others. From
+source on Linux the NVIDIA backend is built when `nvcc` is found (or `CUDA_PATH` points at a CUDA
+toolkit).
 
 ## Command line
 
@@ -74,13 +77,13 @@ backend, preconditioner) and a repeated one on the same mesh. A NACA 0012 wing o
 
 | Case | Panels | Iterations | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 3 | 11 / 8 | 5 / 2 | 9 / 5 | 7 / 1 |
-| Sphere | 20,480 | 3 | 35 / 24 | 16 / 4 | 36 / 16 | 25 / 5 |
-| Sphere | 81,920 | 3 | 148 / 99 | 67 / 16 | 169 / 68 | 137 / 10 |
-| Wing | 12,476 | 24 | 103 / 91 | 45 / 27 | 98 / 76 | 55 / 27 |
-| Wing | 37,244 | 28 | 449 / 434 | 134 / 95 | 364 / 294 | 159 / 56 |
-| Wing | 128,636 | 32 | 2,341 / 2,194 | 356 / 263 | 1,563 / 1,326 | 620 / 269 |
-| Wing | 328,700 | 36 | 7,194 / 6,859 | 1,010 / 655 | 4,527 / 3,814 | 1,884 / 783 |
+| Sphere | 5,120 | 3 | 11 / 8 | 5 / 3 | 9 / 5 | 5 / 1 |
+| Sphere | 20,480 | 3 | 35 / 24 | 12 / 6 | 36 / 16 | 16 / 5 |
+| Sphere | 81,920 | 3 | 148 / 99 | 32 / 13 | 169 / 68 | 77 / 10 |
+| Wing | 12,476 | 24 | 103 / 91 | 32 / 22 | 98 / 76 | 50 / 27 |
+| Wing | 37,244 | 28 | 449 / 434 | 93 / 72 | 364 / 294 | 141 / 56 |
+| Wing | 128,636 | 32 | 2,341 / 2,194 | 306 / 236 | 1,563 / 1,326 | 550 / 270 |
+| Wing | 328,700 | 36 | 7,194 / 6,859 | 856 / 645 | 4,527 / 3,814 | 1,666 / 789 |
 
 The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
 c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs do the setup, the
