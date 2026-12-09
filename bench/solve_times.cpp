@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
         {"wing 0012", shapes::naca_wing("0012", 1, 6, 48, 64), wing_v},
         {"wing 0012", shapes::naca_wing("0012", 1, 6, 96, 96), wing_v},
         {"wing 0012", shapes::naca_wing("0012", 1, 6, 160, 200), wing_v},
+        {"wing 0012", shapes::naca_wing("0012", 1, 6, 256, 320), wing_v},
     };
     for (const Case& c : cases) {
         if (c.mesh.num_faces() > max_panels) {

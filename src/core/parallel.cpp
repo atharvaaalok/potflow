@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <mutex>
@@ -10,12 +11,42 @@
 
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace potflow::detail {
 namespace {
 
 thread_local bool t_in_parallel = false;
+
+void cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+// Spins until done() for up to about kSpin, checking the clock every few hundred tries; returns
+// whether done() came true. Parallel regions often follow one another within microseconds (the
+// solver's vector operations), where waking threads through the kernel would cost more than the
+// region itself.
+template <class Done>
+bool spin_until(Done done) {
+    constexpr auto kSpin = std::chrono::microseconds(100);
+    const auto stop = std::chrono::steady_clock::now() + kSpin;
+    for (;;) {
+        for (int i = 0; i < 256; ++i) {
+            if (done()) {
+                return true;
+            }
+            cpu_relax();
+        }
+        if (std::chrono::steady_clock::now() > stop) {
+            return done();
+        }
+    }
+}
 
 class Pool {
 public:
@@ -32,20 +63,19 @@ public:
     void run(std::size_t n, std::size_t grain, void (*body)(void*, std::size_t, std::size_t),
              void* context) {
         std::unique_lock lock(run_mutex_);  // one parallel region at a time
-        {
-            std::lock_guard g(mutex_);
-            body_ = body;
-            context_ = context;
-            n_ = n;
-            grain_ = std::max<std::size_t>(1, grain);
-            next_.store(0, std::memory_order_relaxed);
-            pending_ = static_cast<int>(workers_.size());
-            ++generation_;
-        }
-        wake_.notify_all();
+        body_ = body;
+        context_ = context;
+        n_ = n;
+        grain_ = std::max<std::size_t>(1, grain);
+        next_.store(0, std::memory_order_relaxed);
+        pending_.store(static_cast<int>(workers_.size()), std::memory_order_relaxed);
+        publish();
         work();
-        std::unique_lock g(mutex_);
-        done_.wait(g, [&] { return pending_ == 0; });
+        const auto finished = [&] { return pending_.load(std::memory_order_acquire) == 0; };
+        if (!spin_until(finished)) {
+            std::unique_lock g(mutex_);
+            done_.wait(g, finished);
+        }
     }
 
 private:
@@ -57,16 +87,22 @@ private:
     }
 
     void stop() {
-        {
-            std::lock_guard g(mutex_);
-            quit_ = true;
-            ++generation_;
-        }
-        wake_.notify_all();
+        quit_ = true;
+        publish();
         for (auto& t : workers_) {
             t.join();
         }
         workers_.clear();
+    }
+
+    // Starts the next generation: spinning workers see it at once, sleeping ones are woken. The
+    // mutex orders the change before any worker's check-and-sleep.
+    void publish() {
+        {
+            std::lock_guard g(mutex_);
+            generation_.fetch_add(1, std::memory_order_release);
+        }
+        wake_.notify_all();
     }
 
     void work() {
@@ -88,17 +124,20 @@ private:
 #endif
         std::uint64_t seen = 0;
         for (;;) {
-            {
+            const auto changed = [&] {
+                return generation_.load(std::memory_order_acquire) != seen;
+            };
+            if (!spin_until(changed)) {
                 std::unique_lock g(mutex_);
-                wake_.wait(g, [&] { return generation_ != seen; });
-                seen = generation_;
-                if (quit_) {
-                    return;
-                }
+                wake_.wait(g, changed);
+            }
+            seen = generation_.load(std::memory_order_acquire);
+            if (quit_) {
+                return;
             }
             work();
-            std::lock_guard g(mutex_);
-            if (--pending_ == 0) {
+            if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard g(mutex_);
                 done_.notify_one();
             }
         }
@@ -107,9 +146,9 @@ private:
     std::vector<std::thread> workers_;
     std::mutex run_mutex_, mutex_;
     std::condition_variable wake_, done_;
-    std::uint64_t generation_ = 0;
-    bool quit_ = false;
-    int pending_ = 0;
+    std::atomic<std::uint64_t> generation_{0};
+    std::atomic<bool> quit_{false};
+    std::atomic<int> pending_{0};
     void (*body_)(void*, std::size_t, std::size_t) = nullptr;
     void* context_ = nullptr;
     std::size_t n_ = 0, grain_ = 1;
@@ -123,6 +162,17 @@ int default_threads() {
             return n;
         }
     }
+#if defined(__APPLE__)
+    // Performance cores only: efficiency cores take chunks they finish last, and the regions wait
+    // for them (M4 Max, 129k-panel wing: a Metal solve's host work 1.6 times as fast on 12 threads
+    // as on 16).
+    int performance = 0;
+    std::size_t size = sizeof(performance);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &performance, &size, nullptr, 0) == 0 &&
+        performance > 0) {
+        return performance;
+    }
+#endif
     return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 }
 
