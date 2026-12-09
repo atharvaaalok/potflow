@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -29,13 +30,19 @@ struct Params {
 };
 
 // The device and compiled pipelines, made once per process: compiling takes a few hundred ms.
-struct Device {
-    id<MTLDevice> device = nil;
-    id<MTLCommandQueue> queue = nil;
+// The operator pipelines for each right-hand side count k.
+struct Pipelines {
     id<MTLComputePipelineState> apply[kMaxK + 1] = {};
     id<MTLComputePipelineState> source[kMaxK + 1] = {};
     id<MTLComputePipelineState> apply_tree[kMaxK + 1] = {};
     id<MTLComputePipelineState> source_tree[kMaxK + 1] = {};
+};
+
+struct Device {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLLibrary> lib = nil;
+    Pipelines plain;
     id<MTLComputePipelineState> leaf_moments = nil, shift_moments = nil;
     id<MTLComputePipelineState> velocity = nil;
     std::string error;
@@ -60,27 +67,50 @@ struct Device {
 #pragma clang diagnostic pop
             }
             NSError* err = nil;
-            id<MTLLibrary> lib = [device newLibraryWithSource:@(kSource) options:opts error:&err];
+            lib = [device newLibraryWithSource:@(kSource) options:opts error:&err];
             if (lib == nil) {
                 error = std::string("Metal kernels failed to compile: ") +
                         err.localizedDescription.UTF8String;
                 return;
             }
-            for (int k = 1; k <= kMaxK; ++k) {
-                apply[k] = pipeline(lib, @"pf_apply", static_cast<std::uint32_t>(k));
-                source[k] = pipeline(lib, @"pf_source", static_cast<std::uint32_t>(k));
-                apply_tree[k] = pipeline(lib, @"pf_apply_tree", static_cast<std::uint32_t>(k));
-                source_tree[k] = pipeline(lib, @"pf_source_tree", static_cast<std::uint32_t>(k));
-            }
-            velocity = pipeline(lib, @"pf_velocity", 1);
-            leaf_moments = pipeline(lib, @"pf_leaf_moments", 1);
-            shift_moments = pipeline(lib, @"pf_shift_moments", 1);
+            plain = pipelines(false);
+            velocity = pipeline(@"pf_velocity", 1);
+            leaf_moments = pipeline(@"pf_leaf_moments", 1);
+            shift_moments = pipeline(@"pf_shift_moments", 1);
         }
     }
 
-    id<MTLComputePipelineState> pipeline(id<MTLLibrary> lib, NSString* name, std::uint32_t k) {
+    Pipelines pipelines(bool sheets) {
+        Pipelines p;
+        for (int k = 1; k <= kMaxK; ++k) {
+            const auto kk = static_cast<std::uint32_t>(k);
+            p.apply[k] = pipeline(@"pf_apply", kk, sheets);
+            p.source[k] = pipeline(@"pf_source", kk, sheets);
+            p.apply_tree[k] = pipeline(@"pf_apply_tree", kk, sheets);
+            p.source_tree[k] = pipeline(@"pf_source_tree", kk, sheets);
+        }
+        return p;
+    }
+
+    // The pipelines with thin sheets' Neumann rows compiled in, built on first use.
+    const Pipelines& sheet_pipelines() {
+        std::call_once(sheets_once_, [this] {
+            @autoreleasepool {
+                sheets_ = pipelines(true);
+            }
+        });
+        if (!ok()) {
+            throw std::runtime_error("potflow: Metal kernels failed to compile: " + error);
+        }
+        return sheets_;
+    }
+
+    id<MTLComputePipelineState> pipeline(NSString* name, std::uint32_t k, bool sheets = false) {
         MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
         [cv setConstantValue:&k type:MTLDataTypeUInt atIndex:0];
+        if (sheets) {
+            [cv setConstantValue:&sheets type:MTLDataTypeBool atIndex:1];
+        }
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:cv error:&err];
         if (fn == nil) {
@@ -100,6 +130,10 @@ struct Device {
         static Device d;
         return d;
     }
+
+private:
+    std::once_flag sheets_once_;
+    Pipelines sheets_;
 };
 
 class MetalBackend final : public Backend {
@@ -114,7 +148,8 @@ public:
     static constexpr std::size_t kTreeMinPanels = 5000;
 
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
-        : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)) {
+        : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)),
+          pipes_(d_.qx.empty() ? dev.plain : dev.sheet_pipelines()) {
         if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
             tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
             const TreeCode& t = *tree_;
@@ -143,6 +178,18 @@ public:
         tx_ = buffer(d_.tx.data(), d_.npad * sizeof(float));
         ty_ = buffer(d_.ty.data(), d_.npad * sizeof(float));
         tz_ = buffer(d_.tz.data(), d_.npad * sizeof(float));
+        if (!d_.qx.empty()) {
+            q_ = buffer(nullptr, d_.npad * 4 * sizeof(float));
+            auto* q = static_cast<float*>(q_.contents);
+            for (std::size_t s = 0; s < d_.npad; ++s) {
+                q[4 * s] = d_.qx[s];
+                q[4 * s + 1] = d_.qy[s];
+                q[4 * s + 2] = d_.qz[s];
+                q[4 * s + 3] = 0.0f;
+            }
+        } else {
+            q_ = buffer(nullptr, 16);  // bound but unread
+        }
         strips_ = buffer(d_.strips.data(),
                          std::max<std::size_t>(1, d_.strips.size()) * sizeof(StripRecord));
         params_.n = static_cast<std::uint32_t>(d_.n);
@@ -168,14 +215,14 @@ public:
                 ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
                                  sizeof(float));
                 ensure_moments(kk);
-                run_tree(dev_.apply_tree[kk], kk, true,
+                run_tree(pipes_.apply_tree[kk], kk, true,
                          {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
                           far_, near_offset_, near_, moments_});
                 scatter(kk, y + off, tree_splits_);
                 continue;
             }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-            run(dev_.apply[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
+            run(pipes_.apply[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
             scatter(kk, y + off, splits_);
         }
     }
@@ -190,14 +237,14 @@ public:
                 ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
                                  sizeof(float));
                 ensure_moments(kk);
-                run_tree(dev_.source_tree[kk], kk, false,
+                run_tree(pipes_.source_tree[kk], kk, false,
                          {panels_, tx_, ty_, tz_, s_, area_, nil, out_, nil, centre_, far_offset_,
                           far_, near_offset_, near_, moments_});
                 scatter(kk, b + off, tree_splits_);
                 continue;
             }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-            run(dev_.source[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
+            run(pipes_.source[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
             scatter(kk, b + off, splits_);
         }
     }
@@ -269,6 +316,7 @@ private:
                 ++index;
             }
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
+            [enc setBuffer:q_ offset:0 atIndex:15];
             [enc dispatchThreads:MTLSizeMake(threads, splits, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
             [enc endEncoding];
@@ -328,6 +376,7 @@ private:
                 ++index;
             }
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
+            [enc setBuffer:q_ offset:0 atIndex:15];
             [enc dispatchThreads:MTLSizeMake(d_.npad, tree_splits_, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
             [enc endEncoding];
@@ -360,9 +409,10 @@ private:
 
     Device& dev_;
     PanelData d_;
+    const Pipelines& pipes_;
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
-    id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, strips_ = nil;
+    id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, q_ = nil, strips_ = nil;
     id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;
     std::unique_ptr<TreeCode> tree_;
     id<MTLBuffer> centre_ = nil, far_offset_ = nil, far_ = nil, near_offset_ = nil, near_ = nil;

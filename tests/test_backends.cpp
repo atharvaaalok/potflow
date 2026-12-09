@@ -292,4 +292,7 @@ TEST_CASE("fast backends match the reference on thin sheets' rows") {
         compare(g, *ref, *make(tree), 2e-3);
     };
     all([&](const detail::BackendOptions& o) { return detail::make_cpu_backend(g, o); });
+#if defined(POTFLOW_HAVE_METAL)
+    all([&](const detail::BackendOptions& o) { return detail::make_metal_backend(g, o); });
+#endif
 }

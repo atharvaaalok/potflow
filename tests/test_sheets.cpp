@@ -186,4 +186,8 @@ TEST_CASE("thin sheets: the fast backends solve like the reference") {
     };
     check(Backend::Cpu, 0.0, 1e-3);
     check(Backend::Cpu, 0.4, 2e-3);
+#if defined(POTFLOW_HAVE_METAL)
+    check(Backend::Metal, 0.0, 1e-3);
+    check(Backend::Metal, 0.4, 2e-3);
+#endif
 }

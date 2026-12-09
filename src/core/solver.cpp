@@ -48,10 +48,9 @@ struct Solver::Impl {
         bo.far_field_ratio = options.far_field;
         bo.tree_theta = options.tree_theta;
         backend.reset();
-        // Thin sheets' rows are on the reference and CPU backends only, so far.
-        if (geo.sheet_panels > 0 &&
-            (options.backend == Backend::Metal || options.backend == Backend::Cuda)) {
-            throw std::runtime_error("potflow: thin sheets need the reference or CPU backend so far");
+        // Thin sheets' rows are on every backend but CUDA, so far.
+        if (geo.sheet_panels > 0 && options.backend == Backend::Cuda) {
+            throw std::runtime_error("potflow: thin sheets are not on the CUDA backend yet");
         }
         switch (options.backend) {
         case Backend::Reference:
@@ -83,9 +82,11 @@ struct Solver::Impl {
         case Backend::Auto:
             // Below a few thousand panels launch latency outweighs a GPU's throughput (M4 Max:
             // even at 5k panels, 2.5-4.5x faster at 13k-33k).
-            if (geo.body.count() >= kGpuMinPanels && geo.sheet_panels == 0) {
+            if (geo.body.count() >= kGpuMinPanels) {
 #if defined(POTFLOW_HAVE_CUDA)
-                backend = detail::make_cuda_backend(geo, bo);
+                if (geo.sheet_panels == 0) {  // thin sheets are not on CUDA yet
+                    backend = detail::make_cuda_backend(geo, bo);
+                }
 #endif
 #if defined(POTFLOW_HAVE_METAL)
                 if (!backend) {
