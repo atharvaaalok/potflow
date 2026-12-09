@@ -11,6 +11,7 @@
 #include "core/backend.hpp"
 #include "core/geometry.hpp"
 #include "core/gmres.hpp"
+#include "core/mesh_quality.hpp"
 #include "core/parallel.hpp"
 #include "core/preconditioner.hpp"
 #include "core/symmetry.hpp"
@@ -559,6 +560,7 @@ Stats Solver::stats() const {
     const std::size_t own = impl_->own_faces();
     s.panels = own;
     s.repair = impl_->repair;
+    s.oversized_area = detail::oversized_area(impl_->mesh, own);  // ~1 ms per 100k panels
     if (impl_->built) {
         // The mesh's own: strips and trailing edges at its panels (once for those it shares with
         // an image, across a plane), its sheets' panels, and its share of the holes.

@@ -5,8 +5,10 @@
 #include <fstream>
 #include <numbers>
 
+#include "core/mesh_quality.hpp"
 #include "potflow/mesh.hpp"
 #include "potflow/shapes.hpp"
+#include "potflow/solver.hpp"
 
 using namespace potflow;
 
@@ -45,6 +47,40 @@ TEST_CASE("box sides weld into one closed surface") {
     CHECK(m.num_faces() == 6 * 2 * 16);
     CHECK(m.num_vertices() == 6 * 9 + 12 * 3 + 8);  // face interiors, edge interiors, corners
     CHECK(signed_volume(m) == doctest::Approx(6.0));
+}
+
+TEST_CASE("oversized panels: a CAD tessellation's are flagged, a mesher's are not") {
+    // A 4 x 4 square of 1/16 cells, and on its right side a fan of needles from the 65 points
+    // there to one 1 beyond: shorter than a fifth of the piece, but 12 times its cells' length.
+    TriMesh m;
+    constexpr int n = 64;
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            m.vertices.push_back({i / 16.0, j / 16.0, 0.0});
+        }
+    }
+    auto at = [](int i, int j) { return static_cast<std::uint32_t>(j * (n + 1) + i); };
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            m.faces.push_back({at(i, j), at(i + 1, j), at(i + 1, j + 1)});
+            m.faces.push_back({at(i, j), at(i + 1, j + 1), at(i, j + 1)});
+        }
+    }
+    const std::size_t grid = m.num_faces();
+    CHECK(detail::oversized_area(m, grid) == 0.0);
+    m.vertices.push_back({5.0, 2.0, 0.0});
+    const auto apex = static_cast<std::uint32_t>(m.vertices.size() - 1);
+    for (int j = 0; j < n; ++j) {
+        m.faces.push_back({at(n, j), apex, at(n, j + 1)});
+    }
+    CHECK(detail::oversized_area(m, m.num_faces()) == doctest::Approx(2.0 / 18.0));  // the fan
+    CHECK(detail::oversized_area(m, grid) == 0.0);  // only faces before `counted` count
+
+    // A box of two triangles a side, as CAD exports it, against meshes made fine everywhere.
+    CHECK(Solver(shapes::box(1.0, 1.0, 1.0, 1)).stats().oversized_area == 1.0);
+    CHECK(Solver(shapes::box(1.0, 1.0, 1.0, 8)).stats().oversized_area == 0.0);
+    CHECK(Solver(shapes::sphere(1.0, 3)).stats().oversized_area == 0.0);
+    CHECK(Solver(shapes::naca_wing("0012", 1.0, 6.0, 40, 12)).stats().oversized_area < 0.01);
 }
 
 TEST_CASE("repair restores consistent outward winding") {

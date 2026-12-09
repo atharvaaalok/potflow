@@ -127,6 +127,13 @@ struct Stats {
     // Open edges of pieces taken as closed bodies with holes: pieces whose openings span under a
     // tenth of their area (CAD gaps, say), solved as closed bodies; results near holes suffer.
     std::size_t hole_edges = 0;
+    // Share of the surface's area in panels too large for the flow about them: longer than a fifth
+    // of their piece across, or than eight times the shortest panel they touch. An evenly coarse
+    // mesh's errors are several percent (an AR-6 wing with 6 panels across its span lifts 5% high);
+    // a CAD export's tessellation (needles fanned across flat faces, a trailing edge in a few
+    // segments), mostly such panels, is grossly wrong: remesh it with a surface mesher. Known
+    // before solving, unlike the counts above.
+    double oversized_area = 0;
     std::string backend;
     RepairReport repair;
 };
