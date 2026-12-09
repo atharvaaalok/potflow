@@ -56,6 +56,24 @@ def test_velocity_in_the_flow():
     assert v[0, 0] == pytest.approx(2.0 * (1 + 1 / 54), rel=5e-3)
 
 
+def test_compressible_sphere():
+    # Linear theory: at Mach m the sphere's flow is incompressible flow about the prolate spheroid
+    # it stretches to (eccentricity m), so the speed at the equator is 1 + a0 / ((2 - a0) beta^2).
+    m = 0.5
+    beta2 = 1 - m * m
+    a0 = 2 * beta2 / m**3 * (math.atanh(m) - m)
+    q = 1 + a0 / ((2 - a0) * beta2)
+    cp_min = ((1 + 0.2 * m * m * (1 - q * q)) ** 3.5 - 1) / (0.7 * m * m)
+    solver = potflow.Solver(potflow.shapes.sphere(1.0, 4), backend="cpu")
+    r = solver.solve(velocity=(1.0, 0.0, 0.0), mach=m)
+    assert r.cp.min() == pytest.approx(cp_min, abs=0.01)
+    assert r.cp.min() < solver.solve(velocity=(1.0, 0.0, 0.0)).cp.min() - 0.04
+    assert r.conditions.mach == m and r.supersonic_fraction == 0
+    assert solver.solve_all([potflow.Conditions(mach=0.7)])[0].supersonic_fraction > 0.3
+    with pytest.raises(ValueError):
+        solver.solve(mach=1.0)
+
+
 def test_wing_lifts():
     solver = potflow.Solver(potflow.shapes.naca_wing("2412", 1.0, 6.0, 16, 12))
     a = math.radians(4.0)

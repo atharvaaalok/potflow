@@ -53,6 +53,19 @@ def test_thin_sheet(tmp_path, capsys):
     assert 'Name="cp_back"' in (tmp_path / "p.vtp").read_bytes().decode("latin-1")
 
 
+def test_compressible(tmp_path, capsys):
+    path = tmp_path / "sphere.stl"
+    write_stl(path, potflow.shapes.sphere(1.0, 3))
+    out = run(capsys, "solve", path, "--mach", 0.7)
+    assert out["mach"] == 0.7 and out["supersonic_fraction"] > 0.3
+    assert any("supersonic" in w for w in out["warnings"])
+    out = run(capsys, "solve", path, "--mach", 0.4)
+    assert out["supersonic_fraction"] == 0 and out["warnings"] == []
+    assert "mach" not in run(capsys, "solve", path)
+    assert cli.main(["solve", str(path), "--mach", "1.2"]) == 1
+    assert "Mach" in json.loads(capsys.readouterr().err)["error"]
+
+
 def test_sweep_fixed_wake(wing, capsys):
     out = run(capsys, "sweep", wing, "--alpha", 0, 4, 8, "--area", 5, "--fixed-wake")
     cl = [r["coefficients"]["CL"] for r in out["rows"]]

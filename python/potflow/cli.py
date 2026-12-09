@@ -1,6 +1,7 @@
 """The potflow command: solve, sweep and inspect meshes from the shell, with JSON output.
 
     potflow solve wing.stl --speed 30 --alpha 4 --area 6 --out wing.vtp
+    potflow solve wing.stl --speed 200 --mach 0.6 --alpha 2 --area 6
     potflow sweep wing.stl --alpha -4 0 4 8 --area 6
     potflow info wing.stl
     potflow mcp                      # serve the tools to AI assistants over MCP (stdio)
@@ -19,6 +20,9 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("mesh", help="surface mesh: .stl or .obj")
     p.add_argument("--speed", type=float, default=1.0, help="freestream speed (default 1)")
     p.add_argument("--density", type=float, default=1.225, help="fluid density (default 1.225)")
+    p.add_argument("--mach", type=float, default=0.0,
+                   help="freestream Mach number, below 1, for subsonic compressibility "
+                   "(default 0: incompressible)")
     p.add_argument("--area", type=float, help="reference area for coefficients")
     p.add_argument("--length", type=float, default=1.0, help="reference length for moments")
     p.add_argument("--ref", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("X", "Y", "Z"),
@@ -78,14 +82,14 @@ def main(argv=None) -> int:
         if args.command == "solve":
             out = tasks.solve(args.mesh, speed=args.speed, alpha_deg=args.alpha,
                               beta_deg=args.beta, velocity=args.velocity, rotation=args.rotation,
-                              reference_point=args.ref, density=args.density,
+                              reference_point=args.ref, density=args.density, mach=args.mach,
                               reference_area=args.area, reference_length=args.length,
                               backend=args.backend, wakes=not args.no_wakes,
                               trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
                               output=args.out)
         elif args.command == "sweep":
             out = tasks.sweep(args.mesh, args.alpha, args.beta, speed=args.speed,
-                              density=args.density, reference_area=args.area,
+                              density=args.density, mach=args.mach, reference_area=args.area,
                               reference_length=args.length, reference_point=args.ref,
                               backend=args.backend, wakes=not args.no_wakes,
                               trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,

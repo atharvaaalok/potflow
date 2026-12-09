@@ -235,17 +235,21 @@ NB_MODULE(_core, m) {
     nb::class_<Conditions>(m, "Conditions", "A flight or wind condition.")
         .def(
             "__init__",
-            [](Conditions* c, Vec3d velocity, Vec3d rotation, Vec3d reference_point,
-               double density) {
-                new (c) Conditions{velocity, rotation, reference_point, density};
+            [](Conditions* c, Vec3d velocity, Vec3d rotation, Vec3d reference_point, double density,
+               double mach) {
+                new (c) Conditions{velocity, rotation, reference_point, density, mach};
             },
             "velocity"_a = Vec3d{1, 0, 0}, "rotation"_a = Vec3d{0, 0, 0},
-            "reference_point"_a = Vec3d{0, 0, 0}, "density"_a = 1.225)
+            "reference_point"_a = Vec3d{0, 0, 0}, "density"_a = 1.225, "mach"_a = 0.0)
         .def_rw("velocity", &Conditions::velocity, "Freestream velocity.")
         .def_rw("rotation", &Conditions::rotation, "Body angular velocity, rad per unit time.")
         .def_rw("reference_point", &Conditions::reference_point,
                 "Centre of rotation and of moments.")
         .def_rw("density", &Conditions::density, "For dimensional forces.")
+        .def_rw("mach", &Conditions::mach,
+                "Freestream Mach number, below 1: above 0, subsonic compressibility (the "
+                "Prandtl-Glauert transformation in 3D, with the isentropic relation for "
+                "pressure); 0, incompressible flow.")
         .def("__repr__", [](const Conditions& c) {
             auto v = [](const Vec3d& a) {
                 return "(" + std::to_string(a.x) + ", " + std::to_string(a.y) + ", " +
@@ -253,7 +257,8 @@ NB_MODULE(_core, m) {
             };
             return "Conditions(velocity=" + v(c.velocity) + ", rotation=" + v(c.rotation) +
                    ", reference_point=" + v(c.reference_point) +
-                   ", density=" + std::to_string(c.density) + ")";
+                   ", density=" + std::to_string(c.density) + ", mach=" + std::to_string(c.mach) +
+                   ")";
         });
 
     nb::class_<Result>(m, "Result", "Surface solution for one condition, per face of solver.mesh.")
@@ -297,6 +302,10 @@ NB_MODULE(_core, m) {
         .def_ro("force", &Result::force, "Pressure force on the body.")
         .def_ro("moment", &Result::moment, "Moment about the reference point.")
         .def_ro("dynamic_pressure", &Result::dynamic_pressure, "0.5 * density * |velocity|**2.")
+        .def_ro("supersonic_fraction", &Result::supersonic_fraction,
+                "Fraction of the surface's area (both sides of thin sheets) where compressible "
+                "flow is locally supersonic, which the compressibility correction does not hold "
+                "for; 0 for incompressible flow.")
         .def_ro("iterations", &Result::iterations, "Linear-solver iterations.")
         .def_ro("residual", &Result::residual, "Final relative residual.")
         .def_ro("conditions", &Result::conditions, "The condition solved for.");
@@ -361,13 +370,15 @@ NB_MODULE(_core, m) {
             "so that stats describes them; solving does this itself.")
         .def(
             "solve",
-            [](Solver& s, Vec3d velocity, Vec3d rotation, Vec3d reference_point, double density) {
-                const Conditions c{velocity, rotation, reference_point, density};
+            [](Solver& s, Vec3d velocity, Vec3d rotation, Vec3d reference_point, double density,
+               double mach) {
+                const Conditions c{velocity, rotation, reference_point, density, mach};
                 nb::gil_scoped_release release;
                 return s.solve(c);
             },
             "velocity"_a = Vec3d{1, 0, 0}, "rotation"_a = Vec3d{0, 0, 0},
-            "reference_point"_a = Vec3d{0, 0, 0}, "density"_a = 1.225, "Solves for one condition.")
+            "reference_point"_a = Vec3d{0, 0, 0}, "density"_a = 1.225, "mach"_a = 0.0,
+            "Solves for one condition (see Conditions).")
         .def(
             "solve_all",
             [](Solver& s, const std::vector<Conditions>& conditions) {

@@ -52,6 +52,20 @@ def _warnings(solver: Solver, lifting_expected: bool) -> list:
     return w
 
 
+# Supersonic over more than this fraction of the surface: warn. Singular spots (where a wing's flat
+# tip meets its trailing edge, a thin sheet's leading edge) stay below it.
+_SUPERSONIC_WARNING = 1e-3
+
+
+def _flow_warnings(results) -> list:
+    worst = max(results, key=lambda r: r.supersonic_fraction)
+    if worst.supersonic_fraction <= _SUPERSONIC_WARNING:
+        return []
+    return [f"The flow is locally supersonic over {100 * worst.supersonic_fraction:.1f}% of the "
+            f"surface at Mach {worst.conditions.mach:g}: the compressibility correction (linear, "
+            "subsonic) does not hold there, so pressures and forces are unreliable."]
+
+
 def _vec(v) -> list:
     return [float(x) for x in v]
 
@@ -86,6 +100,8 @@ def _summary(solver: Solver, result, reference_area, reference_length) -> dict:
         "force": _vec(result.force),
         "moment": _vec(result.moment),
         "dynamic_pressure": result.dynamic_pressure,
+        **({"mach": result.conditions.mach, "supersonic_fraction": result.supersonic_fraction}
+           if result.conditions.mach > 0 else {}),
         "cp": {"min": float(cp.min()), "max": float(cp.max())},
         "iterations": result.iterations,
         "residual": result.residual,
@@ -97,12 +113,13 @@ def _summary(solver: Solver, result, reference_area, reference_length) -> dict:
 
 def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: float = 0.0,
           velocity: Optional[Vec] = None, rotation: Vec = (0.0, 0.0, 0.0),
-          reference_point: Vec = (0.0, 0.0, 0.0), density: float = 1.225,
+          reference_point: Vec = (0.0, 0.0, 0.0), density: float = 1.225, mach: float = 0.0,
           reference_area: Optional[float] = None, reference_length: float = 1.0,
           backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
           thin_sheets: bool = True, output: Optional[Union[str, Path]] = None) -> dict:
     """Solves one condition and summarises it; optionally writes the surface fields to .vtp
-    (on thin sheets also cp_back and velocity_back, their other side's)."""
+    (on thin sheets also cp_back and velocity_back, their other side's). mach > 0 corrects for
+    subsonic compressibility."""
     t0 = time.perf_counter()
     m = _load(mesh)
     t1 = time.perf_counter()
@@ -110,7 +127,7 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
                     thin_sheets=thin_sheets)
     v = tuple(velocity) if velocity is not None else freestream(speed, alpha_deg, beta_deg)
     result = solver.solve(velocity=v, rotation=tuple(rotation),
-                          reference_point=tuple(reference_point), density=density)
+                          reference_point=tuple(reference_point), density=density, mach=mach)
     t2 = time.perf_counter()
     st = solver.stats
     out = {
@@ -120,7 +137,7 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
         "backend": st.backend,
         **_summary(solver, result, reference_area, reference_length),
         "seconds": {"read": t1 - t0, "solve": t2 - t1},
-        "warnings": _warnings(solver, lifting_expected=False),
+        "warnings": _warnings(solver, lifting_expected=False) + _flow_warnings([result]),
     }
     if output is not None:
         path = Path(output).expanduser()
@@ -133,14 +150,16 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
 
 
 def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float] = (0.0,),
-          speed: float = 1.0, density: float = 1.225, reference_area: Optional[float] = None,
-          reference_length: float = 1.0, reference_point: Vec = (0.0, 0.0, 0.0),
-          backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
-          thin_sheets: bool = True, fixed_wake: bool = False) -> dict:
+          speed: float = 1.0, density: float = 1.225, mach: float = 0.0,
+          reference_area: Optional[float] = None, reference_length: float = 1.0,
+          reference_point: Vec = (0.0, 0.0, 0.0), backend: str = "auto", wakes: bool = True,
+          trailing_edge_angle: float = 135.0, thin_sheets: bool = True,
+          fixed_wake: bool = False) -> dict:
     """Solves every (alpha, beta) pair.
 
-    With fixed_wake the wakes stream along +x for every condition, so the whole sweep costs at
-    most three solves; otherwise each direction is solved with wakes along its own freestream.
+    With fixed_wake the wakes stream along +x for every condition (and the compressibility
+    correction stretches along it), so the whole sweep costs at most three solves; otherwise each
+    direction is solved with wakes along its own freestream.
     """
     t0 = time.perf_counter()
     m = _load(mesh)
@@ -149,7 +168,7 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
                     wake_direction=(1.0, 0.0, 0.0) if fixed_wake else None)
     pairs = [(a, b) for b in betas_deg for a in alphas_deg]
     conds = [Conditions(velocity=freestream(speed, a, b), reference_point=tuple(reference_point),
-                        density=density) for a, b in pairs]
+                        density=density, mach=mach) for a, b in pairs]
     results = solver.solve_all(conds)
     rows = []
     for (a, b), r in zip(pairs, results):
@@ -163,5 +182,5 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
         "backend": st.backend,
         "rows": rows,
         "seconds": time.perf_counter() - t0,
-        "warnings": _warnings(solver, lifting_expected=False),
+        "warnings": _warnings(solver, lifting_expected=False) + _flow_warnings(results),
     }

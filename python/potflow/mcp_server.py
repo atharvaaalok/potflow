@@ -11,12 +11,17 @@ from typing import List, Optional
 from . import __version__, tasks
 
 INSTRUCTIONS = """\
-potflow computes inviscid, incompressible (potential) flow around a surface mesh (.stl or .obj):
+potflow computes inviscid, irrotational (potential) flow around a surface mesh (.stl or .obj):
 surface pressure coefficient, surface velocity, forces and moments, in about a second for meshes of
 tens of thousands of triangles. Closed surfaces are solid bodies; open surfaces (plates, sails,
 wings modelled as a surface) are thin sheets with flow on both sides. Lift comes from wakes shed
 at sharp trailing edges and at sheets' downstream edges. A sheet's drag misses leading-edge
 suction, so it is not induced drag.
+
+Flow is incompressible unless mach (the freestream Mach number, below 1) is given: then subsonic
+compressibility is corrected for by linear theory (Prandtl-Glauert, in 3D). The result reports
+supersonic_fraction, the share of the surface where the flow turns supersonic; there the correction
+does not hold.
 
 Axes are the mesh's own. At zero angles the freestream blows along +x; alpha (angle of attack)
 tilts it toward +z, beta (sideslip) toward +y. Units are those of the mesh and the speed; forces
@@ -63,22 +68,25 @@ def build():
     def solve_flow(mesh_path: str, speed: float = 1.0, alpha_deg: float = 0.0,
                    beta_deg: float = 0.0, rotation: Optional[List[float]] = None,
                    reference_point: Optional[List[float]] = None, density: float = 1.225,
-                   reference_area: Optional[float] = None, reference_length: float = 1.0,
-                   wakes: bool = True, output_vtp: Optional[str] = None) -> dict:
-        """Solves the flow around a mesh for one freestream (speed, alpha, beta) and optional
-        body rotation (rad per unit time about reference_point). Returns forces, moments, the
-        pressure-coefficient range, coefficients (CF, CM, CL, CD) if reference_area is given,
-        and timings. output_vtp writes the surface fields for ParaView."""
+                   mach: float = 0.0, reference_area: Optional[float] = None,
+                   reference_length: float = 1.0, wakes: bool = True,
+                   output_vtp: Optional[str] = None) -> dict:
+        """Solves the flow around a mesh for one freestream (speed, alpha, beta, and Mach number
+        for subsonic compressibility) and optional body rotation (rad per unit time about
+        reference_point). Returns forces, moments, the pressure-coefficient range, coefficients
+        (CF, CM, CL, CD) if reference_area is given, and timings. output_vtp writes the surface
+        fields for ParaView."""
         return tasks.solve(mesh_path, speed=speed, alpha_deg=alpha_deg, beta_deg=beta_deg,
                            rotation=tuple(rotation or (0.0, 0.0, 0.0)),
                            reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
-                           density=density, reference_area=reference_area,
+                           density=density, mach=mach, reference_area=reference_area,
                            reference_length=reference_length, wakes=wakes, output=output_vtp)
 
     @mcp.tool()
     def sweep_angles(mesh_path: str, alphas_deg: List[float],
                      betas_deg: Optional[List[float]] = None, speed: float = 1.0,
-                     density: float = 1.225, reference_area: Optional[float] = None,
+                     density: float = 1.225, mach: float = 0.0,
+                     reference_area: Optional[float] = None,
                      reference_length: float = 1.0,
                      reference_point: Optional[List[float]] = None,
                      fixed_wake: bool = False) -> dict:
@@ -87,7 +95,7 @@ def build():
         along +x for all angles, which makes the sweep nearly free but is less accurate far from
         zero angles."""
         return tasks.sweep(mesh_path, alphas_deg, betas_deg or [0.0], speed=speed,
-                           density=density, reference_area=reference_area,
+                           density=density, mach=mach, reference_area=reference_area,
                            reference_length=reference_length,
                            reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
                            fixed_wake=fixed_wake)
