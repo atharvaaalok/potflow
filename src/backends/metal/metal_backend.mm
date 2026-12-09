@@ -35,7 +35,7 @@ constexpr std::size_t kGroup = 256; // threads per thread group, as in kernels.m
 struct Params {
     std::uint32_t n, npad, strips, m;
     float dir[3];
-    std::uint32_t nodes, first;
+    std::uint32_t nodes, first, out, stride;
 };
 
 // The device and compiled pipelines, made once per process: compiling takes a few hundred ms.
@@ -152,6 +152,7 @@ public:
     // out the groups' unequal work (M4 Max, 129k panels: 8.8 ms unsplit, 5.5 in 8 splits; 12k:
     // 1.2 and 0.5).
     static constexpr std::size_t kTreeSplits = 8;
+    static constexpr std::size_t kMaxNeumannSplits = 32;
 
     // The treecode pays off from about this many panels (M4 Max, solves: 1.4 times as fast at 12k
     // panels, 2.2 at 37k, 4.3 at 129k, 8.2 at 329k; slightly faster even at 5k).
@@ -243,8 +244,7 @@ public:
             float* sw = floats(sw_, static_cast<std::size_t>(kk) * d_.strips.size() + 1);
             strip_strengths(d_, s, kk, sw);
             if (tree_) {
-                ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
-                                 sizeof(float));
+                ensure(out_, out_floats(kk, tree_splits_) * sizeof(float));
                 ensure_moments(kk);
                 run_tree(&Pipelines::apply_tree, kk, true,
                          {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
@@ -252,7 +252,7 @@ public:
                 scatter(kk, y + off, tree_splits_);
                 continue;
             }
-            ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+            ensure(out_, out_floats(kk, splits_) * sizeof(float));
             run(nil, &Pipelines::apply, kk, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
             scatter(kk, y + off, splits_);
         }
@@ -265,8 +265,7 @@ public:
             float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
             gather_sorted(d_, sigma + off, kk, s);
             if (tree_) {
-                ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
-                                 sizeof(float));
+                ensure(out_, out_floats(kk, tree_splits_) * sizeof(float));
                 ensure_moments(kk);
                 run_tree(&Pipelines::source_tree, kk, false,
                          {panels_, tx_, ty_, tz_, s_, area_, nil, out_, nil, centre_, far_offset_,
@@ -274,7 +273,7 @@ public:
                 scatter(kk, b + off, tree_splits_);
                 continue;
             }
-            ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+            ensure(out_, out_floats(kk, splits_) * sizeof(float));
             run(nil, &Pipelines::source, kk, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
             scatter(kk, b + off, splits_);
         }
@@ -338,22 +337,42 @@ private:
         [enc setBuffer:lo_ offset:0 atIndex:17];
     }
 
-    // Dispatches operator kernel `which` for k vectors over all targets x splits: the plain
-    // pipeline's over the targets before neumann_from_, the sheets' over the others.
+    // The splits of the Neumann targets' dispatch, where the others' take `splits`: more, as they
+    // are few, so that it fills the GPU too and does not trail the other (M4 Max, direct sums with
+    // as many and with more: 4,956-panel wing 0.70 and 0.54 ms, 128,636-panel wing 63 and 59 ms).
+    [[nodiscard]] std::size_t neumann_splits(std::size_t splits) const {
+        const std::size_t tail = d_.npad - neumann_from_;
+        return tail == 0 ? splits
+                         : std::clamp<std::size_t>(splits * d_.npad / tail, splits, kMaxNeumannSplits);
+    }
+
+    // out_'s size for k vectors in `splits` (floats): the plain targets' outputs, splits x k x
+    // neumann_from_ float-floats, then the Neumann targets', neumann_splits x k x the rest.
+    [[nodiscard]] std::size_t out_floats(int k, std::size_t splits) const {
+        return 2 * static_cast<std::size_t>(k) *
+               (splits * neumann_from_ + neumann_splits(splits) * (d_.npad - neumann_from_));
+    }
+
+    // Dispatches operator kernel `which` for k vectors: the plain pipeline's over the targets
+    // before neumann_from_ in `splits`, the sheets' over the others in neumann_splits, into out_.
     void dispatch(id<MTLComputeCommandEncoder> enc, Kernels which, int k, std::size_t splits) {
-        const auto go = [&](const Pipelines& p, std::size_t first, std::size_t end) {
+        const auto go = [&](const Pipelines& p, std::size_t first, std::size_t end,
+                            std::size_t sp, std::size_t out) {
             Params prm = params_;
             prm.first = static_cast<std::uint32_t>(first);
+            prm.stride = static_cast<std::uint32_t>(end - first);
+            prm.out = static_cast<std::uint32_t>(out);
             [enc setComputePipelineState:(p.*which)[k]];
             [enc setBytes:&prm length:sizeof(prm) atIndex:8];
-            [enc dispatchThreads:MTLSizeMake(end - first, splits, 1)
+            [enc dispatchThreads:MTLSizeMake(end - first, sp, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
         };
         if (neumann_from_ > 0) {
-            go(dev_.plain, 0, neumann_from_);
+            go(dev_.plain, 0, neumann_from_, splits, 0);
         }
         if (neumann_from_ < d_.npad) {
-            go(*sheets_, neumann_from_, d_.npad);
+            go(*sheets_, neumann_from_, d_.npad, neumann_splits(splits),
+               splits * static_cast<std::size_t>(k) * neumann_from_);
         }
     }
 
@@ -455,19 +474,26 @@ private:
     // y (k x n, original order) <- the sums over splits of the float-float results
     // (splits x k x npad, sorted).
     void scatter(int k, double* y, std::size_t splits) const {
-        const auto* o = static_cast<const float*>(out_.contents);
         const auto kk = static_cast<std::size_t>(k);
-        for (std::size_t c = 0; c < kk; ++c) {
-            double* yc = y + c * d_.n;
-            for (std::size_t s = 0; s < d_.n; ++s) {
-                double sum = 0;
-                for (std::size_t p = 0; p < splits; ++p) {
-                    const float* q = o + 2 * ((p * kk + c) * d_.npad + s);
-                    sum += double(q[0]) + double(q[1]);
+        const auto range = [&](const float* o, std::size_t first, std::size_t end,
+                               std::size_t sp) {
+            const std::size_t stride = end - first;
+            end = std::min(end, d_.n);
+            for (std::size_t c = 0; c < kk; ++c) {
+                double* yc = y + c * d_.n;
+                for (std::size_t s = first; s < end; ++s) {
+                    double sum = 0;
+                    for (std::size_t p = 0; p < sp; ++p) {
+                        const float* q = o + 2 * ((p * kk + c) * stride + s - first);
+                        sum += double(q[0]) + double(q[1]);
+                    }
+                    yc[d_.order[s]] = sum;
                 }
-                yc[d_.order[s]] = sum;
             }
-        }
+        };
+        const auto* o = static_cast<const float*>(out_.contents);
+        range(o, 0, neumann_from_, splits);
+        range(o + 2 * splits * kk * neumann_from_, neumann_from_, d_.npad, neumann_splits(splits));
     }
 
     Device& dev_;

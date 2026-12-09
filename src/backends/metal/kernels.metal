@@ -6,9 +6,10 @@
 // are float and are added into a float-float accumulator, since Apple GPUs have no double
 // precision.
 //
-// Thin sheets' targets (Neumann rows) take each kernel's derivative along their scaled normal q
-// (buffer 15) instead of its value. That code is compiled in only for pipelines with function
-// constant 1 set (meshes with sheets), so the others run exactly as before.
+// Neumann rows' targets (thin sheets, and closed bodies near trailing edges) take each kernel's
+// derivative along their scaled normal q (buffer 15) instead of its value. That code is compiled in
+// only for pipelines with function constant 1 set, which the host dispatches over those targets
+// alone (they come last), so the others run exactly as before.
 
 using pf::V3;
 using pf::make_v3;
@@ -36,6 +37,8 @@ struct Params {
     float dir[3];  // wake direction
     uint nodes;    // treecode clusters
     uint first;    // the dispatch's first target (operators)
+    uint out;      // its outputs' offset in buffer 7, splits x K x stride (operators)
+    uint stride;   // its targets (operators)
 };
 
 constant uint K [[function_constant(0)]];  // right-hand sides per pass
@@ -324,7 +327,7 @@ kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
         }
     }
     for (uint c = 0; c < K; ++c) {
-        y[(p * K + c) * prm.npad + i] = acc[c];
+        y[prm.out + (p * K + c) * prm.stride + i - prm.first] = acc[c];
     }
 }
 
@@ -372,7 +375,7 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
     for (uint c = 0; c < K; ++c) {
-        b[(p * K + c) * prm.npad + i] = acc[c];
+        b[prm.out + (p * K + c) * prm.stride + i - prm.first] = acc[c];
     }
 }
 
@@ -545,7 +548,7 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
         }
     }
     for (uint c = 0; c < K; ++c) {
-        y[(p * K + c) * prm.npad + i] = acc[c];
+        y[prm.out + (p * K + c) * prm.stride + i - prm.first] = acc[c];
     }
 }
 
@@ -578,7 +581,7 @@ kernel void pf_source_tree(device const PanelRecord* panels [[buffer(0)]],
     add_clusters(acc, part, tl, g, p, P, t, prm.nodes);
     add_near(acc, part, tl, g, p, P, prm.n, sigma, SourceAt{panels, area, i, t});
     for (uint c = 0; c < K; ++c) {
-        b[(p * K + c) * prm.npad + i] = acc[c];
+        b[prm.out + (p * K + c) * prm.stride + i - prm.first] = acc[c];
     }
 }
 
