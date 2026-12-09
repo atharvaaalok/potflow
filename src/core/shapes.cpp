@@ -189,11 +189,18 @@ TriMesh naca_wing(const char* naca, double chord, double span, int chordwise, in
     auto id = [&](int j, int r) {
         return static_cast<std::uint32_t>(j * ring + ((r % ring) + ring) % ring);
     };
+    // Each quad's diagonal joins its aft inboard corner to its fore outboard one, as the plate's:
+    // the same in planform on both surfaces and mirrored across mid-span.
     for (int j = 0; j < spanwise; ++j) {
         for (int r = 0; r < ring; ++r) {
             const auto a = id(j, r), b = id(j, r + 1), c = id(j + 1, r + 1), d = id(j + 1, r);
-            mesh.faces.push_back({a, b, c});
-            mesh.faces.push_back({a, c, d});
+            if ((r >= nc) == (2 * j < spanwise)) {  // upper surface on the left, lower on the right
+                mesh.faces.push_back({a, b, c});
+                mesh.faces.push_back({a, c, d});
+            } else {
+                mesh.faces.push_back({a, b, d});
+                mesh.faces.push_back({b, c, d});
+            }
         }
     }
     // Tip caps: strips between matching lower and upper points.

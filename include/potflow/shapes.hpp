@@ -18,6 +18,9 @@ namespace potflow::shapes {
 // Rectangular wing with a NACA 4-digit section (e.g. "0012", "2412") and a sharp, closed trailing
 // edge: chord along +x from the leading edge at x = 0, span along y centred on 0, z up. `chordwise`
 // panels on each surface (cosine-spaced) and `spanwise` panels across the span; flat tip caps.
+// Quads are split as the plate's, the same way on both surfaces and mirrored across mid-span (the
+// mesh is symmetric for even `spanwise`): where the two surfaces' triangles cross near a thin
+// trailing edge the solver finds a spurious circulation that refining does not remove.
 [[nodiscard]] TriMesh naca_wing(const char* naca, double chord, double span, int chordwise,
                                 int spanwise);
 

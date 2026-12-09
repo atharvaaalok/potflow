@@ -47,14 +47,17 @@ flow at Mach M is incompressible flow about the body stretched by 1/beta along t
 = sqrt(1 - M^2) (Goethert's rule, the Prandtl-Glauert transformation in 3D, with zero normal mass
 flux on the body as in PAN AIR), solved by the same operators at the same cost, with pressures from
 the isentropic relation. On ellipsoids it matches the exact linearized solution as closely as
-incompressible flow on the same panels does; a 4%-thick wing's lift slope follows Helmbold's
-equation to within 1% up to Mach 0.7, and a flat plate's circulation follows Goethert's similarity
-rule to 1e-4. Linear theory takes thickness to first order, so compressibility's effect grows less
-on thick bodies: by Mach 0.5 a 12%-thick wing's lift slope rises 2.6% less than Helmbold's. It
-fails where the flow turns supersonic (on a sphere from about Mach 0.6, on a wing from its critical
-Mach number): results report the share of the surface where it does (`supersonic_fraction`), and
-the command line and MCP tools warn above 0.1%. With `wake_direction` set, the body is stretched
-along it for every freestream, so sweeps share one solve, approximately.
+incompressible flow on the same panels does; a cambered wing's potential is that of Goethert's
+equivalent wing to 1e-8, and a flat plate's circulation follows his similarity rule to 1e-4. A
+4%-thick wing's lift slope, from its circulation, rises with Mach number as Helmbold's equation
+(itself approximate) has it to within 0.8% at Mach 0.5 and 1.6% at Mach 0.7. Linear theory takes
+thickness to first order, so compressibility's effect grows less on thick bodies: at Mach 0.5 a
+12%-thick wing's lift slope is 1.084 times its incompressible one, where Helmbold has 1.100. Its
+pressures lose a little more lift (1.065) at the leading edge's suction peak, where linear theory is
+weakest. It fails where the flow turns supersonic (on a sphere from about Mach 0.6, on a wing from
+its critical Mach number): results report the share of the surface where it does
+(`supersonic_fraction`), and the command line and MCP tools warn above 0.1%. With `wake_direction`
+set, the body is stretched along it for every freestream, so sweeps share one solve, approximately.
 
 [`examples/gallery`](examples/gallery) solves seven cases, from a sphere to an aircraft and a city
 block, draws them with PyVista and Matplotlib, and shows how to open the results in ParaView.
@@ -146,20 +149,29 @@ three solves (six with body rotation) however many conditions they hold. The ben
 
 Sphere against the exact solution: Cp RMS error 0.0067, 0.0029 and 0.0014 at 1,280, 5,120 and
 20,480 panels, first order in panel size as expected of constant panels. A NACA 0012 wing of aspect
-ratio 6 (4,220 panels) has a lift slope of 4.52 per radian; Helmbold's equation gives 4.53.
+ratio 6 (4,220 panels) has a lift slope of 4.48 per radian; Helmbold's equation gives 4.53.
+
+Near a thin, sharp trailing edge the solver is sensitive to how the two surfaces' triangles meet.
+Where a structured mesh's quads are split with crossing diagonals, one way on the upper surface and
+the other on the lower as seen from above, the panels there cannot settle the jump in potential
+between the surfaces, and the solver finds a spurious circulation that refining the mesh does not
+remove: about 6% of the lift of a NACA 2412 wing, and lift that differs between the halves of a
+symmetric one. Split quads the same way on both surfaces, as `shapes.naca_wing` does.
 
 The CPU and GPU backends evaluate kernels in float and accumulate in double (or float-float). Their
 operators agree with the double-precision reference to 2e-5 or better. Solved Cp differs from the
-reference by about 2e-4 RMS on a wing, and by up to 6e-3 on the last panel before a sharp trailing
-edge. The far-field approximation (10 panel radii by default) changes sphere Cp by at most 7e-4.
-The treecode costs no accuracy against these: on the wing above at 128,636 panels, against exact
-integrals for every pair, the lift coefficient is within 2.8e-4 with the treecode and 1.0e-3 with
-direct sums, and Cp within 7.4e-4 and 9.2e-4 RMS away from the tips and trailing edge.
+reference by about 2e-4 RMS on a wing, and by up to 2e-3 on the last panel before a sharp trailing
+edge. Fine meshes of thin trailing edges, whose surfaces come within 1e-5 chord of each other there,
+cost more: at 16,600 panels a wing's circulation is 0.3-0.8% below the reference's, varying with the
+mesh's size and position. The far-field approximation (10 panel radii by default) changes sphere Cp
+by at most 7e-4. The treecode costs no accuracy against these: on the wing above at 128,636 panels,
+against exact integrals for every pair, the lift coefficient is within 2.8e-4 with the treecode and
+1.0e-3 with direct sums, and Cp within 7.4e-4 and 9.2e-4 RMS away from the tips and trailing edge.
 `tree_theta=0` turns the treecode off. A thin sheet's condition takes the kernels' derivatives,
-whose approximations are less accurate, and its operator amplifies smooth errors such as lift's,
-so sheets get exact kernels out to twice the far-field radius and a treecode 0.6 times as coarse:
-a 20,480-panel plate's lift slope is then within 0.05% of exact integrals (0.5% without). The
-kernels, their float forms and the expansions are described in [`docs/kernels.md`](docs/kernels.md).
+whose approximations are less accurate, and its operator amplifies smooth errors such as lift's, so
+sheets get exact kernels out to twice the far-field radius and a treecode 0.6 times as coarse: a
+20,480-panel plate's lift slope is then within 0.05% of exact integrals (0.5% without). The kernels,
+their float forms and the expansions are described in [`docs/kernels.md`](docs/kernels.md).
 
 ## C++
 

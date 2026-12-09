@@ -148,13 +148,17 @@ TEST_CASE("near-field preconditioning: same lifting solution in far fewer iterat
     Conditions c;
     const double al = 5 * kPi / 180;
     c.velocity = {std::cos(al), 0, std::sin(al)};
-    SolverOptions plain = reference();
+    // Tighter than the default tolerance: a thin trailing edge's panels leave the forces 3e-4
+    // apart at 1e-6, wherever each solve stopped, and 7e-7 at 1e-8.
+    SolverOptions tight = reference();
+    tight.tolerance = 1e-8;
+    SolverOptions plain = tight;
     plain.preconditioner_radius = 0;
     const Result a = Solver(wing, plain).solve(c);
-    const Result b = Solver(wing, reference()).solve(c);
+    const Result b = Solver(wing, tight).solve(c);
     MESSAGE("iterations: " << a.iterations << " unpreconditioned, " << b.iterations
                            << " preconditioned");
     CHECK(b.iterations <= 15);
     CHECK(b.iterations * 4 < a.iterations);
-    CHECK(norm(a.force - b.force) < 1e-4 * norm(a.force));
+    CHECK(norm(a.force - b.force) < 1e-5 * norm(a.force));
 }
