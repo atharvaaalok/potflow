@@ -143,6 +143,24 @@ TEST_CASE("NACA 0012 wing: sheds a wake from its trailing edge and lifts") {
     CHECK(cl[0] / cl[1] == doctest::Approx(0.5).epsilon(0.02));  // linear in alpha
 }
 
+TEST_CASE("swept wing with long panels: every span station sheds a wake") {
+    // 30 degrees of sweep and panels 0.75 chord long: the panels at a swept trailing edge reach
+    // downstream of its midpoint along the flow, though they lie upstream of it across the edge.
+    TriMesh m = shapes::naca_wing("0012", 1.0, 6.0, 64, 8);
+    for (Vec3d& v : m.vertices) {
+        v.x += std::tan(kPi / 6) * std::abs(v.y);
+    }
+    Solver s(m, reference());
+    const double al = 4 * kPi / 180;
+    Conditions c;
+    c.velocity = {std::cos(al), 0, std::sin(al)};
+    const Result r = s.solve(c);
+    CHECK(s.stats().trailing_edges == 8);
+    const double cl = (r.force.z * std::cos(al) - r.force.x * std::sin(al)) / (r.dynamic_pressure * 6);
+    MESSAGE("CL " << cl);
+    CHECK(cl > 0.2);  // without its wake the wing would lift nothing
+}
+
 TEST_CASE("near-field preconditioning: same lifting solution in far fewer iterations") {
     const TriMesh wing = shapes::naca_wing("2412", 1.0, 5.0, 20, 16);
     Conditions c;

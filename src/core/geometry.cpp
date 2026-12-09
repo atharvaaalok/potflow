@@ -816,9 +816,11 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
                 if (std::abs(dot(t, d)) > 0.95) {
                     continue;  // edge runs with the flow: a chine, not a trailing edge
                 }
-                // Both faces must lie upstream of the edge.
-                if (dot(g.body.centroid[f1] - mid, d) >= 0 ||
-                    dot(g.body.centroid[f2] - mid, d) >= 0) {
+                // Both faces must lie upstream of the edge, measured across it: a swept edge's
+                // long panels reach downstream of its midpoint along the flow.
+                const Vec3d across = d - t * dot(d, t);
+                if (dot(g.body.centroid[f1] - mid, across) >= 0 ||
+                    dot(g.body.centroid[f2] - mid, across) >= 0) {
                     continue;
                 }
                 // f1 walks a -> b; the wake continues f1's surface, so it walks b -> a.
