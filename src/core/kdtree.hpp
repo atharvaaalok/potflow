@@ -29,7 +29,13 @@ public:
     [[nodiscard]] const std::vector<Node>& nodes() const { return nodes_; }
 
 private:
-    std::int32_t build(std::uint32_t begin, std::uint32_t end, std::size_t leaf_size);
+    // Appends the node for points [begin, end) and its descendants, in pre-order, recording each
+    // node's id by depth in levels; returns its id.
+    std::int32_t shape(std::uint32_t begin, std::uint32_t end, std::size_t leaf_size,
+                       std::size_t depth, std::vector<std::vector<std::int32_t>>& levels);
+    // Sets the node's bounding box and, unless it is a leaf, partitions its points about the
+    // median of the box's longest side.
+    void split(Node& nd);
 
     const std::vector<Vec3d>& points_;
     std::vector<std::uint32_t> order_;
