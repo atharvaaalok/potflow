@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <optional>
+#include <span>
+#include <functional>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "core/edge_sort.hpp"
 #include "core/parallel.hpp"
@@ -102,6 +107,475 @@ void stencil(const Geometry& g, const Neighbours& nb, const Barriers& barrier, s
     }
 }
 
+// Faces around each vertex, CSR.
+struct Incidence {
+    std::vector<std::uint32_t> offset, face;
+    [[nodiscard]] std::span<const std::uint32_t> of(std::uint32_t v) const {
+        return {face.data() + offset[v], face.data() + offset[v + 1]};
+    }
+};
+
+Incidence vertex_faces(const TriMesh& mesh) {
+    Incidence inc;
+    inc.offset.assign(mesh.vertices.size() + 1, 0);
+    for (const auto& f : mesh.faces) {
+        for (std::uint32_t v : f) {
+            ++inc.offset[v + 1];
+        }
+    }
+    for (std::size_t v = 0; v < mesh.vertices.size(); ++v) {
+        inc.offset[v + 1] += inc.offset[v];
+    }
+    inc.face.resize(inc.offset.back());
+    std::vector<std::uint32_t> at(inc.offset.begin(), inc.offset.end() - 1);
+    for (std::uint32_t f = 0; f < mesh.num_faces(); ++f) {
+        for (std::uint32_t v : mesh.faces[f]) {
+            inc.face[at[v]++] = f;
+        }
+    }
+    return inc;
+}
+
+// Wakes joined to the bodies they leave. A trailing edge that ends on another body (a wing's root
+// on a fuselage) sheds a strip whose inner edge runs along that body, or close to it: a free vortex
+// where the flow has none, and the body's panels beside it see it. Instead the wake meets the body
+// along the curve where the strip's plane cuts the body, from the trailing edge to the body's aft
+// end, and the doublet strength jumps across that curve on the body as it does across the wake.
+// The curve follows mesh edges, whose vertices are moved along the surface onto the plane (by less
+// than half an edge). Further strips of the same strength, one from each of the curve's edges,
+// carry the wake's inner edge along it: they sum to the wake between the curve and the strip's
+// straight inner edge, all in its plane. Gradient stencils do not cross the curve. Where the mesh
+// is too thin across the curve to take the move, the strips leave from just off the surface.
+void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours& nb,
+                  Geometry& g, Barriers& barrier) {
+    const std::size_t nv = pos.size(), nf = mesh.num_faces();
+    const std::size_t strips = g.wake.count();
+    if (strips == 0) {
+        return;
+    }
+    const Incidence inc = vertex_faces(mesh);
+    const Vec3d d = g.wake.direction;
+    std::vector<std::uint32_t> te_uses(nv, 0);
+    std::vector<bool> te_face(nf, false);
+    for (std::size_t s = 0; s < strips; ++s) {
+        ++te_uses[g.wake.edges[s][0]];
+        ++te_uses[g.wake.edges[s][1]];
+        te_face[g.wake.upper[s]] = te_face[g.wake.lower[s]] = true;
+    }
+    auto area_vector = [&](std::uint32_t f) {
+        const auto& v = mesh.faces[f];
+        return cross(pos[v[1]] - pos[v[0]], pos[v[2]] - pos[v[0]]);
+    };
+    auto centroid = [&](std::uint32_t f) {
+        const auto& v = mesh.faces[f];
+        return (pos[v[0]] + pos[v[1]] + pos[v[2]]) / 3.0;
+    };
+    auto mark = [&](std::uint32_t a, std::uint32_t b) {
+        for (std::uint32_t f : inc.of(a)) {
+            for (std::uint32_t k = 0; k < 3; ++k) {
+                const std::uint32_t p = mesh.faces[f][k], q = mesh.faces[f][(k + 1) % 3];
+                if ((p == a && q == b) || (p == b && q == a)) {
+                    barrier[f][k] = true;
+                }
+            }
+        }
+    };
+    const double cos_smooth = std::cos(25 * std::numbers::pi / 180);
+    const double kAft = std::sin(10 * std::numbers::pi / 180);
+    std::vector<bool> fixed(nv, false);  // on a cut: stays where it is from then on
+    std::unordered_set<std::uint32_t> touched;
+    // Adds a strip carrying strip s's wake edge from vertex p to vertex q, for a cut that leaves
+    // strip s's end a (else b).
+    auto carry = [&](std::size_t s, bool at_a, const Vec3d& p, const Vec3d& q) {
+        if (norm(cross(q - p, d)) <= 1e-6 * norm(q - p)) {
+            return;  // along the flow: no width
+        }
+        g.wake.a.push_back(at_a ? q : p);
+        g.wake.b.push_back(at_a ? p : q);
+        g.wake.upper.push_back(g.wake.upper[s]);
+        g.wake.lower.push_back(g.wake.lower[s]);
+    };
+    struct End {
+        std::size_t strip;
+        bool at_a;
+        std::uint32_t vertex;
+        double length;  // from its trailing edge
+    };
+    std::vector<End> ends;
+
+    auto unit_normal = [&](std::uint32_t f) { return normalized(area_vector(f)); };
+    auto vertex_normal = [&](std::uint32_t v) {
+        Vec3d n{};
+        for (std::uint32_t f : inc.of(v)) {
+            n = n + area_vector(f);
+        }
+        return normalized(n);
+    };
+    // A vertex lifted off the surface along its normal: by a thousandth of its longest edge, or
+    // more where the surface bends (enough to keep a strip to a neighbour clear of it).
+    auto lifted = [&](std::uint32_t v) {
+        const Vec3d n = vertex_normal(v);
+        double edge = 0, bend = 0;
+        for (std::uint32_t f : inc.of(v)) {
+            bend = std::max(bend, std::acos(std::clamp(dot(n, unit_normal(f)), -1.0, 1.0)));
+            for (std::uint32_t w : mesh.faces[f]) {
+                edge = std::max(edge, norm(pos[w] - pos[v]));
+            }
+        }
+        return pos[v] + n * (edge * std::max(1e-3, bend));
+    };
+    // Where a wake's edge leaves vertex v: on it where the surface faces aft (the strip leaves
+    // the surface at once), else just off it.
+    auto off = [&](std::uint32_t v) {
+        return dot(vertex_normal(v), d) > kAft ? pos[v] : lifted(v);
+    };
+    auto smooth_at = [&](std::uint32_t v, const Vec3d& nv) {
+        for (std::uint32_t f : inc.of(v)) {
+            if (dot(unit_normal(f), nv) <= cos_smooth) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // The step that moves vertex v by a unit distance along the plane's normal np while staying
+    // on the surface: within the tangent plane if v is smooth, along the crease if it lies on one
+    // sharp edge. None at a corner, or where the surface is nearly parallel to the plane.
+    auto surface_step = [&](std::uint32_t v, const Vec3d& nv,
+                            const Vec3d& np) -> std::optional<Vec3d> {
+        if (smooth_at(v, nv)) {
+            const double c = dot(np, nv), den = 1 - c * c;
+            if (den < 0.25) {
+                return std::nullopt;
+            }
+            return (np - nv * c) / den;
+        }
+        const Vec3d na = unit_normal(inc.of(v)[0]);
+        Vec3d nb2 = na;
+        for (std::uint32_t f : inc.of(v)) {
+            if (const Vec3d n = unit_normal(f); dot(n, na) < dot(nb2, na)) {
+                nb2 = n;
+            }
+        }
+        for (std::uint32_t f : inc.of(v)) {
+            const Vec3d n = unit_normal(f);
+            if (std::max(dot(n, na), dot(n, nb2)) <= cos_smooth) {
+                return std::nullopt;
+            }
+        }
+        const Vec3d t = normalized(cross(na, nb2));
+        const double den = dot(t, np);
+        if (std::abs(den) < 0.3) {
+            return std::nullopt;
+        }
+        return t / den;
+    };
+    // Moves the vertices to their targets and relaxes the smooth, free vertices within two rings
+    // of them along their tangent planes (a few Laplacian sweeps). Undoes it all and returns false
+    // if a face would shrink to a fifth or turn by more than 25 degrees.
+    auto relax = [&](const std::vector<std::pair<std::uint32_t, Vec3d>>& targets) {
+        std::vector<std::uint32_t> ring;
+        std::unordered_set<std::uint32_t> in_ring;
+        for (const auto& [u, x] : targets) {
+            ring.push_back(u);
+            in_ring.insert(u);
+        }
+        for (std::size_t level = 0, begin = 0; level < 2; ++level) {
+            const std::size_t end = ring.size();
+            for (std::size_t i = begin; i < end; ++i) {
+                for (std::uint32_t f : inc.of(ring[i])) {
+                    for (std::uint32_t w : mesh.faces[f]) {
+                        if (in_ring.insert(w).second) {
+                            ring.push_back(w);
+                        }
+                    }
+                }
+            }
+            begin = end;
+        }
+        std::unordered_map<std::uint32_t, Vec3d> before_face;
+        for (std::uint32_t v : ring) {
+            for (std::uint32_t f : inc.of(v)) {
+                before_face.emplace(f, area_vector(f));
+            }
+        }
+        std::vector<std::pair<std::uint32_t, Vec3d>> free;  // vertex, its normal
+        for (std::uint32_t v : ring) {
+            const Vec3d nv = vertex_normal(v);
+            if (!fixed[v] && te_uses[v] == 0 && smooth_at(v, nv)) {
+                free.emplace_back(v, nv);
+            }
+        }
+        std::vector<Vec3d> before(ring.size());
+        for (std::size_t i = 0; i < ring.size(); ++i) {
+            before[i] = pos[ring[i]];
+        }
+        for (const auto& [u, x] : targets) {
+            pos[u] = x;
+        }
+        for (int sweep = 0; sweep < 8; ++sweep) {
+            for (const auto& [v, nrm] : free) {
+                Vec3d sum{};
+                double count = 0;
+                for (std::uint32_t f : inc.of(v)) {
+                    for (std::uint32_t w : mesh.faces[f]) {
+                        if (w != v) {
+                            sum = sum + pos[w];
+                            count += 1;
+                        }
+                    }
+                }
+                const Vec3d step = sum / count - pos[v];
+                pos[v] = pos[v] + (step - nrm * dot(step, nrm)) * 0.5;
+            }
+        }
+        for (const auto& [f, a0] : before_face) {
+            const Vec3d a1 = area_vector(f);
+            if (!(norm(a1) > 0.2 * norm(a0) && dot(normalized(a0), normalized(a1)) > cos_smooth)) {
+                for (std::size_t i = 0; i < ring.size(); ++i) {
+                    pos[ring[i]] = before[i];
+                }
+                return false;
+            }
+        }
+        for (const auto& [f, a0] : before_face) {
+            touched.insert(f);
+        }
+        return true;
+    };
+
+    for (std::size_t s = 0; s < strips; ++s) {
+        for (int end = 0; end < 2; ++end) {
+            // The strip runs from a (the edge's second vertex) to b (its first).
+            const std::uint32_t J = g.wake.edges[s][end == 0 ? 1 : 0];
+            if (te_uses[J] != 1) {
+                continue;  // not the end of a run of trailing edges
+            }
+            const Vec3d pj = pos[J];
+            bool downstream = false;
+            for (std::uint32_t f : inc.of(J)) {
+                downstream = downstream || (!te_face[f] && dot(centroid(f) - pj, d) > 0);
+            }
+            if (!downstream) {
+                continue;  // a tip: nothing lies behind it
+            }
+            const Vec3d np = normalized(cross(g.wake.b[s] - g.wake.a[s], d));
+            auto side = [&](std::uint32_t v) { return dot(pos[v] - pj, np); };
+
+            // Where the plane cuts the surface downstream of J: the edges it crosses, in order.
+            struct Crossing {
+                std::uint32_t p, q;
+            };
+            auto progress = [&](const Crossing& c) {
+                const double sp = side(c.p), sq = side(c.q);
+                return dot(pos[c.p] + (pos[c.q] - pos[c.p]) * (sp / (sp - sq)) - pj, d);
+            };
+            auto crosses = [&](std::uint32_t p, std::uint32_t q) {
+                return (side(p) >= 0) != (side(q) >= 0);
+            };
+            auto steep = [&](std::uint32_t f) {  // the plane cuts the face cleanly
+                return std::abs(dot(normalized(area_vector(f)), np)) < 0.95;
+            };
+            std::uint32_t face = kNone;
+            Crossing first{};
+            double best = 0;
+            for (std::uint32_t f : inc.of(J)) {
+                const auto& v = mesh.faces[f];
+                const std::uint32_t k = v[0] == J ? 0 : v[1] == J ? 1 : 2;
+                const Crossing c{v[(k + 1) % 3], v[(k + 2) % 3]};
+                if (te_face[f] || !crosses(c.p, c.q) || !steep(f)) {
+                    continue;
+                }
+                if (const double pr = progress(c); pr > best) {
+                    best = pr, face = f, first = c;
+                }
+            }
+            if (face == kNone) {
+                continue;
+            }
+            std::vector<Crossing> path{first};
+            std::unordered_set<std::uint32_t> visited{face};
+            double top = best;
+            std::size_t at_top = 0;
+            while (path.size() < nf) {
+                const Crossing c = path.back();
+                std::uint32_t next = kNone;
+                for (std::uint32_t k = 0; k < 3; ++k) {
+                    const std::uint32_t p = mesh.faces[face][k], q = mesh.faces[face][(k + 1) % 3];
+                    if ((p == c.p && q == c.q) || (p == c.q && q == c.p)) {
+                        next = nb[face][k];
+                    }
+                }
+                if (next == kNone || te_face[next] || visited.contains(next) || !steep(next)) {
+                    break;
+                }
+                const auto& v = mesh.faces[next];
+                const std::uint32_t r = v[0] != c.p && v[0] != c.q   ? v[0]
+                                        : v[1] != c.p && v[1] != c.q ? v[1]
+                                                                     : v[2];
+                const Crossing e = crosses(c.p, r) ? Crossing{c.p, r} : Crossing{c.q, r};
+                path.push_back(e);
+                visited.insert(next);
+                face = next;
+                // Up to the aft-most point; past it the cut turns back upstream.
+                const double pr = progress(e);
+                if (pr > top + 1e-9 * g.length) {
+                    top = pr, at_top = path.size() - 1;
+                } else if (pr < top - 2 * g.body.size[next]) {
+                    break;
+                }
+            }
+            path.resize(at_top + 1);
+
+            // The mesh edges along the cut: of each crossed edge, the end nearer the plane, unless
+            // it lies on the wing itself (upstream of the trailing edge).
+            auto wing = [&](std::uint32_t v) {
+                if (dot(pos[v] - pj, d) <= 0) {
+                    return true;
+                }
+                return std::ranges::any_of(inc.of(v), [&](std::uint32_t f) { return te_face[f]; });
+            };
+            std::vector<std::uint32_t> chain{J};
+            for (const Crossing& c : path) {
+                const bool p_ok = !wing(c.p), q_ok = !wing(c.q);
+                const bool nearer_p = std::abs(side(c.p)) <= std::abs(side(c.q));
+                const std::uint32_t u = p_ok && (nearer_p || !q_ok) ? c.p : q_ok ? c.q : chain.back();
+                if (u == chain.back()) {
+                    continue;
+                }
+                if (std::ranges::find(chain, u) != chain.end()) {
+                    break;
+                }
+                chain.push_back(u);
+            }
+            // No shortcut skipped: a face with all three vertices on the cut would collapse.
+            auto adjacent = [&](std::uint32_t a, std::uint32_t b) {
+                for (std::uint32_t f : inc.of(a)) {
+                    if (std::ranges::find(mesh.faces[f], b) != mesh.faces[f].end()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (std::size_t q = 0; q + 2 < chain.size();) {
+                if (adjacent(chain[q], chain[q + 2])) {
+                    chain.erase(chain.begin() + static_cast<std::ptrdiff_t>(q + 1));
+                } else {
+                    ++q;
+                }
+            }
+            // Where the surface runs with the flow, strips from the cut's edges would lie on it:
+            // there its vertices move onto the plane along the surface, within the tangent plane
+            // at smooth vertices, along the crease at a sharp edge's, and the smooth vertices
+            // around them relax along the surface to keep the faces' shapes. Where it faces aft
+            // (a tail cone), the strips leave it at once and the vertices stay. A vertex that
+            // should move but cannot (a corner, a trailing edge's, another cut's) ends the cut.
+            std::vector<std::pair<std::uint32_t, Vec3d>> targets;
+            std::size_t keep = 1;
+            for (; keep < chain.size(); ++keep) {
+                const std::uint32_t u = chain[keep];
+                const double su = side(u);
+                if (std::abs(su) <= 1e-9 * g.length) {
+                    continue;
+                }
+                const Vec3d nu = vertex_normal(u);
+                if (dot(nu, d) > kAft) {
+                    continue;
+                }
+                if (te_uses[u] > 0 || fixed[u]) {
+                    break;
+                }
+                const auto step = surface_step(u, nu, np);
+                if (!step) {
+                    break;
+                }
+                targets.emplace_back(u, pos[u] - *step * su);
+            }
+            chain.resize(keep);
+            for (std::uint32_t u : chain) {
+                fixed[u] = true;
+            }
+            // Where the mesh cannot take the move (a face would shrink or turn over: cells thin
+            // across the cut), the wake's edge runs just off the surface instead, from those
+            // vertices lifted along their normals.
+            std::vector<Vec3d> at(chain.size());
+            const bool lift = !targets.empty() && !relax(targets);
+            for (std::size_t q = 0; q < chain.size(); ++q) {
+                const bool target = std::ranges::any_of(
+                    targets, [&](const auto& t) { return t.first == chain[q]; });
+                at[q] = lift && target ? lifted(chain[q]) : pos[chain[q]];
+            }
+
+            // The wake's inner edge along the cut: strips of the same strength from its edges,
+            // oriented so that their rays cancel in pairs (an edge along the flow adds nothing).
+            const bool at_a = end == 0;
+            for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
+                mark(chain[i], chain[i + 1]);
+                carry(s, at_a, at[i], at[i + 1]);
+            }
+            if (chain.size() > 1) {
+                ends.push_back({s, at_a, chain.back(), norm(pos[chain.back()] - pj)});
+            }
+        }
+    }
+    // Cuts that end close together, next to their lengths (a wing's two roots meeting under or
+    // behind the fuselage), are joined along the shortest path of mesh edges: their wakes' inner
+    // edges then leave the body at one point rather than as a close pair of free vortices.
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        for (std::size_t j = i + 1; j < ends.size(); ++j) {
+            const std::uint32_t vi = ends[i].vertex, vj = ends[j].vertex;
+            const double gap = norm(pos[vi] - pos[vj]);
+            if (vi == vj || gap > 0.25 * std::min(ends[i].length, ends[j].length)) {
+                continue;
+            }
+            double reach = 1.5 * gap;
+            for (std::uint32_t f : inc.of(vj)) {
+                reach = std::max(reach, 1.5 * gap + 2 * g.body.size[f]);
+            }
+            // Dijkstra from vi, within the ball of radius `reach` about vj.
+            std::unordered_map<std::uint32_t, std::pair<double, std::uint32_t>> best{{vi, {0, vi}}};
+            std::vector<std::pair<double, std::uint32_t>> open{{0, vi}};
+            while (!open.empty()) {
+                std::ranges::pop_heap(open, std::greater<>());
+                const auto [dist, v] = open.back();
+                open.pop_back();
+                if (v == vj) {
+                    break;
+                }
+                if (dist > best[v].first) {
+                    continue;
+                }
+                for (std::uint32_t f : inc.of(v)) {
+                    for (std::uint32_t w : mesh.faces[f]) {
+                        const double dw = dist + norm(pos[w] - pos[v]);
+                        if (w == v || norm(pos[w] - pos[vj]) > reach) {
+                            continue;
+                        }
+                        if (auto it = best.find(w); it == best.end() || dw < it->second.first) {
+                            best[w] = {dw, v};
+                            open.emplace_back(dw, w);
+                            std::ranges::push_heap(open, std::greater<>());
+                        }
+                    }
+                }
+            }
+            if (!best.contains(vj)) {
+                continue;
+            }
+            for (std::uint32_t w = vj; w != vi;) {
+                const std::uint32_t v = best[w].second;
+                mark(v, w);
+                carry(ends[i].strip, ends[i].at_a, off(v), off(w));
+                w = v;
+            }
+            ends[i].vertex = vj;
+        }
+    }
+    for (std::uint32_t f : touched) {
+        const auto& v = mesh.faces[f];
+        g.body.set(f, pos[v[0]], pos[v[1]], pos[v[2]]);
+    }
+}
+
 }  // namespace
 
 void PanelSet::resize(std::size_t n) {
@@ -133,11 +607,14 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
     }
     g.origin = (lo + hi) * 0.5;
     g.length = norm(hi - lo);
-    auto vertex = [&](std::uint32_t i) { return mesh.vertices[i] - g.origin; };
+    std::vector<Vec3d> pos(mesh.vertices.size());
+    for (std::size_t i = 0; i < pos.size(); ++i) {
+        pos[i] = mesh.vertices[i] - g.origin;
+    }
     g.body.resize(mesh.num_faces());
     parallel_for(mesh.num_faces(), [&](std::size_t i) {
         const auto& f = mesh.faces[i];
-        g.body.set(i, vertex(f[0]), vertex(f[1]), vertex(f[2]));
+        g.body.set(i, pos[f[0]], pos[f[1]], pos[f[2]]);
     });
 
     const Neighbours nb = face_neighbours(mesh);
@@ -160,7 +637,7 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
                     continue;  // not sharp enough
                 }
                 const std::uint32_t ia = mesh.faces[f1][k], ib = mesh.faces[f1][(k + 1) % 3];
-                const Vec3d a = vertex(ia), b = vertex(ib);
+                const Vec3d a = pos[ia], b = pos[ib];
                 const Vec3d mid = (a + b) * 0.5;
                 if (dot(n1, g.body.centroid[f2] - mid) > 0) {
                     continue;  // concave
@@ -188,6 +665,9 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
                     }
                 }
             }
+        }
+        if (options.attach) {
+            attach_wakes(mesh, pos, nb, g, barrier);
         }
     }
     for (std::uint32_t f = 0; f < mesh.num_faces(); ++f) {
