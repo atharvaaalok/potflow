@@ -96,7 +96,8 @@ struct Solver::Impl {
         }
         // GPU iterations cost little next to a wider preconditioner's set-up (M4 Max, 37k-panel
         // wing: radius 1 takes 28 iterations instead of 21, and the first solve 117 ms instead of
-        // 189). CPU iterations cost more (129k-panel wing: radius 2 takes 27 iterations instead of
+        // 189; on NVIDIA GPUs the radius is the blocks' reach, src/backends/blocks.hpp). CPU
+        // iterations cost more (129k-panel wing: radius 2 takes 27 iterations instead of
         // 32; 2.16 s for the first solve and 1.88 for the next instead of 2.38 and 2.33).
         const std::string name = backend->name();
         const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
@@ -133,7 +134,8 @@ struct Solver::Impl {
     // building it; bodies with thin regions do not.
     static constexpr int kUnaidedIterations = 10;
 
-    // GMRES on the backend's device if it can, else on the host with the ILU preconditioner.
+    // GMRES on the backend's device if it can (with its own preconditioner), else on the host with
+    // the ILU.
     std::unique_ptr<detail::Krylov> krylov(const std::vector<double>& rhs, double* mu, int k,
                                            int restart) {
         if (auto device = backend->krylov(rhs.data(), k, restart, radius)) {

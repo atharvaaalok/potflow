@@ -170,6 +170,39 @@ TEST_CASE("cuda backend matches the reference operators") {
     o.tree_theta = 0.5;
     compare(g, *ref, *detail::make_cuda_backend(g, o), 2e-3);
 }
+
+TEST_CASE("cuda backend solves like the cpu, with GMRES and its preconditioner on the GPU") {
+    std::string why;
+    if (!detail::make_cuda_backend(wing_geometry(), {}, &why)) {
+        CHECK_MESSAGE((why.starts_with("no ") || why.find("too old") != std::string::npos), why);
+        return;
+    }
+    const TriMesh mesh = shapes::naca_wing("2412", 1, 6, 48, 64);
+    SolverOptions co;
+    co.backend = potflow::Backend::Cpu;
+    co.wake_direction = Vec3d{1, 0, 0};
+    SolverOptions go = co;
+    go.backend = potflow::Backend::Cuda;
+    // Two systems at once: GMRES runs them in lockstep on the GPU.
+    std::vector<Conditions> cs(2);
+    cs[0].velocity = {std::cos(0.07), 0, std::sin(0.07)};
+    cs[1].velocity = normalized(Vec3d{1, 0.1, 0.03});
+    const std::vector<Result> rc = Solver(mesh, co).solve_all(cs);
+    Solver gpu(mesh, go);
+    const std::vector<Result> rg = gpu.solve_all(cs);
+    CHECK(gpu.stats().backend.starts_with("cuda"));
+    for (std::size_t c = 0; c < cs.size(); ++c) {
+        double sq = 0;
+        for (std::size_t i = 0; i < rc[c].cp.size(); ++i) {
+            sq += (rg[c].cp[i] - rc[c].cp[i]) * (rg[c].cp[i] - rc[c].cp[i]);
+        }
+        CHECK(std::sqrt(sq / static_cast<double>(rc[c].cp.size())) < 5e-3);
+        CHECK(std::abs(rg[c].force.z - rc[c].force.z) < 2e-3 * std::abs(rc[0].force.z));
+        CHECK(rg[c].residual < 1e-6);
+        // Unpreconditioned, this wing takes over 100 iterations.
+        CHECK(rg[c].iterations < 25);
+    }
+}
 #endif
 
 TEST_CASE("the treecode solves like the dense sums") {

@@ -47,8 +47,9 @@ struct SolverOptions {
     std::optional<double> tree_theta;
 
     // Preconditioning: incomplete LU of the operator restricted to panels closer than this many
-    // panel radii. Larger takes fewer iterations but more memory and set-up time; 0 turns it off.
-    // Unset: 1 on GPUs, where iterations are cheap, otherwise 2.
+    // panel radii; on NVIDIA GPUs, dense blocks of panel clusters, each with the panels within
+    // this many panel sizes of it. Larger takes fewer iterations but more memory and set-up time;
+    // 0 turns it off. Unset: 1 on GPUs, where iterations are cheap, otherwise 2.
     std::optional<double> preconditioner_radius;
 
     double tolerance = 1e-6;  // relative residual of the linear solve

@@ -584,3 +584,505 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     g[3 * i + 1] = acc[1] + part.y;
     g[3 * i + 2] = acc[2] + part.z;
 }
+
+// ---- The block preconditioner (src/backends/blocks.hpp): restricted additive Schwarz.
+
+namespace {
+
+constexpr unsigned kMaxK = 6;          // right-hand sides at a time, as in cuda_backend.cpp
+constexpr unsigned kPanelWidth = 16;   // columns the LU factors at a time
+constexpr unsigned kMaxBasis = 64;     // GMRES's restart + 1, at most
+
+}  // namespace
+
+// The blocks, as cuda_backend.cpp passes them.
+struct BlockArgs {
+    const unsigned* offset;             // block b's panels are panel[offset[b] .. offset[b + 1])
+    const unsigned* panel;              // sorted positions, each block's core first
+    const unsigned long long* matrix;   // where block b's factors start
+    float* factors;                     // each block's matrix, then its LU factors, column-major
+    unsigned* perm;                     // row r of block b's factors is its row perm[offset[b] + r]
+};
+
+// One vector of each active system (GMRES's systems still iterating).
+struct Vectors {
+    double* p[kMaxK];
+};
+struct ConstVectors {
+    const double* p[kMaxK];
+};
+
+// Each block's dense matrix: the operator restricted to the block's panels, the wake strips their
+// strengths feed included. Grid: (blocks, tiles of entries).
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_block_assemble(const PanelRecord* __restrict__ panels,
+                      const StripRecord* __restrict__ strips,
+                      const unsigned* __restrict__ strip_offset, const int* __restrict__ strip_of,
+                      BlockArgs b, Params prm) {
+    const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
+    const unsigned* __restrict__ P = b.panel + first;
+    float* __restrict__ A = b.factors + b.matrix[blk];
+    const V3<float> e = v3(prm.dir);
+    for (unsigned q = blockIdx.y * kGroup + threadIdx.x; q < s * s; q += gridDim.y * kGroup) {
+        const unsigned i = P[q % s], j = P[q / s];
+        const V3<float> x = v3(panels[i].c);
+        float a = near_doublet(panels, j, i, x.x, x.y, x.z);
+        for (unsigned w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
+            const int id = strip_of[w];
+            const StripRecord& st = strips[abs(id) - 1];
+            const float om = pf::solid_angle_strip(x, v3(st.a), v3(st.b), e);
+            a += id > 0 ? om : -om;
+        }
+        A[q] = a;
+    }
+}
+
+// Each block's LU factorization with partial pivoting, in place: one thread block per block,
+// right-looking, kPanelWidth columns at a time. The panel being factored and the rows of U it
+// yields are staged in shared memory ((2 s - kPanelWidth) kPanelWidth floats, dynamic), from where
+// the trailing update reads them.
+extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
+    extern __shared__ float stage[];
+    __shared__ float best_v[kGroup / 32];
+    __shared__ unsigned best_i[kGroup / 32];
+    __shared__ unsigned piv[kPanelWidth];
+    const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
+    float* __restrict__ A = b.factors + b.matrix[blk];
+    unsigned* __restrict__ perm = b.perm + first;
+    const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    for (unsigned r = tid; r < s; r += kGroup) {
+        perm[r] = r;
+    }
+    for (unsigned c0 = 0; c0 < s; c0 += kPanelWidth) {
+        const unsigned w = min(kPanelWidth, s - c0), rows = s - c0, rest = rows - w;
+        float* __restrict__ L = stage;                       // the panel: L[r + c * rows]
+        float* __restrict__ U = stage + rows * kPanelWidth;  // U's new rows: U[k + c * kPanelWidth]
+        __syncthreads();  // the previous step is done with the stage and with A
+        for (unsigned q = tid; q < rows * w; q += kGroup) {
+            L[q] = A[c0 + q % rows + (c0 + q / rows) * s];
+        }
+        __syncthreads();
+        for (unsigned c = 0; c < w; ++c) {
+            // The pivot: the largest entry of column c on or below the diagonal, the first if tied.
+            float bv = -1.0f;
+            unsigned bi = c;
+            for (unsigned r = c + tid; r < rows; r += kGroup) {
+                const float v = fabsf(L[r + c * rows]);
+                if (v > bv) {
+                    bv = v;
+                    bi = r;
+                }
+            }
+            for (unsigned off = 16; off > 0; off /= 2) {
+                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+                const unsigned oi = __shfl_down_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                best_v[warp] = bv;
+                best_i[warp] = bi;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                for (unsigned q = 1; q < kGroup / 32; ++q) {
+                    if (best_v[q] > bv || (best_v[q] == bv && best_i[q] < bi)) {
+                        bv = best_v[q];
+                        bi = best_i[q];
+                    }
+                }
+                piv[c] = bi;
+                if (bi != c) {
+                    for (unsigned k = 0; k < w; ++k) {
+                        const float t = L[c + k * rows];
+                        L[c + k * rows] = L[bi + k * rows];
+                        L[bi + k * rows] = t;
+                    }
+                    const unsigned t = perm[c0 + c];
+                    perm[c0 + c] = perm[c0 + bi];
+                    perm[c0 + bi] = t;
+                }
+                if (L[c + c * rows] == 0.0f) {
+                    L[c + c * rows] = -kTwoPi;  // keep the factors invertible
+                }
+            }
+            __syncthreads();
+            const float inv = 1.0f / L[c + c * rows];
+            for (unsigned r = c + 1 + tid; r < rows; r += kGroup) {
+                const float l = L[r + c * rows] * inv;
+                L[r + c * rows] = l;
+                for (unsigned k = c + 1; k < w; ++k) {
+                    L[r + k * rows] = fmaf(-l, L[c + k * rows], L[r + k * rows]);
+                }
+            }
+            __syncthreads();
+        }
+        // The panel back into A, and its row swaps applied to A's other columns.
+        for (unsigned q = tid; q < rows * w; q += kGroup) {
+            A[c0 + q % rows + (c0 + q / rows) * s] = L[q];
+        }
+        for (unsigned col = tid; col < s; col += kGroup) {
+            if (col >= c0 && col < c0 + w) {
+                continue;
+            }
+            float* a = A + col * s + c0;
+            for (unsigned c = 0; c < w; ++c) {
+                const unsigned p = piv[c];
+                if (p != c) {
+                    const float t = a[c];
+                    a[c] = a[p];
+                    a[p] = t;
+                }
+            }
+        }
+        __syncthreads();
+        // U's rows c0 .. c0 + w: the panel's unit lower triangle solved for each later column.
+        for (unsigned q = tid; q < rest; q += kGroup) {
+            float* a = A + (c0 + w + q) * s + c0;
+            float u[kPanelWidth];
+#pragma unroll
+            for (unsigned k = 0; k < kPanelWidth; ++k) {
+                if (k < w) {
+                    float t = a[k];
+#pragma unroll
+                    for (unsigned l = 0; l < k; ++l) {
+                        t = fmaf(-L[k + l * rows], u[l], t);
+                    }
+                    u[k] = t;
+                    a[k] = t;
+                    U[k + q * kPanelWidth] = t;
+                }
+            }
+        }
+        __syncthreads();
+        // The trailing matrix minus the panel's L times U's new rows.
+        for (unsigned q = tid; q < rest * rest; q += kGroup) {
+            const unsigned r = w + q % rest, c = q / rest;
+            float acc = 0.0f;
+#pragma unroll
+            for (unsigned k = 0; k < kPanelWidth; ++k) {
+                if (k < w) {
+                    acc = fmaf(L[r + k * rows], U[k + c * kPanelWidth], acc);
+                }
+            }
+            A[c0 + r + (c0 + w + c) * s] -= acc;
+        }
+    }
+}
+
+// z = M^-1 v for the active systems' vectors (k of them, sorted order): each block solves its
+// factors for v restricted to its panels and keeps the solution on its core. One thread block per
+// block, the unknowns in shared memory (k s floats, dynamic). The triangular solves go 32 columns
+// at a time: warp 0 solves the diagonal triangle, holding a row of it per lane, then all threads
+// update the rows beyond it, whose loads do not wait on one another.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_block_solve(BlockArgs b, const unsigned* __restrict__ core,
+                   const unsigned* __restrict__ core_size, ConstVectors v, Vectors z, unsigned k) {
+    extern __shared__ float x[];
+    const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
+    const unsigned tid = threadIdx.x, lane = tid % 32;
+    const float* __restrict__ A = b.factors + b.matrix[blk];
+    const unsigned* __restrict__ P = b.panel + first;
+    const unsigned* __restrict__ perm = b.perm + first;
+    for (unsigned q = tid; q < k * s; q += kGroup) {
+        x[q] = static_cast<float>(v.p[q / s][P[perm[q % s]]]);
+    }
+    __syncthreads();
+    // L, unit lower triangular, from the top.
+    for (unsigned c0 = 0; c0 < s; c0 += 32) {
+        const unsigned w = min(32u, s - c0);
+        if (tid < 32) {
+            const unsigned r = c0 + min(lane, w - 1);
+            float row[32];
+#pragma unroll
+            for (unsigned c = 0; c < 32; ++c) {
+                row[c] = c < lane && lane < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            for (unsigned q = 0; q < k; ++q) {
+                float xr = x[q * s + r];
+#pragma unroll
+                for (unsigned c = 0; c < 32; ++c) {
+                    xr = fmaf(-row[c], __shfl_sync(0xffffffffu, xr, c), xr);
+                }
+                if (lane < w) {
+                    x[q * s + r] = xr;
+                }
+            }
+        }
+        __syncthreads();
+        for (unsigned r = c0 + w + tid; r < s; r += kGroup) {
+            float l[32];
+#pragma unroll
+            for (unsigned c = 0; c < 32; ++c) {
+                l[c] = c < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            for (unsigned q = 0; q < k; ++q) {
+                float acc = x[q * s + r];
+#pragma unroll
+                for (unsigned c = 0; c < 32; ++c) {
+                    acc = fmaf(-l[c], x[q * s + c0 + min(c, w - 1)], acc);
+                }
+                x[q * s + r] = acc;
+            }
+        }
+        __syncthreads();
+    }
+    // U, from the bottom.
+    for (unsigned c0 = (s - 1) / 32 * 32;; c0 -= 32) {
+        const unsigned w = min(32u, s - c0);
+        if (tid < 32) {
+            const unsigned r = c0 + min(lane, w - 1);
+            float row[32];
+#pragma unroll
+            for (unsigned c = 0; c < 32; ++c) {
+                row[c] = c > lane && c < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            // Lanes past the panel's last row hold zeros throughout.
+            const float inv = lane < w ? 1.0f / A[r + r * s] : 0.0f;
+            for (unsigned q = 0; q < k; ++q) {
+                float xr = x[q * s + r];
+#pragma unroll
+                for (int c = 31; c >= 0; --c) {
+                    if (lane == static_cast<unsigned>(c)) {
+                        xr *= inv;
+                    }
+                    const float xc = __shfl_sync(0xffffffffu, xr, c);
+                    if (lane < static_cast<unsigned>(c)) {
+                        xr = fmaf(-row[c], xc, xr);
+                    }
+                }
+                if (lane < w) {
+                    x[q * s + r] = xr;
+                }
+            }
+        }
+        __syncthreads();
+        for (unsigned r = tid; r < c0; r += kGroup) {
+            float u[32];
+#pragma unroll
+            for (unsigned c = 0; c < 32; ++c) {
+                u[c] = c < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            for (unsigned q = 0; q < k; ++q) {
+                float acc = x[q * s + r];
+#pragma unroll
+                for (unsigned c = 0; c < 32; ++c) {
+                    acc = fmaf(-u[c], x[q * s + c0 + min(c, w - 1)], acc);
+                }
+                x[q * s + r] = acc;
+            }
+        }
+        __syncthreads();
+        if (c0 == 0) {
+            break;
+        }
+    }
+    const unsigned cf = core[blk], cs = core_size[blk];
+    for (unsigned q = tid; q < k * cs; q += kGroup) {
+        z.p[q / cs][cf + q % cs] = x[(q / cs) * s + q % cs];
+    }
+}
+
+// ---- GMRES's vector operations (src/core/gmres.hpp) on the active systems' vectors, in double.
+// Reductions add fixed chunks in a fixed order, so their results do not depend on timing.
+
+namespace {
+
+constexpr unsigned kChunk = 8 * kGroup;  // elements per thread block in the reductions
+
+// The sum of v over the thread block, in thread 0.
+__device__ __forceinline__ double block_sum(double v) {
+    __shared__ double part[kGroup / 32];
+    for (unsigned off = 16; off > 0; off /= 2) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (threadIdx.x % 32 == 0) {
+        part[threadIdx.x / 32] = v;
+    }
+    __syncthreads();
+    double sum = 0.0;
+    if (threadIdx.x == 0) {
+        for (unsigned w = 0; w < kGroup / 32; ++w) {
+            sum += part[w];
+        }
+    }
+    __syncthreads();
+    return sum;
+}
+
+// The parts (one per chunk) of the dot products of w (8 elements per thread) with count vectors
+// of length n, one after another from v: part[l * gridDim.x + chunk].
+__device__ __forceinline__ void chunk_dots(const double* __restrict__ v, unsigned count,
+                                           const double (&w)[8], unsigned base, unsigned n,
+                                           double* __restrict__ part) {
+    for (unsigned l = 0; l < count; ++l) {
+        const double* vl = v + static_cast<size_t>(l) * n;
+        double acc = 0.0;
+#pragma unroll
+        for (unsigned k = 0; k < 8; ++k) {
+            const unsigned i = base + k * kGroup;
+            if (i < n) {
+                acc = fma(vl[i], w[k], acc);
+            }
+        }
+        acc = block_sum(acc);
+        if (threadIdx.x == 0) {
+            part[l * gridDim.x + blockIdx.x] = acc;
+        }
+    }
+}
+
+}  // namespace
+
+// s (k x n, float) <- the vectors v, the operator's input. Grid: (elements, systems).
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_to_float(ConstVectors v, float* __restrict__ s, unsigned n) {
+    const unsigned i = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
+    if (i < n) {
+        s[c * n + i] = static_cast<float>(v.p[c][i]);
+    }
+}
+
+// sw (k x strips) <- s[upper] - s[lower]: the wake strips' strengths.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_strip_strengths(const float* __restrict__ s, const unsigned* __restrict__ upper,
+                       const unsigned* __restrict__ lower, float* __restrict__ sw, unsigned n,
+                       unsigned strips) {
+    const unsigned w = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
+    if (w < strips) {
+        sw[c * strips + w] = s[c * n + upper[w]] - s[c * n + lower[w]];
+    }
+}
+
+// r = b - y (y: the operator's output, stride apart), and parts of |r|^2: part[c * chunks + chunk].
+// Grid: (chunks, systems).
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_gm_residual(ConstVectors b, const double* __restrict__ y, unsigned stride, Vectors r,
+                   unsigned n, double* __restrict__ part) {
+    const unsigned c = blockIdx.y, base = blockIdx.x * kChunk + threadIdx.x;
+    double acc = 0.0;
+#pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        const unsigned i = base + k * kGroup;
+        if (i < n) {
+            const double v = b.p[c][i] - y[static_cast<size_t>(c) * stride + i];
+            r.p[c][i] = v;
+            acc = fma(v, v, acc);
+        }
+    }
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) {
+        part[c * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+// Parts of the dot products of w with each system's count basis vectors (one after another from
+// basis): part[(c * count + l) * chunks + chunk]. Grid: (chunks, systems).
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_gm_dots(ConstVectors basis, unsigned count, ConstVectors w, unsigned n,
+               double* __restrict__ part) {
+    const unsigned c = blockIdx.y, base = blockIdx.x * kChunk + threadIdx.x;
+    double wi[8];
+#pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        const unsigned i = base + k * kGroup;
+        wi[k] = i < n ? w.p[c][i] : 0.0;
+    }
+    chunk_dots(basis.p[c], count, wi, base, n, part + c * count * gridDim.x);
+}
+
+// w_out = w_in - sum_l h_l V_l over each system's count basis vectors (its h at h + c * hstride),
+// then parts of either w_out's dot products with them (as pf_gm_dots) or, if norm, of |w_out|^2.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_gm_subtract(ConstVectors basis, unsigned count, const double* __restrict__ h,
+                   unsigned hstride, ConstVectors w_in, Vectors w_out, unsigned n,
+                   double* __restrict__ part, unsigned norm) {
+    __shared__ double hs[kMaxBasis];
+    const unsigned c = blockIdx.y, base = blockIdx.x * kChunk + threadIdx.x;
+    for (unsigned l = threadIdx.x; l < count; l += kGroup) {
+        hs[l] = h[c * hstride + l];
+    }
+    __syncthreads();
+    double wi[8];
+#pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        const unsigned i = base + k * kGroup;
+        wi[k] = i < n ? w_in.p[c][i] : 0.0;
+    }
+    const double* v = basis.p[c];
+    for (unsigned l = 0; l < count; ++l) {
+        const double* vl = v + static_cast<size_t>(l) * n;
+        const double hl = hs[l];
+#pragma unroll
+        for (unsigned k = 0; k < 8; ++k) {
+            const unsigned i = base + k * kGroup;
+            if (i < n) {
+                wi[k] = fma(-hl, vl[i], wi[k]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        const unsigned i = base + k * kGroup;
+        if (i < n) {
+            w_out.p[c][i] = wi[k];
+        }
+    }
+    if (norm != 0) {
+        double acc = 0.0;
+#pragma unroll
+        for (unsigned k = 0; k < 8; ++k) {
+            acc = fma(wi[k], wi[k], acc);
+        }
+        acc = block_sum(acc);
+        if (threadIdx.x == 0) {
+            part[c * gridDim.x + blockIdx.x] = acc;
+        }
+    } else {
+        chunk_dots(v, count, wi, base, n, part + c * count * gridDim.x);
+    }
+}
+
+// out[c * ostride + l] = the sum of item (c, l)'s chunks parts, in order: part[(c * count + l) *
+// chunks + chunk]. One thread per item.
+extern "C" __global__ void pf_gm_sum(const double* __restrict__ part, unsigned count,
+                                     unsigned chunks, unsigned items, double* __restrict__ out,
+                                     unsigned ostride) {
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= items) {
+        return;
+    }
+    const double* p = part + static_cast<size_t>(t) * chunks;
+    double sum = 0.0;
+    for (unsigned q = 0; q < chunks; ++q) {
+        sum += p[q];
+    }
+    out[(t / count) * ostride + t % count] = sum;
+}
+
+// v /= sqrt(norm2[c * stride]) for each system c, unless that is 0.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_gm_scale(Vectors v, const double* __restrict__ norm2, unsigned stride, unsigned n) {
+    const unsigned i = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
+    const double s2 = norm2[c * stride];
+    if (i < n && s2 > 0.0) {
+        v.p[c][i] /= sqrt(s2);
+    }
+}
+
+// x += sum_l y_l Z_l for one system (count vectors Z_l one after another).
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_gm_update(double* __restrict__ x, const double* __restrict__ z,
+                 const double* __restrict__ y, unsigned count, unsigned n) {
+    const unsigned i = blockIdx.x * kGroup + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    double acc = 0.0;
+    for (unsigned l = 0; l < count; ++l) {
+        acc = fma(y[l], z[static_cast<size_t>(l) * n + i], acc);
+    }
+    x[i] += acc;
+}

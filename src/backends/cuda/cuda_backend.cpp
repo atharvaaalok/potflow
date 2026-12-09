@@ -7,15 +7,19 @@
 #include <dlfcn.h>
 
 #include <algorithm>
-#include <memory>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
+#include "backends/blocks.hpp"
 #include "backends/panel_data.hpp"
 #include "backends/treecode.hpp"
 #include "core/backend.hpp"
@@ -30,7 +34,15 @@ alignas(8) const unsigned char kImage[] = {
     ;
 
 constexpr int kMaxK = 6;
-constexpr std::size_t kGroup = 256;  // threads per block, as in kernels.cu
+constexpr std::size_t kGroup = 256;        // threads per block, as in kernels.cu
+constexpr std::size_t kChunk = 8 * kGroup;  // elements per block in kernels.cu's reductions
+constexpr int kMaxBasis = 64;              // GMRES's restart + 1, at most, as in kernels.cu
+constexpr std::size_t kPanelWidth = 16;    // columns the block LU factors at a time, as there
+// The block preconditioner's cores and cap (src/backends/blocks.hpp); the cap keeps the LU's
+// staging within the 48 KB of shared memory every GPU gives a block.
+constexpr std::size_t kBlockCore = 256;
+constexpr std::size_t kBlockCap = 384;
+static_assert((2 * kBlockCap - kPanelWidth) * kPanelWidth * sizeof(float) + 256 <= 48 * 1024);
 
 struct Params {
     std::uint32_t n, npad, strips, m;
@@ -113,6 +125,10 @@ struct Device {
     CUfunction source_tree[kMaxK + 1] = {};
     CUfunction leaf_moments = nullptr, shift_moments = nullptr;
     CUfunction velocity = nullptr;
+    CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
+    CUfunction to_float = nullptr, strip_strengths = nullptr;
+    CUfunction gm_residual = nullptr, gm_dots = nullptr, gm_subtract = nullptr, gm_sum = nullptr;
+    CUfunction gm_scale = nullptr, gm_update = nullptr;
     std::string name;
     std::size_t threads = 0;  // resident threads the GPU can hold
     std::string error;
@@ -172,10 +188,27 @@ struct Device {
                 return;
             }
         }
-        if (api.cuModuleGetFunction(&velocity, mod, "pf_velocity") != 0 ||
-            api.cuModuleGetFunction(&leaf_moments, mod, "pf_leaf_moments") != 0 ||
-            api.cuModuleGetFunction(&shift_moments, mod, "pf_shift_moments") != 0) {
-            error = "CUDA kernel missing";
+        const std::pair<CUfunction*, const char*> named[] = {
+            {&velocity, "pf_velocity"},
+            {&leaf_moments, "pf_leaf_moments"},
+            {&shift_moments, "pf_shift_moments"},
+            {&block_assemble, "pf_block_assemble"},
+            {&block_lu, "pf_block_lu"},
+            {&block_solve, "pf_block_solve"},
+            {&to_float, "pf_to_float"},
+            {&strip_strengths, "pf_strip_strengths"},
+            {&gm_residual, "pf_gm_residual"},
+            {&gm_dots, "pf_gm_dots"},
+            {&gm_subtract, "pf_gm_subtract"},
+            {&gm_sum, "pf_gm_sum"},
+            {&gm_scale, "pf_gm_scale"},
+            {&gm_update, "pf_gm_update"},
+        };
+        for (const auto& [fn, kernel] : named) {
+            if (api.cuModuleGetFunction(fn, mod, kernel) != 0) {
+                error = std::string("CUDA kernel missing: ") + kernel;
+                return;
+            }
         }
     }
 
@@ -224,6 +257,10 @@ public:
             size_ = bytes;
         }
         return ptr_;
+    }
+    template <class T>
+    CUdeviceptr upload(const std::vector<T>& v) {
+        return upload(v.data(), v.size() * sizeof(T));
     }
     CUdeviceptr upload(const void* data, std::size_t bytes) {
         ensure(bytes);
@@ -282,6 +319,18 @@ struct TreeArgs {
     std::uint32_t nodes;
 };
 
+// The block preconditioner's arguments, as kernels.cu declares them.
+struct BlockArgs {
+    CUdeviceptr offset, panel, matrix, factors, perm;
+};
+
+// One vector of each active system, as kernels.cu's Vectors and ConstVectors.
+struct Vectors {
+    CUdeviceptr p[kMaxK] = {};
+};
+
+class CudaKrylov;
+
 class CudaBackend final : public Backend {
 public:
     // The treecode pays off from about this many panels (L40S, solves: 1.3 times as fast at 37k
@@ -295,7 +344,8 @@ public:
           tx_(dev), ty_(dev), tz_(dev), strips_(dev), s_(dev), sw_(dev), sigma_(dev), points_(dev),
           out_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
           area_(dev), moments_(dev), basis_(dev), leaves_(dev), leaf_range_(dev), left_(dev),
-          right_(dev), level_(dev), hs_(dev), hsw_(dev), hout_(dev) {
+          right_(dev), level_(dev), strip_upper_(dev), strip_lower_(dev), hs_(dev), hsw_(dev),
+          hout_(dev) {
         // Small problems split each target's panel sum over several blocks, so that the GPU has
         // about twice the threads it can hold resident.
         splits_ = std::clamp<std::size_t>(2 * dev.threads / d_.npad, 1,
@@ -306,6 +356,8 @@ public:
         ty_.upload(d_.ty.data(), d_.npad * sizeof(float));
         tz_.upload(d_.tz.data(), d_.npad * sizeof(float));
         strips_.upload(d_.strips.data(), d_.strips.size() * sizeof(StripRecord));
+        strip_upper_.upload(d_.strip_upper);
+        strip_lower_.upload(d_.strip_lower);
         params_.n = static_cast<std::uint32_t>(d_.n);
         params_.npad = static_cast<std::uint32_t>(d_.npad);
         params_.strips = static_cast<std::uint32_t>(d_.strips.size());
@@ -351,23 +403,14 @@ public:
             const std::size_t nsw = static_cast<std::size_t>(kk) * d_.strips.size();
             float* sw = hsw_.ensure(nsw);
             strip_strengths(d_, s, kk, sw);
-            CUdeviceptr ds = s_.upload(s, count * sizeof(float));
-            CUdeviceptr dsw = sw_.upload(sw, nsw * sizeof(float));
-            CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
-            CUdeviceptr dst = strips_.get();
-            CUdeviceptr dout = out_.ensure(out_count(kk) * sizeof(double));
-            if (tree_) {
-                compute_moments(ds, kk, true);
-                void* args[] = {&dp,  &dx,   &dy,      &dz,         &ds,
-                                &dst, &dsw,  &dout,    &params_, &tree_args_};
-                launch(dev_.apply_tree[kk], args, tree_splits_);
-            } else {
-                void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_};
-                launch(dev_.apply[kk], args, splits_);
-            }
+            s_.upload(s, count * sizeof(float));
+            sw_.upload(sw, nsw * sizeof(float));
+            apply_sorted(kk);
             scatter(kk, y + off);
         }
     }
+
+    std::unique_ptr<Krylov> krylov(const double* b, int k, int restart, double radius) override;
 
     void source(const double* sigma, double* b, int k) override {
         const std::lock_guard lock(mutex_);
@@ -432,7 +475,106 @@ public:
     }
 
 private:
+    friend class CudaKrylov;
+
     void set_current() const { dev_.check(dev_.api.cuCtxSetCurrent(dev_.ctx), "context"); }
+
+    // Runs a kernel over gx x gy blocks of kGroup threads.
+    void run(CUfunction f, std::size_t gx, std::size_t gy, void** args,
+             std::size_t shared = 0) const {
+        dev_.check(dev_.api.cuLaunchKernel(f, static_cast<unsigned>(gx), static_cast<unsigned>(gy),
+                                           1, kGroup, 1, 1, static_cast<unsigned>(shared),
+                                           nullptr, args, nullptr),
+                   "launch");
+    }
+    static std::size_t groups(std::size_t threads) { return (threads + kGroup - 1) / kGroup; }
+
+    // out_ (k x npad, sorted) = A s for the k strength vectors in s_ (k x n, float, sorted) and
+    // the strips' strengths in sw_.
+    void apply_sorted(int k) {
+        CUdeviceptr ds = s_.get(), dsw = sw_.get();
+        CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
+        CUdeviceptr dst = strips_.get();
+        CUdeviceptr dout = out_.ensure(out_count(k) * sizeof(double));
+        if (tree_) {
+            compute_moments(ds, k, true);
+            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_, &tree_args_};
+            launch(dev_.apply_tree[k], args, tree_splits_);
+        } else {
+            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_};
+            launch(dev_.apply[k], args, splits_);
+        }
+    }
+
+    // out_ = A v for k vectors already on the GPU (double, sorted).
+    void apply_vectors(Vectors v, int k) {
+        auto n = static_cast<std::uint32_t>(d_.n), strips = static_cast<std::uint32_t>(d_.strips.size());
+        CUdeviceptr ds = s_.ensure(static_cast<std::size_t>(k) * d_.n * sizeof(float));
+        CUdeviceptr dsw = sw_.ensure(static_cast<std::size_t>(k) * strips * sizeof(float));
+        void* to_float[] = {&v, &ds, &n};
+        run(dev_.to_float, groups(n), static_cast<std::size_t>(k), to_float);
+        if (strips > 0) {
+            CUdeviceptr up = strip_upper_.get(), lo = strip_lower_.get();
+            void* args[] = {&ds, &up, &lo, &dsw, &n, &strips};
+            run(dev_.strip_strengths, groups(strips), static_cast<std::size_t>(k), args);
+        }
+        apply_sorted(k);
+    }
+
+    // The block preconditioner (src/backends/blocks.hpp), assembled and factored on the GPU.
+    struct Blocks {
+        explicit Blocks(Device& dev)
+            : offset(dev), panel(dev), matrix(dev), factors(dev), perm(dev), core(dev),
+              core_size(dev), strip_offset(dev), strip_of(dev) {}
+        double reach = 0;
+        std::size_t count = 0, max_size = 0;
+        DeviceBuffer offset, panel, matrix, factors, perm, core, core_size, strip_offset, strip_of;
+        [[nodiscard]] BlockArgs args() const {
+            return {offset.get(), panel.get(), matrix.get(), factors.get(), perm.get()};
+        }
+    };
+
+    Blocks& blocks(double reach) {
+        if (blocks_ && blocks_->reach == reach) {
+            return *blocks_;
+        }
+        const BlockLayout layout = make_blocks(d_, kBlockCore, reach, kBlockCap);
+        auto b = std::make_unique<Blocks>(dev_);
+        b->reach = reach;
+        b->count = layout.blocks();
+        b->max_size = layout.max_size;
+        b->offset.upload(layout.offset);
+        b->panel.upload(layout.panel);
+        b->matrix.upload(layout.matrix);
+        b->core.upload(layout.core);
+        b->core_size.upload(layout.core_size);
+        b->strip_offset.upload(layout.strip_offset);
+        b->strip_of.upload(layout.strip_of);
+        b->factors.ensure(layout.matrix.back() * sizeof(float));
+        b->perm.ensure(layout.panel.size() * sizeof(std::uint32_t));
+        BlockArgs args = b->args();
+        CUdeviceptr dp = panels_.get(), dst = strips_.get();
+        CUdeviceptr so = b->strip_offset.get(), sf = b->strip_of.get();
+        void* assemble[] = {&dp, &dst, &so, &sf, &args, &params_};
+        run(dev_.block_assemble, b->count, groups(b->max_size * b->max_size / 4 + 1), assemble);
+        // The LU's stage: a panel of the block's rows and U's rows beside it.
+        void* lu[] = {&args};
+        run(dev_.block_lu, b->count, 1, lu,
+            (std::max(2 * b->max_size, b->max_size + kPanelWidth) - kPanelWidth) * kPanelWidth *
+                sizeof(float));
+        blocks_ = std::move(b);
+        return *blocks_;
+    }
+
+    // z = M^-1 v for k vectors on the GPU (double, sorted), with the blocks built.
+    void precondition(Vectors v, Vectors z, int k) {
+        BlockArgs args = blocks_->args();
+        CUdeviceptr core = blocks_->core.get(), size = blocks_->core_size.get();
+        auto kk = static_cast<std::uint32_t>(k);
+        void* a[] = {&args, &core, &size, &v, &z, &kk};
+        run(dev_.block_solve, blocks_->count, 1, a,
+            static_cast<std::size_t>(k) * blocks_->max_size * sizeof(float));
+    }
 
     [[nodiscard]] std::size_t out_count(int k) const {
         return static_cast<std::size_t>(k) * d_.npad;
@@ -501,10 +643,214 @@ private:
     TreeArgs tree_args_{};
     DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;
     DeviceBuffer basis_, leaves_, leaf_range_, left_, right_, level_;
+    DeviceBuffer strip_upper_, strip_lower_;
+    std::unique_ptr<Blocks> blocks_;
     HostBuffer<float> hs_, hsw_;
     HostBuffer<double> hout_;
     std::mutex mutex_;  // one operation at a time: the buffers are shared
 };
+
+// GMRES's vectors on the GPU, in the panels' sorted order (GMRES does not depend on the order):
+// every operation on them runs as kernels, and only the small Hessenberg algebra stays on the
+// host, with one download of its coefficients per step. Preconditioned flexibly: the basis's
+// preconditioned vectors Z_j = M^-1 V_j are kept and x += Z y, which needs no further
+// application of M^-1 and holds even though M^-1 is applied in float.
+class CudaKrylov final : public Krylov {
+public:
+    CudaKrylov(CudaBackend& be, const double* b, int k, int restart, double reach)
+        : be_(be), n_(be.d_.n), k_(static_cast<std::size_t>(k)),
+          m_(static_cast<std::size_t>(restart)), chunks_((n_ + kChunk - 1) / kChunk),
+          hstride_(2 * (m_ + 1) + 1), reach_(reach), b_(be.dev_), x_(be.dev_), v_(be.dev_),
+          z_(be.dev_), part_(be.dev_), h_(be.dev_), y_(be.dev_) {
+        const std::lock_guard lock(be_.mutex_);
+        be_.set_current();
+        std::vector<double> sorted(k_ * n_);
+        bnorm_.assign(k_, 0.0);
+        for (std::size_t c = 0; c < k_; ++c) {
+            for (std::size_t s = 0; s < n_; ++s) {
+                sorted[c * n_ + s] = b[c * n_ + be.d_.order[s]];
+            }
+            for (std::size_t i = 0; i < n_; ++i) {
+                bnorm_[c] += b[c * n_ + i] * b[c * n_ + i];
+            }
+            bnorm_[c] = std::sqrt(bnorm_[c]);
+        }
+        b_.upload(sorted);
+        x_.ensure(k_ * n_ * sizeof(double));
+        be_.dev_.check(be_.dev_.api.cuMemsetD8(x_.get(), 0, x_.size()), "memset");
+        v_.ensure(k_ * (m_ + 1) * n_ * sizeof(double));
+        part_.ensure(k_ * (m_ + 1) * chunks_ * sizeof(double));
+        h_.ensure(k_ * hstride_ * sizeof(double));
+        y_.ensure(m_ * sizeof(double));
+        hh_.resize(k_ * hstride_);
+    }
+
+    void b_norms(double* out) override { std::copy(bnorm_.begin(), bnorm_.end(), out); }
+
+    void restart(std::span<const int> systems, double* beta) override {
+        const std::lock_guard lock(be_.mutex_);
+        be_.set_current();
+        const std::size_t na = systems.size();
+        be_.apply_vectors(vectors(x_, n_, 0, systems), static_cast<int>(na));
+        Vectors b = vectors(b_, n_, 0, systems), v0 = basis(0, systems);
+        CUdeviceptr y = be_.out_.get(), part = part_.get();
+        auto stride = static_cast<std::uint32_t>(be_.d_.npad), n = static_cast<std::uint32_t>(n_);
+        void* args[] = {&b, &y, &stride, &v0, &n, &part};
+        be_.run(be_.dev_.gm_residual, chunks_, na, args);
+        sum(1, na, kNorm());
+        scale(v0, na);
+        download(na);
+        for (std::size_t q = 0; q < na; ++q) {
+            beta[q] = std::sqrt(hh_[q * hstride_ + kNorm()]);
+        }
+    }
+
+    void step(std::span<const int> systems, int j, double* h) override {
+        const std::lock_guard lock(be_.mutex_);
+        be_.set_current();
+        const std::size_t na = systems.size(), jj = static_cast<std::size_t>(j);
+        Vectors in = basis(jj, systems);
+        if (preconditioned_) {
+            const Vectors z = vectors(z_, m_ * n_, jj * n_, systems);
+            be_.precondition(in, z, static_cast<int>(na));
+            in = z;
+        }
+        be_.apply_vectors(in, static_cast<int>(na));
+        Vectors w;
+        for (std::size_t q = 0; q < na; ++q) {
+            w.p[q] = be_.out_.get() + q * be_.d_.npad * sizeof(double);
+        }
+        // Classical Gram-Schmidt twice: w's coefficients on V_0 .. V_j (h1), subtracted, again
+        // (h2), subtracted, and the norm of what is left.
+        Vectors all = basis(0, systems), next = basis(jj + 1, systems);
+        auto count = static_cast<std::uint32_t>(jj + 1), n = static_cast<std::uint32_t>(n_);
+        CUdeviceptr part = part_.get();
+        void* dots[] = {&all, &count, &w, &n, &part};
+        be_.run(be_.dev_.gm_dots, chunks_, na, dots);
+        sum(count, na, kH1());
+        subtract(all, count, kH1(), w, next, na, false);
+        sum(count, na, kH2());
+        subtract(all, count, kH2(), next, next, na, true);
+        sum(1, na, kNorm());
+        scale(next, na);
+        download(na);
+        for (std::size_t q = 0; q < na; ++q) {
+            const double* hq = hh_.data() + q * hstride_;
+            for (std::size_t l = 0; l <= jj; ++l) {
+                h[q * (jj + 2) + l] = hq[kH1() + l] + hq[kH2() + l];
+            }
+            h[q * (jj + 2) + jj + 1] = std::sqrt(hq[kNorm()]);
+        }
+    }
+
+    void update(int system, const double* y, int count) override {
+        const std::lock_guard lock(be_.mutex_);
+        be_.set_current();
+        const auto sys = static_cast<std::size_t>(system);
+        CUdeviceptr dy = y_.upload(y, static_cast<std::size_t>(count) * sizeof(double));
+        CUdeviceptr x = x_.get() + sys * n_ * sizeof(double);
+        CUdeviceptr z = preconditioned_ ? z_.get() + sys * m_ * n_ * sizeof(double)
+                                        : v_.get() + sys * (m_ + 1) * n_ * sizeof(double);
+        auto cnt = static_cast<std::uint32_t>(count), n = static_cast<std::uint32_t>(n_);
+        void* args[] = {&x, &z, &dy, &cnt, &n};
+        be_.run(be_.dev_.gm_update, CudaBackend::groups(n_), 1, args);
+    }
+
+    bool precondition() override {
+        if (reach_ <= 0) {
+            return false;
+        }
+        const std::lock_guard lock(be_.mutex_);
+        be_.set_current();
+        be_.blocks(reach_);
+        z_.ensure(k_ * m_ * n_ * sizeof(double));
+        preconditioned_ = true;
+        return true;
+    }
+
+    void solution(double* x) override {
+        const std::lock_guard lock(be_.mutex_);
+        be_.set_current();
+        std::vector<double> sorted(k_ * n_);
+        be_.dev_.check(
+            be_.dev_.api.cuMemcpyDtoH(sorted.data(), x_.get(), sorted.size() * sizeof(double)),
+            "download");
+        for (std::size_t c = 0; c < k_; ++c) {
+            for (std::size_t s = 0; s < n_; ++s) {
+                x[c * n_ + be_.d_.order[s]] = sorted[c * n_ + s];
+            }
+        }
+    }
+
+private:
+    // Where each active system's sums go in h_ (hstride_ doubles per active system).
+    [[nodiscard]] static std::size_t kH1() { return 0; }
+    [[nodiscard]] std::size_t kH2() const { return m_ + 1; }
+    [[nodiscard]] std::size_t kNorm() const { return 2 * (m_ + 1); }
+
+    // Vector `offset` of each listed system's run of `stride` doubles in buf.
+    static Vectors vectors(const DeviceBuffer& buf, std::size_t stride, std::size_t offset,
+                           std::span<const int> systems) {
+        Vectors v;
+        for (std::size_t q = 0; q < systems.size(); ++q) {
+            v.p[q] = buf.get() +
+                     (static_cast<std::size_t>(systems[q]) * stride + offset) * sizeof(double);
+        }
+        return v;
+    }
+    [[nodiscard]] Vectors basis(std::size_t j, std::span<const int> systems) const {
+        return vectors(v_, (m_ + 1) * n_, j * n_, systems);
+    }
+
+    // h_[q * hstride_ + at + l] = the sum of part_'s chunks for item (q, l), l < count.
+    void sum(std::uint32_t count, std::size_t na, std::size_t at) {
+        CUdeviceptr part = part_.get(), out = h_.get() + at * sizeof(double);
+        auto chunks = static_cast<std::uint32_t>(chunks_);
+        auto items = static_cast<std::uint32_t>(count * na);
+        auto stride = static_cast<std::uint32_t>(hstride_);
+        void* args[] = {&part, &count, &chunks, &items, &out, &stride};
+        be_.run(be_.dev_.gm_sum, CudaBackend::groups(items), 1, args);
+    }
+
+    // w_out = w_in - sum_l h_l V_l with h at h_ + at; then parts of w_out's dot products with V_l,
+    // or of its squared norm.
+    void subtract(Vectors all, std::uint32_t count, std::size_t at, Vectors w_in, Vectors w_out,
+                  std::size_t na, bool norm) {
+        CUdeviceptr h = h_.get() + at * sizeof(double), part = part_.get();
+        auto stride = static_cast<std::uint32_t>(hstride_), n = static_cast<std::uint32_t>(n_);
+        auto last = static_cast<std::uint32_t>(norm);
+        void* args[] = {&all, &count, &h, &stride, &w_in, &w_out, &n, &part, &last};
+        be_.run(be_.dev_.gm_subtract, chunks_, na, args);
+    }
+
+    // v /= the norm in h_.
+    void scale(Vectors v, std::size_t na) {
+        CUdeviceptr norm2 = h_.get() + kNorm() * sizeof(double);
+        auto stride = static_cast<std::uint32_t>(hstride_), n = static_cast<std::uint32_t>(n_);
+        void* args[] = {&v, &norm2, &stride, &n};
+        be_.run(be_.dev_.gm_scale, CudaBackend::groups(n_), na, args);
+    }
+
+    void download(std::size_t na) {
+        be_.dev_.check(be_.dev_.api.cuMemcpyDtoH(hh_.data(), h_.get(),
+                                                 na * hstride_ * sizeof(double)),
+                       "download");
+    }
+
+    CudaBackend& be_;
+    std::size_t n_, k_, m_, chunks_, hstride_;
+    double reach_;
+    bool preconditioned_ = false;
+    std::vector<double> bnorm_, hh_;
+    DeviceBuffer b_, x_, v_, z_, part_, h_, y_;
+};
+
+std::unique_ptr<Krylov> CudaBackend::krylov(const double* b, int k, int restart, double radius) {
+    if (k < 1 || k > kMaxK || restart < 1 || restart + 1 > kMaxBasis) {
+        return nullptr;
+    }
+    return std::make_unique<CudaKrylov>(*this, b, k, restart, radius);
+}
 
 }  // namespace
 
