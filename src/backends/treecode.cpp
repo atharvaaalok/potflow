@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <utility>
 
 #include "core/parallel.hpp"
@@ -9,47 +10,69 @@
 namespace potflow::detail {
 namespace {
 
-double binomial(int n, int k) {
-    double r = 1;
-    for (int i = 1; i <= k; ++i) {
-        r = r * (n - k + i) / i;
+// The moment shift m'_k += sum_{l <= k} C(k, l) delta^(k - l) m_l as a list of its nonzero terms
+// (k, l), with exponents k - l and the binomial factor.
+struct ShiftTerm {
+    std::uint8_t k, l;
+    std::array<std::uint8_t, 3> e;
+    double binomial;
+};
+
+constexpr std::size_t count_shift_terms() {
+    std::size_t n = 0;
+    for (const auto& k : kTerms.k) {
+        n += static_cast<std::size_t>((k[0] + 1) * (k[1] + 1) * (k[2] + 1));
     }
-    return r;
+    return n;
 }
 
-// Moments of a child about its parent's centre, added into the parent's: m'_k += sum_{l <= k}
-// C(k, l) delta^(k - l) m_l, delta the child's centre relative to the parent's.
-void shift_moments(const Vec3d& delta, const double* mc, double* ma, std::size_t k) {
-    double pw[3][kTreeOrder + 1];
-    for (int e = 0; e <= kTreeOrder; ++e) {
-        pw[0][e] = std::pow(delta.x, e);
-        pw[1][e] = std::pow(delta.y, e);
-        pw[2][e] = std::pow(delta.z, e);
-    }
-    static const auto table = [] {
-        std::array<std::array<double, kTreeOrder + 1>, kTreeOrder + 1> b{};
-        for (int n = 0; n <= kTreeOrder; ++n) {
-            for (int r = 0; r <= n; ++r) {
-                b[static_cast<std::size_t>(n)][static_cast<std::size_t>(r)] = binomial(n, r);
-            }
+constexpr auto make_shift_terms() {
+    std::array<ShiftTerm, count_shift_terms()> out{};
+    auto binomial = [](int n, int r) {
+        double b = 1;
+        for (int i = 1; i <= r; ++i) {
+            b = b * (n - r + i) / i;
         }
         return b;
-    }();
+    };
+    std::size_t n = 0;
     for (std::size_t i = 0; i < kTreeTerms; ++i) {
-        const auto& ki = kTerms.k[i];
-        for (std::size_t l = 0; l <= i; ++l) {
+        for (std::size_t l = 0; l < kTreeTerms; ++l) {
+            const auto& ki = kTerms.k[i];
             const auto& kl = kTerms.k[l];
             if (kl[0] > ki[0] || kl[1] > ki[1] || kl[2] > ki[2]) {
                 continue;
             }
-            double w = 1;
+            ShiftTerm& st = out[n++];
+            st.k = static_cast<std::uint8_t>(i);
+            st.l = static_cast<std::uint8_t>(l);
+            st.binomial = 1;
             for (std::size_t a = 0; a < 3; ++a) {
-                const auto n = static_cast<std::size_t>(ki[a]), r = static_cast<std::size_t>(kl[a]);
-                w *= table[n][r] * pw[a][n - r];
+                st.e[a] = static_cast<std::uint8_t>(ki[a] - kl[a]);
+                st.binomial *= binomial(ki[a], kl[a]);
             }
-            for (std::size_t c = 0; c < k; ++c) {
-                ma[c * kTreeTerms + i] += w * mc[c * kTreeTerms + l];
-            }
+        }
+    }
+    return out;
+}
+
+constexpr auto kShiftTerms = make_shift_terms();
+
+// Adds a child's moments mc (k vectors), shifted by delta (its centre relative to the parent's),
+// into the parent's ma.
+void shift_moments(const Vec3d& delta, const double* mc, double* ma, std::size_t k) {
+    double pw[3][kTreeOrder + 1];
+    for (std::size_t a = 0; a < 3; ++a) {
+        const double x = a == 0 ? delta.x : (a == 1 ? delta.y : delta.z);
+        pw[a][0] = 1;
+        for (int e = 1; e <= kTreeOrder; ++e) {
+            pw[a][e] = pw[a][e - 1] * x;
+        }
+    }
+    for (const ShiftTerm& st : kShiftTerms) {
+        const double w = st.binomial * pw[0][st.e[0]] * pw[1][st.e[1]] * pw[2][st.e[2]];
+        for (std::size_t c = 0; c < k; ++c) {
+            ma[c * kTreeTerms + st.k] += w * mc[c * kTreeTerms + st.l];
         }
     }
 }
@@ -161,27 +184,31 @@ TreeCode make_treecode(const PanelData& d, double theta) {
         }
     });
 
-    // Internal nodes by depth, deepest first, for the upward pass.
+    // Subtrees for the upward pass: split the root's level by level until there are enough to
+    // keep every thread busy; the split nodes form the top, done last, children first.
     {
-        std::vector<int> depth(t.nodes, 0);
-        int deepest = 0;
-        for (std::size_t a = 0; a < t.nodes; ++a) {
-            for (const std::int32_t ch : {t.left[a], t.right[a]}) {
-                if (ch >= 0) {
-                    depth[static_cast<std::size_t>(ch)] = depth[a] + 1;
-                    deepest = std::max(deepest, depth[a] + 1);
+        std::vector<std::uint32_t> front{0};
+        const std::size_t want = 8 * static_cast<std::size_t>(num_threads());
+        while (front.size() < want) {
+            std::vector<std::uint32_t> next;
+            bool split = false;
+            for (const std::uint32_t a : front) {
+                if (t.left[a] >= 0) {
+                    t.top.push_back(a);
+                    next.push_back(static_cast<std::uint32_t>(t.left[a]));
+                    next.push_back(static_cast<std::uint32_t>(t.right[a]));
+                    split = true;
+                } else {
+                    next.push_back(a);
                 }
             }
-        }
-        t.level_offset.assign(1, 0);
-        for (int lv = deepest; lv >= 0; --lv) {
-            for (std::size_t a = 0; a < t.nodes; ++a) {
-                if (depth[a] == lv && t.left[a] >= 0) {
-                    t.level.push_back(static_cast<std::uint32_t>(a));
-                }
+            front = std::move(next);
+            if (!split) {
+                break;
             }
-            t.level_offset.push_back(static_cast<std::uint32_t>(t.level.size()));
         }
+        t.subtrees = std::move(front);
+        std::sort(t.top.begin(), t.top.end(), std::greater<>());  // children after parents
     }
 
     // Interaction lists, group by group.
@@ -234,20 +261,17 @@ TreeCode make_treecode(const PanelData& d, double theta) {
 }
 
 void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, bool doublet,
-                  std::vector<float>& moments) {
+                  float* moments, std::vector<double>& work) {
     const auto kk = static_cast<std::size_t>(k);
     const std::size_t stride = kk * kTreeTerms;  // per node, while summing
-    std::vector<double> m(t.nodes * stride, 0.0);
+    work.resize(t.nodes * stride);
     auto centre = [&](std::size_t a) {
         return Vec3d{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
     };
-    // Leaves, from their panels: a source layer's moments are sigma int h^k dA, and a doublet
+    // A leaf's moments from its panels: a source layer's are sigma int h^k dA, and a doublet
     // layer's mu sum_i n_i k_i int h^(k - e_i) dA, n the unit normal.
-    parallel_for(t.nodes, [&](std::size_t a) {
-        if (t.left[a] >= 0) {
-            return;
-        }
-        double* ma = &m[a * stride];
+    auto leaf = [&](std::size_t a, double* ma) {
+        std::fill(ma, ma + stride, 0.0);
         for (std::uint32_t j = d.tree[a].begin; j < d.tree[a].end; ++j) {
             const float* bj = &t.basis[j * kTreeTerms];
             double layer[kTreeTerms];
@@ -278,28 +302,41 @@ void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, 
                 }
             }
         }
-    });
-    // Parents from their children, a level at a time from the deepest.
-    for (std::size_t lv = 0; lv + 1 < t.level_offset.size(); ++lv) {
-        const std::size_t b = t.level_offset[lv], e = t.level_offset[lv + 1];
-        parallel_for(e - b, [&](std::size_t q) {
-            const std::size_t a = t.level[b + q];
+    };
+    // Node a's moments, its children's being done; then its floats, by vector.
+    auto node = [&](std::size_t a) {
+        double* ma = &work[a * stride];
+        if (t.left[a] < 0) {
+            leaf(a, ma);
+        } else {
+            std::fill(ma, ma + stride, 0.0);
             for (const std::int32_t ch : {t.left[a], t.right[a]}) {
                 const auto cc = static_cast<std::size_t>(ch);
-                shift_moments(centre(cc) - centre(a), &m[cc * stride], &m[a * stride], kk);
-            }
-        });
-    }
-    // To floats, by vector.
-    moments.resize(m.size());
-    parallel_for(t.nodes, [&](std::size_t a) {
-        for (std::size_t c = 0; c < kk; ++c) {
-            for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                moments[(c * t.nodes + a) * kTreeTerms + i] =
-                    static_cast<float>(m[a * stride + c * kTreeTerms + i]);
+                shift_moments(centre(cc) - centre(a), &work[cc * stride], ma, kk);
             }
         }
+        for (std::size_t c = 0; c < kk; ++c) {
+            float* out = moments + (c * t.nodes + a) * kTreeTerms;
+            for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                out[i] = static_cast<float>(ma[c * kTreeTerms + i]);
+            }
+        }
+    };
+    // A subtree's nodes are numbered in pre-order from its root to its rightmost leaf, children
+    // after their parent, so a backward sweep over that range does children first.
+    parallel_for(t.subtrees.size(), [&](std::size_t q) {
+        const std::size_t root = t.subtrees[q];
+        std::size_t last = root;
+        while (t.right[last] >= 0) {
+            last = static_cast<std::size_t>(t.right[last]);
+        }
+        for (std::size_t a = last + 1; a-- > root;) {
+            node(a);
+        }
     });
+    for (const std::uint32_t a : t.top) {
+        node(a);
+    }
 }
 
 }  // namespace potflow::detail

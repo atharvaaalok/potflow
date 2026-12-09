@@ -84,7 +84,8 @@ struct TreeCode {
     std::size_t nodes = 0;
     std::vector<float> center;           // 4 per node: expansion centre, radius
     std::vector<std::int32_t> left, right;  // children; -1 for leaves
-    std::vector<std::uint32_t> level_offset, level;  // internal nodes, deepest level first
+    // The upward pass: subtrees in parallel, then the nodes above them (children first).
+    std::vector<std::uint32_t> subtrees, top;
     std::vector<float> basis;  // per sorted panel: int h^k dA about its leaf's centre, each term
     // Interaction lists, per group g of targets [g kTreeGroup, (g + 1) kTreeGroup):
     std::vector<std::uint32_t> far_offset, far;    // clusters by expansion
@@ -95,8 +96,9 @@ struct TreeCode {
 TreeCode make_treecode(const PanelData& d, double theta);
 
 // Moments of k strength vectors s (k x n, sorted) for every cluster, as (vector, node, term)
-// floats: of doublet layers if doublet, else of source layers.
+// floats (k nodes kTreeTerms of them): of doublet layers if doublet, else of source layers. work
+// is scratch space, kept between calls.
 void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, bool doublet,
-                  std::vector<float>& moments);
+                  float* moments, std::vector<double>& work);
 
 }  // namespace potflow::detail

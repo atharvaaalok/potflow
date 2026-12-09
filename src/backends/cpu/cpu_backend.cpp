@@ -55,7 +55,8 @@ public:
         strip_strengths(d_, s_.data(), k, sw_.data());
         out_.resize(static_cast<std::size_t>(k) * d_.npad);
         if (tree_) {
-            tree_moments(d_, *tree_, s_.data(), k, true, moments_);
+            moments_.resize(static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms);
+            tree_moments(d_, *tree_, s_.data(), k, true, moments_.data(), work_);
             k_.apply_tree(d_, *tree_, moments_.data(), s_.data(), sw_.data(), out_.data(), k);
         } else {
             k_.apply(d_, s_.data(), sw_.data(), out_.data(), k);
@@ -67,7 +68,8 @@ public:
         to_sorted(sigma, k);
         out_.resize(static_cast<std::size_t>(k) * d_.npad);
         if (tree_) {
-            tree_moments(d_, *tree_, s_.data(), k, false, moments_);
+            moments_.resize(static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms);
+            tree_moments(d_, *tree_, s_.data(), k, false, moments_.data(), work_);
             k_.source_tree(d_, *tree_, moments_.data(), s_.data(), out_.data(), k);
         } else {
             k_.source(d_, s_.data(), out_.data(), k);
@@ -115,6 +117,7 @@ private:
     PanelData d_;
     std::unique_ptr<TreeCode> tree_;
     std::vector<float> s_, sw_, moments_;
+    std::vector<double> work_;
     std::vector<double> out_;
 };
 
