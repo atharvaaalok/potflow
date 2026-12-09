@@ -8,6 +8,7 @@
 #include <string>
 
 #include "backends/panel_data.hpp"
+#include "backends/treecode.hpp"
 #include "core/backend.hpp"
 
 namespace potflow::detail {
@@ -24,6 +25,7 @@ constexpr std::size_t kGroup = 256; // threads per thread group, as in kernels.m
 struct Params {
     std::uint32_t n, npad, strips, m;
     float dir[3];
+    std::uint32_t nodes;
 };
 
 // The device and compiled pipelines, made once per process: compiling takes a few hundred ms.
@@ -32,6 +34,8 @@ struct Device {
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> apply[kMaxK + 1] = {};
     id<MTLComputePipelineState> source[kMaxK + 1] = {};
+    id<MTLComputePipelineState> apply_tree[kMaxK + 1] = {};
+    id<MTLComputePipelineState> source_tree[kMaxK + 1] = {};
     id<MTLComputePipelineState> velocity = nil;
     std::string error;
 
@@ -64,6 +68,8 @@ struct Device {
             for (int k = 1; k <= kMaxK; ++k) {
                 apply[k] = pipeline(lib, @"pf_apply", static_cast<std::uint32_t>(k));
                 source[k] = pipeline(lib, @"pf_source", static_cast<std::uint32_t>(k));
+                apply_tree[k] = pipeline(lib, @"pf_apply_tree", static_cast<std::uint32_t>(k));
+                source_tree[k] = pipeline(lib, @"pf_source_tree", static_cast<std::uint32_t>(k));
             }
             velocity = pipeline(lib, @"pf_velocity", 1);
         }
@@ -95,8 +101,24 @@ struct Device {
 
 class MetalBackend final : public Backend {
 public:
+    // The treecode pays off from about this many panels (M4 Max, solves: even at 12k panels, 1.5
+    // times as fast at 37k, 3.3 at 129k, 6.8 at 329k).
+    static constexpr std::size_t kTreeMinPanels = 10000;
+
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)) {
+        if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
+            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
+            const TreeCode& t = *tree_;
+            centre_ = buffer(t.center.data(), t.center.size() * sizeof(float));
+            far_offset_ = buffer(t.far_offset.data(), t.far_offset.size() * sizeof(std::uint32_t));
+            far_ = buffer(t.far.data(), t.far.size() * sizeof(std::uint32_t));
+            near_offset_ =
+                buffer(t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
+            near_ = buffer(t.near.data(), t.near.size() * sizeof(std::uint32_t));
+            area_ = buffer(d_.area.data(), d_.area.size() * sizeof(float));
+            params_.nodes = static_cast<std::uint32_t>(t.nodes);
+        }
         // Small problems split each target's panel sum over several thread groups, so that the
         // GPU has enough threads in flight.
         const std::size_t want = 64 * 1024;
@@ -116,7 +138,7 @@ public:
     }
 
     [[nodiscard]] std::string name() const override {
-        return std::string("metal-") + dev_.device.name.UTF8String;
+        return std::string("metal-") + dev_.device.name.UTF8String + (tree_ ? "-tree" : "");
     }
 
     void apply(const double* mu, double* y, int k) override {
@@ -127,9 +149,18 @@ public:
             gather_sorted(d_, mu + off, kk, s);
             float* sw = floats(sw_, static_cast<std::size_t>(kk) * d_.strips.size() + 1);
             strip_strengths(d_, s, kk, sw);
+            if (tree_) {
+                tree_moments(d_, *tree_, s, kk, true, moments(kk), work_);
+                ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+                run(dev_.apply_tree[kk], d_.npad, 1,
+                    {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
+                     far_, near_offset_, near_, moments_});
+                scatter(kk, y + off, 1);
+                continue;
+            }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
             run(dev_.apply[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
-            scatter(kk, y + off);
+            scatter(kk, y + off, splits_);
         }
     }
 
@@ -137,10 +168,20 @@ public:
         for (int done = 0; done < k; done += kMaxK) {
             const int kk = std::min(kMaxK, k - done);
             const auto off = static_cast<std::size_t>(done) * d_.n;
-            gather_sorted(d_, sigma + off, kk, floats(s_, static_cast<std::size_t>(kk) * d_.n));
+            float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
+            gather_sorted(d_, sigma + off, kk, s);
+            if (tree_) {
+                tree_moments(d_, *tree_, s, kk, false, moments(kk), work_);
+                ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
+                run(dev_.source_tree[kk], d_.npad, 1,
+                    {panels_, tx_, ty_, tz_, s_, area_, nil, out_, nil, centre_, far_offset_, far_,
+                     near_offset_, near_, moments_});
+                scatter(kk, b + off, 1);
+                continue;
+            }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
             run(dev_.source[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
-            scatter(kk, b + off);
+            scatter(kk, b + off, splits_);
         }
     }
 
@@ -193,9 +234,12 @@ private:
         ensure(b, count * sizeof(float));
         return static_cast<float*>(b.contents);
     }
+    float* moments(int k) {
+        return floats(moments_, static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms);
+    }
 
-    // Encodes one kernel over threads x splits threads with buffers at indices 0..7 and the
-    // parameters at 8, and waits for it.
+    // Encodes one kernel over threads x splits threads with the buffers at their indices in the
+    // list (nil: none) and the parameters at 8, and waits for it.
     void run(id<MTLComputePipelineState> ps, std::size_t threads, std::size_t splits,
              std::initializer_list<id<MTLBuffer>> buffers) {
         @autoreleasepool {
@@ -224,14 +268,14 @@ private:
 
     // y (k x n, original order) <- the sums over splits of the float-float results
     // (splits x k x npad, sorted).
-    void scatter(int k, double* y) const {
+    void scatter(int k, double* y, std::size_t splits) const {
         const auto* o = static_cast<const float*>(out_.contents);
         const auto kk = static_cast<std::size_t>(k);
         for (std::size_t c = 0; c < kk; ++c) {
             double* yc = y + c * d_.n;
             for (std::size_t s = 0; s < d_.n; ++s) {
                 double sum = 0;
-                for (std::size_t p = 0; p < splits_; ++p) {
+                for (std::size_t p = 0; p < splits; ++p) {
                     const float* q = o + 2 * ((p * kk + c) * d_.npad + s);
                     sum += double(q[0]) + double(q[1]);
                 }
@@ -246,6 +290,10 @@ private:
     Params params_{};
     id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, strips_ = nil;
     id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;
+    std::unique_ptr<TreeCode> tree_;
+    id<MTLBuffer> centre_ = nil, far_offset_ = nil, far_ = nil, near_offset_ = nil, near_ = nil;
+    id<MTLBuffer> area_ = nil, moments_ = nil;
+    std::vector<double> work_;
 };
 
 } // namespace

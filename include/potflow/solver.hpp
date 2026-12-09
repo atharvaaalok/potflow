@@ -42,7 +42,8 @@ struct SolverOptions {
 
     // Treecode: clusters of panels smaller than this fraction of their distance act through
     // expansions, which makes large problems O(n log n). Larger is faster and less accurate.
-    // Unset: 0.4 where it pays off (CPUs from 6000 panels); 0: every panel sums directly.
+    // Unset: 0.4 where it pays off (CPUs from 6000 panels, Apple GPUs from 10000); 0: every panel
+    // sums directly.
     std::optional<double> tree_theta;
 
     // Preconditioning: incomplete LU of the operator restricted to panels closer than this many

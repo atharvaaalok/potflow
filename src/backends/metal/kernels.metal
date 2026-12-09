@@ -26,6 +26,7 @@ struct Params {
     uint strips;   // wake strips
     uint m;        // field points (velocity)
     float dir[3];  // wake direction
+    uint nodes;    // treecode clusters
 };
 
 constant uint K [[function_constant(0)]];  // right-hand sides per pass
@@ -246,6 +247,195 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
     }
     for (uint c = 0; c < K; ++c) {
         b[(p * K + c) * prm.npad + i] = acc[c];
+    }
+}
+
+// ---- Treecode (see src/backends/treecode.hpp).
+//
+// One thread per target; the 32 targets of a SIMD-group form one group of the treecode and share
+// its interaction lists, so every lane walks the same clusters and panels in step: the reads
+// broadcast and the loops do not diverge.
+constant constexpr uint kTreeGroup = 32;
+
+struct TreeLists {
+    device const float4* centre;  // per cluster: centre, radius
+    device const uint* far_offset;
+    device const uint* far;
+    device const uint* near_offset;
+    device const uint* near;      // panel ranges (begin, end)
+    device const float* moments;  // (vector, cluster, term)
+};
+
+// Adds the expansions of group g's far clusters at t into acc, through part every kTile clusters.
+inline void add_clusters(thread float2* acc, thread float* part, TreeLists tl, uint g, float3 t,
+                         uint nodes) {
+    uint count = 0;
+    for (uint f = tl.far_offset[g]; f < tl.far_offset[g + 1]; ++f) {
+        const uint a = tl.far[f];
+        const float3 r = t - tl.centre[a].xyz;
+        const pf::Taylor<float> ak =
+            pf::taylor(make_v3(r.x, r.y, r.z), metal::precise::rsqrt(metal::dot(r, r)));
+        for (uint c = 0; c < K; ++c) {
+            device const float* m = tl.moments + (c * nodes + a) * pf::kExpansionTerms;
+            float v = 0.0f;
+            for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+                v = metal::fma(ak.a[i], m[i], v);
+            }
+            part[c] += v;
+        }
+        if (++count == kTile) {
+            for (uint c = 0; c < K; ++c) {
+                acc[c] = add_ff(acc[c], part[c]);
+                part[c] = 0.0f;
+            }
+            count = 0;
+        }
+    }
+    for (uint c = 0; c < K; ++c) {
+        acc[c] = add_ff(acc[c], part[c]);
+        part[c] = 0.0f;
+    }
+}
+
+// The doublet and source kernels of panel j read from device memory, with the same SIMD-group
+// vote as the dense kernels.
+inline float doublet_at(device const PanelRecord& p, uint j, uint i, float3 t) {
+    const float3 a = float3(p.area[0], p.area[1], p.area[2]);
+    const float3 r = t - float3(p.c[0], p.c[1], p.c[2]);
+    const float r2 = metal::dot(r, r);
+    const float inv = metal::fast::rsqrt(r2);
+    float om = metal::dot(a, r) * (inv * inv * inv);
+    const bool near = r2 <= p.far2;
+    if (metal::simd_any(near)) {
+        if (near) {
+            om = j == i ? -kTwoPi
+                        : pf::solid_angle(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2),
+                                          make_v3(a.x, a.y, a.z));
+        }
+    }
+    return om;
+}
+
+inline float source_at(device const PanelRecord& p, float area, float3 t) {
+    const float3 r = t - float3(p.c[0], p.c[1], p.c[2]);
+    const float r2 = metal::dot(r, r);
+    float h = area * metal::fast::rsqrt(r2);
+    const bool near = r2 <= p.far2;
+    if (metal::simd_any(near)) {
+        if (near) {
+            const V3<float> av = v3(p.area);
+            h = pf::source_doublet(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2),
+                                   av * (1.0f / area), av)
+                    .source;
+        }
+    }
+    return h;
+}
+
+// Adds group g's near panels into acc: the kernel at(j) of each times strengths s (K x n).
+template <class At>
+inline void add_near(thread float2* acc, thread float* part, TreeLists tl, uint g, uint n,
+                     device const float* s, At at) {
+    for (uint q = tl.near_offset[g]; q < tl.near_offset[g + 1]; q += 2) {
+        for (uint j0 = tl.near[q]; j0 < tl.near[q + 1]; j0 += kTile) {
+            const uint j1 = metal::min(tl.near[q + 1], j0 + kTile);
+            for (uint j = j0; j < j1; ++j) {
+                const float k = at(j);
+                for (uint c = 0; c < K; ++c) {
+                    part[c] = metal::fma(k, s[c * n + j], part[c]);
+                }
+            }
+            for (uint c = 0; c < K; ++c) {
+                acc[c] = add_ff(acc[c], part[c]);
+                part[c] = 0.0f;
+            }
+        }
+    }
+}
+
+struct DoubletAt {
+    device const PanelRecord* panels;
+    uint i;
+    float3 t;
+    float operator()(uint j) const { return doublet_at(panels[j], j, i, t); }
+};
+
+struct SourceAt {
+    device const PanelRecord* panels;
+    device const float* area;
+    float3 t;
+    float operator()(uint j) const { return source_at(panels[j], area[j], t); }
+};
+
+kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
+                          device const float* tx [[buffer(1)]],
+                          device const float* ty [[buffer(2)]],
+                          device const float* tz [[buffer(3)]], device const float* s [[buffer(4)]],
+                          device const StripRecord* strips [[buffer(5)]],
+                          device const float* sw [[buffer(6)]], device float2* y [[buffer(7)]],
+                          constant Params& prm [[buffer(8)]],
+                          device const float4* centre [[buffer(9)]],
+                          device const uint* far_offset [[buffer(10)]],
+                          device const uint* far [[buffer(11)]],
+                          device const uint* near_offset [[buffer(12)]],
+                          device const uint* near [[buffer(13)]],
+                          device const float* moments [[buffer(14)]],
+                          uint i [[thread_position_in_grid]]) {
+    const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
+    const uint g = i / kTreeGroup;
+    const float3 t = float3(tx[i], ty[i], tz[i]);
+    float2 acc[kMaxK];
+    float part[kMaxK];
+    for (uint c = 0; c < K; ++c) {
+        acc[c] = float2(0.0f);
+        part[c] = 0.0f;
+    }
+    add_clusters(acc, part, tl, g, t, prm.nodes);
+    add_near(acc, part, tl, g, prm.n, s, DoubletAt{panels, i, t});
+    if (prm.strips > 0) {
+        const V3<float> tv = make_v3(t.x, t.y, t.z), e = v3(prm.dir);
+        for (uint w = 0; w < prm.strips; ++w) {
+            const float om = pf::solid_angle_strip(tv, v3(strips[w].a), v3(strips[w].b), e);
+            for (uint c = 0; c < K; ++c) {
+                part[c] = metal::fma(om, sw[c * prm.strips + w], part[c]);
+            }
+        }
+        for (uint c = 0; c < K; ++c) {
+            acc[c] = add_ff(acc[c], part[c]);
+        }
+    }
+    for (uint c = 0; c < K; ++c) {
+        y[c * prm.npad + i] = acc[c];
+    }
+}
+
+kernel void pf_source_tree(device const PanelRecord* panels [[buffer(0)]],
+                           device const float* tx [[buffer(1)]],
+                           device const float* ty [[buffer(2)]],
+                           device const float* tz [[buffer(3)]],
+                           device const float* sigma [[buffer(4)]],
+                           device const float* area [[buffer(5)]], device float2* b [[buffer(7)]],
+                           constant Params& prm [[buffer(8)]],
+                           device const float4* centre [[buffer(9)]],
+                           device const uint* far_offset [[buffer(10)]],
+                           device const uint* far [[buffer(11)]],
+                           device const uint* near_offset [[buffer(12)]],
+                           device const uint* near [[buffer(13)]],
+                           device const float* moments [[buffer(14)]],
+                           uint i [[thread_position_in_grid]]) {
+    const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
+    const uint g = i / kTreeGroup;
+    const float3 t = float3(tx[i], ty[i], tz[i]);
+    float2 acc[kMaxK];
+    float part[kMaxK];
+    for (uint c = 0; c < K; ++c) {
+        acc[c] = float2(0.0f);
+        part[c] = 0.0f;
+    }
+    add_clusters(acc, part, tl, g, t, prm.nodes);
+    add_near(acc, part, tl, g, prm.n, sigma, SourceAt{panels, area, t});
+    for (uint c = 0; c < K; ++c) {
+        b[c * prm.npad + i] = acc[c];
     }
 }
 
