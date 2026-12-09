@@ -63,6 +63,7 @@ struct Driver {
     CUresult (*cuMemFreeHost)(void*);
     CUresult (*cuMemcpyHtoD)(CUdeviceptr, const void*, std::size_t);
     CUresult (*cuMemcpyDtoH)(void*, CUdeviceptr, std::size_t);
+    CUresult (*cuMemsetD8)(CUdeviceptr, unsigned char, std::size_t);
     CUresult (*cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned,
                                unsigned, unsigned, CUstream, void**, void**);
     CUresult (*cuGetErrorString)(CUresult, const char**);
@@ -91,6 +92,7 @@ struct Driver {
         get(cuMemFreeHost, "cuMemFreeHost");
         get(cuMemcpyHtoD, "cuMemcpyHtoD_v2");
         get(cuMemcpyDtoH, "cuMemcpyDtoH_v2");
+        get(cuMemsetD8, "cuMemsetD8_v2");
         get(cuLaunchKernel, "cuLaunchKernel");
         get(cuGetErrorString, "cuGetErrorString");
         return missing;
@@ -217,6 +219,7 @@ public:
         return ptr_;
     }
     [[nodiscard]] CUdeviceptr get() const { return ptr_; }
+    [[nodiscard]] std::size_t size() const { return size_; }
 
 private:
     Device* dev_;
@@ -365,32 +368,29 @@ private:
     void set_current() const { dev_.check(dev_.api.cuCtxSetCurrent(dev_.ctx), "context"); }
 
     [[nodiscard]] std::size_t out_count(int k) const {
-        return splits_ * static_cast<std::size_t>(k) * d_.npad;
+        return static_cast<std::size_t>(k) * d_.npad;
     }
 
-    // Runs a kernel over npad targets x splits; the download that follows waits for it.
+    // Runs a kernel over npad targets x splits, adding into the zeroed output; the download that
+    // follows waits for it.
     void launch(CUfunction f, void** args) {
+        dev_.check(dev_.api.cuMemsetD8(out_.get(), 0, out_.size()), "memset");
         dev_.check(dev_.api.cuLaunchKernel(f, static_cast<unsigned>(d_.npad / kGroup),
                                            static_cast<unsigned>(splits_), 1, kGroup, 1, 1, 0,
                                            nullptr, args, nullptr),
                    "launch");
     }
 
-    // y (k x n, original order) <- the sums over splits of the results (splits x k x npad,
-    // sorted).
+    // y (k x n, original order) <- the results (k x npad, sorted).
     void scatter(int k, double* y) {
         const std::size_t count = out_count(k);
         double* o = hout_.ensure(count);
         dev_.check(dev_.api.cuMemcpyDtoH(o, out_.get(), count * sizeof(double)), "download");
-        const auto kk = static_cast<std::size_t>(k);
-        for (std::size_t c = 0; c < kk; ++c) {
+        for (std::size_t c = 0; c < static_cast<std::size_t>(k); ++c) {
+            const double* oc = o + c * d_.npad;
             double* yc = y + c * d_.n;
             for (std::size_t s = 0; s < d_.n; ++s) {
-                double sum = 0;
-                for (std::size_t p = 0; p < splits_; ++p) {
-                    sum += o[(p * kk + c) * d_.npad + s];
-                }
-                yc[d_.order[s]] = sum;
+                yc[d_.order[s]] = oc[s];
             }
         }
     }

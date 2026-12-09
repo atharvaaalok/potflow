@@ -47,75 +47,148 @@ __device__ __forceinline__ void split_range(unsigned n, unsigned p, unsigned P, 
     je = min(n, jb + chunk);
 }
 
-// y (splits x K x npad, double) <- A mu for K vectors s (K x n, float).
-template <unsigned K>
-__device__ __forceinline__ void
-apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
-      const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ s,
-      const StripRecord* __restrict__ strips, const float* __restrict__ sw, double* __restrict__ y,
-      const Params& prm) {
-    __shared__ float4 tile_c[kGroup];  // centroid, far2
-    __shared__ float4 tile_a[kGroup];  // area vector
-    __shared__ float tile_s[K][kGroup];
-    const unsigned lid = threadIdx.x;
-    const unsigned i = blockIdx.x * kGroup + lid, p = blockIdx.y;
-    const float x = tx[i], yy = ty[i], z = tz[i];
-    const V3<float> t = make_v3(x, yy, z);
-    unsigned jb, je;
-    split_range(prm.n, p, gridDim.y, jb, je);
-    double acc[K];
-    float part[K];
-#pragma unroll
-    for (unsigned c = 0; c < K; ++c) {
-        acc[c] = 0.0;
+// 1 / sqrt(x) for the point forms, whose own error is O((size / distance)^2): the hardware
+// approximation, without the denormal handling rsqrtf adds (x is a squared distance beyond the
+// near field, never tiny).
+__device__ __forceinline__ float rsqrt_far(float x) {
+    float r;
+    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+// The exact kernels, for the few pairs in the near field. Kept out of line so that the far-field
+// loop stays small and needs no registers for them.
+__device__ __noinline__ float near_doublet(const PanelRecord* __restrict__ panels, unsigned j,
+                                           unsigned i, float x, float y, float z) {
+    if (j == i) {
+        return -kTwoPi;
     }
+    const PanelRecord& p = panels[j];
+    return pf::solid_angle(make_v3(x, y, z), v3(p.v0), v3(p.v1), v3(p.v2), v3(p.area));
+}
+
+__device__ __noinline__ float near_source(const PanelRecord* __restrict__ panels, unsigned j,
+                                          float x, float y, float z) {
+    const PanelRecord& p = panels[j];
+    const V3<float> area = v3(p.area);
+    const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
+    return pf::source_doublet(make_v3(x, y, z), v3(p.v0), v3(p.v1), v3(p.v2), normal, area).source;
+}
+
+// Runs body(q) for the q < cnt panels of a tile; full tiles have a fixed trip count and unroll.
+template <class Body>
+__device__ __forceinline__ void for_tile(unsigned cnt, Body&& body) {
+    if (cnt == kGroup) {
+#pragma unroll 8
+        for (unsigned q = 0; q < kGroup; ++q) {
+            body(q);
+        }
+    } else {
+        for (unsigned q = 0; q < cnt; ++q) {
+            body(q);
+        }
+    }
+}
+
+// The sums over source panels [jb, je) of a kernel times K strengths, for one target per thread:
+// tiles of panels are staged in shared memory as (centroid, far2), (w, strength 0) and the other
+// strengths, and each pair evaluates far(r2, r, w) or, in the near field, near(j).
+template <unsigned K, class Stage, class Far, class Near>
+__device__ __forceinline__ void tile_sums(unsigned jb, unsigned je, unsigned n,
+                                          const PanelRecord* __restrict__ panels,
+                                          const float* __restrict__ s, float x, float y, float z,
+                                          double* acc, Stage&& stage, Far&& far, Near&& near) {
+    __shared__ float4 tile_c[kGroup];                     // centroid, far2
+    __shared__ float4 tile_w[kGroup];                     // per-panel vector (stage), strength 0
+    constexpr unsigned kQuads = K > 1 ? (K + 2) / 4 : 1;  // strengths 1..K-1, four at a time
+    __shared__ float4 tile_s[kQuads][kGroup];
+    const unsigned lid = threadIdx.x;
     for (unsigned j0 = jb; j0 < je; j0 += kGroup) {
         const unsigned cnt = min(kGroup, je - j0);
         if (lid < cnt) {
             const PanelRecord& q = panels[j0 + lid];
             tile_c[lid] = make_float4(q.c[0], q.c[1], q.c[2], q.far2);
-            tile_a[lid] = make_float4(q.area[0], q.area[1], q.area[2], 0.0f);
+            const float3 w = stage(q);
+            tile_w[lid] = make_float4(w.x, w.y, w.z, s[j0 + lid]);
 #pragma unroll
-            for (unsigned c = 0; c < K; ++c) {
-                tile_s[c][lid] = s[c * prm.n + j0 + lid];
+            for (unsigned g = 0; g < kQuads && 4 * g + 1 < K; ++g) {
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (unsigned u = 0; u < 4; ++u) {
+                    if (4 * g + 1 + u < K) {
+                        v[u] = s[(4 * g + 1 + u) * n + j0 + lid];
+                    }
+                }
+                tile_s[g][lid] = make_float4(v[0], v[1], v[2], v[3]);
             }
         }
         __syncthreads();
+        float part[K];
 #pragma unroll
         for (unsigned c = 0; c < K; ++c) {
             part[c] = 0.0f;
         }
-        for (unsigned q = 0; q < cnt; ++q) {
+        for_tile(cnt, [&](unsigned q) {
             const float4 cf = tile_c[q];
-            const float4 a = tile_a[q];
-            const float rx = x - cf.x, ry = yy - cf.y, rz = z - cf.z;
+            const float4 w = tile_w[q];
+            const float rx = x - cf.x, ry = y - cf.y, rz = z - cf.z;
             const float r2 = fmaf(rx, rx, fmaf(ry, ry, rz * rz));
-            float om;
-            if (r2 <= cf.w) {
-                const unsigned j = j0 + q;
-                const PanelRecord& pr = panels[j];
-                om = j == i ? -kTwoPi
-                            : pf::solid_angle(t, v3(pr.v0), v3(pr.v1), v3(pr.v2),
-                                              make_v3(a.x, a.y, a.z));
-            } else {
-                // The point dipole is itself an O((size / distance)^2) approximation: the
-                // hardware rsqrt's few ulp do not matter.
-                const float inv = rsqrtf(r2);
-                om = fmaf(a.x, rx, fmaf(a.y, ry, a.z * rz)) * (inv * inv * inv);
+            float k = far(r2, rx, ry, rz, w);
+            // The vote keeps the common, all-far case free of divergence bookkeeping.
+            const bool is_near = r2 <= cf.w;
+            if (__any_sync(0xffffffffu, is_near)) {
+                if (is_near) {
+                    k = near(j0 + q);
+                }
             }
+            part[0] = fmaf(k, w.w, part[0]);
 #pragma unroll
-            for (unsigned c = 0; c < K; ++c) {
-                part[c] = fmaf(om, tile_s[c][q], part[c]);
+            for (unsigned g = 0; g < kQuads && 4 * g + 1 < K; ++g) {
+                const float4 sq = tile_s[g][q];
+                const float v[4] = {sq.x, sq.y, sq.z, sq.w};
+#pragma unroll
+                for (unsigned u = 0; u < 4; ++u) {
+                    if (4 * g + 1 + u < K) {
+                        part[4 * g + 1 + u] = fmaf(k, v[u], part[4 * g + 1 + u]);
+                    }
+                }
             }
-        }
+        });
 #pragma unroll
         for (unsigned c = 0; c < K; ++c) {
             acc[c] += part[c];
         }
         __syncthreads();
     }
+}
+
+// y (K x npad, double, zeroed) += A mu for K vectors s (K x n, float); the splits add atomically.
+template <unsigned K>
+__device__ __forceinline__ void
+apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
+      const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ s,
+      const StripRecord* __restrict__ strips, const float* __restrict__ sw, double* __restrict__ y,
+      const Params& prm) {
+    const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
+    const float x = tx[i], yy = ty[i], z = tz[i];
+    unsigned jb, je;
+    split_range(prm.n, p, gridDim.y, jb, je);
+    double acc[K];
+#pragma unroll
+    for (unsigned c = 0; c < K; ++c) {
+        acc[c] = 0.0;
+    }
+    tile_sums<K>(
+        jb, je, prm.n, panels, s, x, yy, z, acc,
+        [](const PanelRecord& q) { return make_float3(q.area[0], q.area[1], q.area[2]); },
+        [](float r2, float rx, float ry, float rz, float4 a) {
+            const float inv = rsqrt_far(r2);  // point dipole
+            return fmaf(a.x, rx, fmaf(a.y, ry, a.z * rz)) * (inv * inv * inv);
+        },
+        [&](unsigned j) { return near_doublet(panels, j, i, x, yy, z); });
     if (p == 0 && prm.strips > 0) {
-        const V3<float> e = v3(prm.dir);
+        const V3<float> t = make_v3(x, yy, z), e = v3(prm.dir);
+        float part[K];
 #pragma unroll
         for (unsigned c = 0; c < K; ++c) {
             part[c] = 0.0f;
@@ -134,75 +207,39 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
     }
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
-        y[(p * K + c) * prm.npad + i] = acc[c];
+        atomicAdd(&y[c * prm.npad + i], acc[c]);
     }
 }
 
-// b (splits x K x npad, double) <- S sigma for K vectors (K x n, float).
+// b (K x npad, double, zeroed) += S sigma for K vectors (K x n, float); the splits add atomically.
 template <unsigned K>
 __device__ __forceinline__ void
 source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
        const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ sigma,
        double* __restrict__ b, const Params& prm) {
-    __shared__ float4 tile_c[kGroup];  // centroid, far2
-    __shared__ float tile_a[kGroup];   // area
-    __shared__ float tile_s[K][kGroup];
-    const unsigned lid = threadIdx.x;
-    const unsigned i = blockIdx.x * kGroup + lid, p = blockIdx.y;
-    const float x = tx[i], yy = ty[i], z = tz[i];
-    const V3<float> t = make_v3(x, yy, z);
+    const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
+    const float x = tx[i], y = ty[i], z = tz[i];
     unsigned jb, je;
     split_range(prm.n, p, gridDim.y, jb, je);
     double acc[K];
-    float part[K];
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
         acc[c] = 0.0;
     }
-    for (unsigned j0 = jb; j0 < je; j0 += kGroup) {
-        const unsigned cnt = min(kGroup, je - j0);
-        if (lid < cnt) {
-            const PanelRecord& q = panels[j0 + lid];
-            tile_c[lid] = make_float4(q.c[0], q.c[1], q.c[2], q.far2);
-            tile_a[lid] =
+    tile_sums<K>(
+        jb, je, prm.n, panels, sigma, x, y, z, acc,
+        [](const PanelRecord& q) {
+            const float a =
                 sqrtf(q.area[0] * q.area[0] + q.area[1] * q.area[1] + q.area[2] * q.area[2]);
-#pragma unroll
-            for (unsigned c = 0; c < K; ++c) {
-                tile_s[c][lid] = sigma[c * prm.n + j0 + lid];
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (unsigned c = 0; c < K; ++c) {
-            part[c] = 0.0f;
-        }
-        for (unsigned q = 0; q < cnt; ++q) {
-            const float4 cf = tile_c[q];
-            const float rx = x - cf.x, ry = yy - cf.y, rz = z - cf.z;
-            const float r2 = fmaf(rx, rx, fmaf(ry, ry, rz * rz));
-            float h;
-            if (r2 <= cf.w) {
-                const PanelRecord& pr = panels[j0 + q];
-                const V3<float> area = v3(pr.area);
-                const V3<float> normal = area * (1.0f / tile_a[q]);
-                h = pf::source_doublet(t, v3(pr.v0), v3(pr.v1), v3(pr.v2), normal, area).source;
-            } else {
-                h = tile_a[q] * rsqrtf(r2);
-            }
-#pragma unroll
-            for (unsigned c = 0; c < K; ++c) {
-                part[c] = fmaf(h, tile_s[c][q], part[c]);
-            }
-        }
-#pragma unroll
-        for (unsigned c = 0; c < K; ++c) {
-            acc[c] += part[c];
-        }
-        __syncthreads();
-    }
+            return make_float3(a, 0.0f, 0.0f);
+        },
+        [](float r2, float, float, float, float4 a) {
+            return a.x * rsqrt_far(r2);
+        },  // point source
+        [&](unsigned j) { return near_source(panels, j, x, y, z); });
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
-        b[(p * K + c) * prm.npad + i] = acc[c];
+        atomicAdd(&b[c * prm.npad + i], acc[c]);
     }
 }
 
