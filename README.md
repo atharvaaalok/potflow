@@ -39,8 +39,9 @@ friction drag and no separation: drag on bluff bodies (cars, buildings, tables) 
 Wakes are joined to the bodies they leave: where a wing meets a fuselage, or spans between walls,
 the wake meets the body along the line its plane cuts on it, back to the body's aft end, and the
 pressure behind the root stays smooth. The join moves mesh vertices onto that line, so it needs
-cells there that are not much thinner across it than along it, as a mesher makes them: slivers
-(a CAD export's, say) can leave a local spike in Cp.
+vertices near it, as any mesher's cells give, thin ones included. A CAD export's tessellation
+(long needles fanned from each face's corners) has none; remesh it, as constant-strength panels
+cannot resolve needles anyway.
 
 Subsonic compressibility (`mach`, the freestream Mach number, below 1) follows linear theory: the
 flow at Mach M is incompressible flow about the body stretched by 1/beta along the freestream, beta
