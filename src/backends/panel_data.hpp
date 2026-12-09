@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/geometry.hpp"
+#include "core/kdtree.hpp"
 
 namespace potflow::detail {
 
@@ -23,14 +24,16 @@ struct StripRecord {
     float a[3], b[3];
 };
 
-// Panels sorted along a Morton curve, so that consecutive targets are close together and a batch
-// of them (SIMD lanes, a GPU SIMD-group) tends to be uniformly near or far from a source panel.
-// Fields passed to the kernels are in this sorted order.
+// Panels in the order of a k-d tree over their centroids, so that consecutive targets are close
+// together and a batch of them (SIMD lanes, a GPU SIMD-group) tends to be uniformly near or far
+// from a source panel, and every tree node is a range of consecutive panels. Fields passed to the
+// kernels are in this sorted order.
 struct PanelData {
     std::size_t n = 0;                 // body panels
     std::size_t npad = 0;              // n rounded up to the batch width
     std::vector<std::uint32_t> order;  // sorted position -> original panel
     std::vector<std::uint32_t> rank;   // original panel -> sorted position
+    std::vector<KdTree::Node> tree;    // node k holds the sorted panels [begin, end); 0 is the root
     std::vector<PanelRecord> panels;   // sorted
     std::vector<float> area;           // |area vector| of each panel, sorted
     std::vector<float> tx, ty, tz;     // collocation points (centroids), sorted, padded to npad

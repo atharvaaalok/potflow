@@ -1,42 +1,12 @@
 #include "backends/panel_data.hpp"
 
 #include <algorithm>
-#include <numeric>
 
 namespace potflow::detail {
 namespace {
 
-// Interleaves the low 21 bits of x, y, z into a 63-bit Morton code.
-std::uint64_t spread(std::uint64_t v) {
-    v &= 0x1fffff;
-    v = (v | v << 32) & 0x1f00000000ffffull;
-    v = (v | v << 16) & 0x1f0000ff0000ffull;
-    v = (v | v << 8) & 0x100f00f00f00f00full;
-    v = (v | v << 4) & 0x10c30c30c30c30c3ull;
-    v = (v | v << 2) & 0x1249249249249249ull;
-    return v;
-}
-
-std::vector<std::uint32_t> morton_order(const std::vector<Vec3d>& points) {
-    Vec3d lo = points.front(), hi = lo;
-    for (const Vec3d& p : points) {
-        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
-        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-    }
-    const double extent = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-300});
-    const double scale = static_cast<double>((1u << 21) - 1) / extent;
-    std::vector<std::uint64_t> code(points.size());
-    for (std::size_t i = 0; i < points.size(); ++i) {
-        const Vec3d q = (points[i] - lo) * scale;
-        code[i] = spread(static_cast<std::uint64_t>(q.x)) |
-                  spread(static_cast<std::uint64_t>(q.y)) << 1 |
-                  spread(static_cast<std::uint64_t>(q.z)) << 2;
-    }
-    std::vector<std::uint32_t> order(points.size());
-    std::iota(order.begin(), order.end(), 0u);
-    std::ranges::sort(order, [&](std::uint32_t a, std::uint32_t b) { return code[a] < code[b]; });
-    return order;
-}
+// Panels per k-d tree leaf: the smallest clusters the treecode considers.
+constexpr std::size_t kLeafSize = 16;
 
 void put(float* dst, const Vec3d& v) {
     dst[0] = static_cast<float>(v.x);
@@ -53,7 +23,11 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     PanelData d;
     d.n = b.count();
     d.npad = (d.n + width - 1) / width * width;
-    d.order = morton_order(b.centroid);
+    {
+        const KdTree kd(b.centroid, kLeafSize);
+        d.order = kd.order();
+        d.tree = kd.nodes();
+    }
     d.rank.resize(d.n);
     for (std::uint32_t s = 0; s < d.n; ++s) {
         d.rank[d.order[s]] = s;
