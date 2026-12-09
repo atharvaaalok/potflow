@@ -18,9 +18,9 @@ inline constexpr double kSheetOpening = 0.1;
 
 // Closed bodies' panels within this many vertex steps of a trailing edge take Neumann rows (see
 // Geometry::neumann). On NACA 2412 wings split three ways (both surfaces' quads along the same
-// diagonal, along crossing ones, at random), the lifts' spread is 3.0% at 1,628 panels, 2.0% at
-// 4,956, 1.5% at 19,516 and 0.8% at 154,876 (with Dirichlet rows: 9.6-20%). Two steps leave 1.7%
-// on the finest of those meshes, four 6.2% on a coarse one of 356 panels.
+// diagonal, along crossing ones, at random), the lifts' spread is 3.1% at 1,628 panels, 2.0% at
+// 4,956, 1.5% at 19,516 and 0.8% at 154,876 (with Dirichlet rows: 9.6-20%). Two steps leave 1.8%
+// on the finest of those meshes, four 6.3% on a coarse one of 356 panels.
 inline constexpr int kTrailingLayers = 3;
 
 // Flat triangles in a frame centred on the body (coordinates stay small, which keeps float kernels
@@ -83,12 +83,13 @@ struct Geometry {
 
     // Rows that take every term's derivative along neumann[i], a scaled normal as sheet[i] is (the
     // normal velocity, from inside on closed bodies), instead of its value; zero elsewhere. Thin
-    // sheets' panels, and closed bodies' within kTrailingLayers vertex steps of a trailing edge:
-    // there the two surfaces are closer than a panel's size, and both surfaces' Dirichlet rows see
-    // nearly the same thing, the mean of the two sides' mu. The jump between them, which carries
-    // the lift, is left to their small differences: it then depends on how the two surfaces'
-    // panels line up (quads split along crossing diagonals lost 8-20% of a wing's lift). A normal
-    // velocity sets the jump directly, as a vortex lattice's does.
+    // sheets' panels, and closed bodies' within kTrailingLayers vertex steps of a trailing edge
+    // that lie along its surfaces (see mark_neumann_rows): there the two surfaces are closer than a
+    // panel's size, and both surfaces' Dirichlet rows see nearly the same thing, the mean of the
+    // two sides' mu. The jump between them, which carries the lift, is left to their small
+    // differences: it then depends on how the two surfaces' panels line up (quads split along
+    // crossing diagonals lost 8-20% of a wing's lift). A normal velocity sets the jump directly, as
+    // a vortex lattice's does.
     std::vector<Vec3d> neumann;
     std::size_t neumann_rows = 0;
     [[nodiscard]] bool is_neumann(std::size_t i) const {

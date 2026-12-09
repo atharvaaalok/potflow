@@ -709,23 +709,37 @@ void shed_sheet_wakes(const TriMesh& mesh, const std::vector<Vec3d>& pos,
 }
 
 // Geometry::neumann: the sheets' rows, and closed bodies' panels within kTrailingLayers vertex
-// steps of a trailing edge.
+// steps of a trailing edge that lie along its surfaces. Each vertex reached carries the direction
+// across the edge (the difference of its two faces' normals), and a face takes a Neumann row only
+// if its normal is within 60 degrees of it: a wing tip's cap or a fuselage beside a wing root keeps
+// its Dirichlet row, as the body is not thin across it, and the trailing vortex that leaves the
+// edge's end beside it would otherwise drive the velocity at its collocation points (Cp -73 on a
+// tip cap's last panel).
 void mark_neumann_rows(const TriMesh& mesh, Geometry& g) {
     const std::size_t n = mesh.num_faces();
+    const Wake& w = g.wake;
     std::vector<char> row(n, 0);
-    std::vector<char> near(mesh.vertices.size(), 0);
-    for (std::size_t e = 0; e < g.wake.edges.size(); ++e) {
-        near[g.wake.edges[e][0]] = near[g.wake.edges[e][1]] = 1;
+    std::vector<Vec3d> across(mesh.vertices.size());  // zero where no trailing edge is near
+    for (std::size_t e = 0; e < w.edges.size(); ++e) {
+        if (w.lower[e] != kNoPanel) {
+            const Vec3d m = normalized(g.body.normal[w.upper[e]] - g.body.normal[w.lower[e]]);
+            across[w.edges[e][0]] = across[w.edges[e][1]] = m;
+        }
     }
-    for (int layer = 0; layer < kTrailingLayers && !g.wake.edges.empty(); ++layer) {
+    std::vector<Vec3d> along(n);  // the direction across the edge a marked face lies along
+    for (int layer = 0; layer < kTrailingLayers && !w.edges.empty(); ++layer) {
         for (std::size_t f = 0; f < n; ++f) {
-            const auto& v = mesh.faces[f];
-            row[f] = row[f] || near[v[0]] || near[v[1]] || near[v[2]];
+            for (const std::uint32_t k : mesh.faces[f]) {
+                if (!row[f] && std::abs(dot(g.body.normal[f], across[k])) > 0.5) {
+                    row[f] = 1;
+                    along[f] = across[k];
+                }
+            }
         }
         for (std::size_t f = 0; f < n; ++f) {
-            if (row[f]) {
-                for (const std::uint32_t k : mesh.faces[f]) {
-                    near[k] = 1;
+            for (const std::uint32_t k : mesh.faces[f]) {
+                if (row[f] && dot(across[k], across[k]) == 0) {
+                    across[k] = along[f];
                 }
             }
         }
