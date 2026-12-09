@@ -27,6 +27,40 @@ def literal(v):
     return s + "f" if "." in s else s + ".0f"
 
 
+def recurrence(p, arr, indent="    "):
+    """Lines computing arr[i] = a_k for the terms of order <= p (arr[0] = inv_r set by the caller),
+    with i2 = 1/|r|^2 and c_m, d_m in scope."""
+    ks = terms(p)
+    index = {k: i for i, k in enumerate(ks)}
+    axes = "xyz"
+    out = []
+    for i, k in enumerate(ks):
+        m = sum(k)
+        if m == 0:
+            continue
+        first = []
+        second = []
+        for ax in range(3):
+            k1 = list(k)
+            k1[ax] -= 1
+            if k1[ax] >= 0:
+                first.append(f"r.{axes[ax]} * {arr}[{index[tuple(k1)]}]")
+            k2 = list(k)
+            k2[ax] -= 2
+            if k2[ax] >= 0:
+                second.append(f"{arr}[{index[tuple(k2)]}]")
+        s1 = " + ".join(first)
+        if m > 1:
+            s1 = f"c{m} * ({s1})"
+        expr = s1
+        if second:
+            s2 = " + ".join(second)
+            s2 = f"({s2})" if len(second) > 1 else s2
+            expr = f"{s1} - d{m} * {s2}"
+        out.append(f"{indent}{arr}[{i}] = ({expr}) * i2;")
+    return out
+
+
 def main():
     p = int(sys.argv[1]) if len(sys.argv) > 1 else 4
     ks = terms(p)
@@ -60,30 +94,33 @@ PF_FN Taylor<T> taylor(V3<T> r, T inv_r) {{
         out.append(f"    const T c{m} = T({literal((2 * m - 1) / m)}), d{m} = T({literal((m - 1) / m)});")
     out.append("    t.a[0] = inv_r;")
     axes = "xyz"
+    out.extend(recurrence(p, "t.a"))
+    out.append("""    return t;
+}
+
+// The coefficients of the directional derivative q . grad_x at x = c + r: b_k with
+// q . grad sum_k a_k(r) m_k = sum_k b_k m_k. As a_k(r) depends on r - h,
+// d a_k / d r_i = -(k_i + 1) a_(k + e_i), so b_k = -sum_i q_i (k_i + 1) a_(k + e_i), with the a to
+// one order more.
+template <class T>
+PF_FN Taylor<T> taylor_derivative(V3<T> r, T inv_r, V3<T> q) {""")
+    k1s = terms(p + 1)
+    index1 = {k: i for i, k in enumerate(k1s)}
+    out.append(f"    T a[{len(k1s)}];")
+    out.append("    const T i2 = inv_r * inv_r;")
+    for m in range(2, p + 2):
+        out.append(f"    const T c{m} = T({literal((2 * m - 1) / m)}), d{m} = T({literal((m - 1) / m)});")
+    out.append("    a[0] = inv_r;")
+    out.extend(recurrence(p + 1, "a"))
+    out.append("    Taylor<T> t;")
     for i, k in enumerate(ks):
-        m = sum(k)
-        if m == 0:
-            continue
-        first = []
-        second = []
+        parts = []
         for ax in range(3):
             k1 = list(k)
-            k1[ax] -= 1
-            if k1[ax] >= 0:
-                first.append(f"r.{axes[ax]} * t.a[{index[tuple(k1)]}]")
-            k2 = list(k)
-            k2[ax] -= 2
-            if k2[ax] >= 0:
-                second.append(f"t.a[{index[tuple(k2)]}]")
-        s1 = " + ".join(first)
-        if m > 1:
-            s1 = f"c{m} * ({s1})"
-        expr = s1
-        if second:
-            s2 = " + ".join(second)
-            s2 = f"({s2})" if len(second) > 1 else s2
-            expr = f"{s1} - d{m} * {s2}"
-        out.append(f"    t.a[{i}] = ({expr}) * i2;")
+            k1[ax] += 1
+            coef = f"T({k[ax] + 1}.0f) * " if k[ax] > 0 else ""
+            parts.append(f"{coef}q.{axes[ax]} * a[{index1[tuple(k1)]}]")
+        out.append(f"    t.a[{i}] = T(0.0f) - ({' + '.join(parts)});")
     out.append("""    return t;
 }
 
