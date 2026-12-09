@@ -266,11 +266,13 @@ struct TreeLists {
     device const float* moments;  // (vector, cluster, term)
 };
 
-// Adds the expansions of group g's far clusters at t into acc, through part every kTile clusters.
-inline void add_clusters(thread float2* acc, thread float* part, TreeLists tl, uint g, float3 t,
-                         uint nodes) {
+// Adds the expansions of split p of P of group g's far clusters at t into acc, through part every
+// kTile clusters. Splits keep the GPU full when there are few groups.
+inline void add_clusters(thread float2* acc, thread float* part, TreeLists tl, uint g, uint p,
+                         uint P, float3 t, uint nodes) {
     uint count = 0;
-    for (uint f = tl.far_offset[g]; f < tl.far_offset[g + 1]; ++f) {
+    const uint2 fr = split_range(tl.far_offset[g + 1] - tl.far_offset[g], p, P);
+    for (uint f = tl.far_offset[g] + fr.x; f < tl.far_offset[g] + fr.y; ++f) {
         const uint a = tl.far[f];
         const float3 r = t - tl.centre[a].xyz;
         const pf::Taylor<float> ak =
@@ -332,13 +334,24 @@ inline float source_at(device const PanelRecord& p, float area, float3 t) {
     return h;
 }
 
-// Adds group g's near panels into acc: the kernel at(j) of each times strengths s (K x n).
+// Adds split p of P of group g's near panels into acc: the kernel at(j) of each times strengths
+// s (K x n).
 template <class At>
-inline void add_near(thread float2* acc, thread float* part, TreeLists tl, uint g, uint n,
-                     device const float* s, At at) {
+inline void add_near(thread float2* acc, thread float* part, TreeLists tl, uint g, uint p, uint P,
+                     uint n, device const float* s, At at) {
+    uint total = 0;
     for (uint q = tl.near_offset[g]; q < tl.near_offset[g + 1]; q += 2) {
-        for (uint j0 = tl.near[q]; j0 < tl.near[q + 1]; j0 += kTile) {
-            const uint j1 = metal::min(tl.near[q + 1], j0 + kTile);
+        total += tl.near[q + 1] - tl.near[q];
+    }
+    const uint2 w = split_range(total, p, P);
+    uint seen = 0;
+    for (uint q = tl.near_offset[g]; q < tl.near_offset[g + 1] && seen < w.y; q += 2) {
+        const uint len = tl.near[q + 1] - tl.near[q];
+        const uint jb = tl.near[q] + (w.x > seen ? metal::min(len, w.x - seen) : 0u);
+        const uint je = tl.near[q] + metal::min(len, w.y - seen);
+        seen += len;
+        for (uint j0 = jb; j0 < je; j0 += kTile) {
+            const uint j1 = metal::min(je, j0 + kTile);
             for (uint j = j0; j < j1; ++j) {
                 const float k = at(j);
                 for (uint c = 0; c < K; ++c) {
@@ -380,9 +393,10 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
                           device const uint* near_offset [[buffer(12)]],
                           device const uint* near [[buffer(13)]],
                           device const float* moments [[buffer(14)]],
-                          uint i [[thread_position_in_grid]]) {
+                          uint2 gid [[thread_position_in_grid]],
+                          uint2 groups [[threadgroups_per_grid]]) {
     const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
-    const uint g = i / kTreeGroup;
+    const uint i = gid.x, p = gid.y, P = groups.y, g = i / kTreeGroup;
     const float3 t = float3(tx[i], ty[i], tz[i]);
     float2 acc[kMaxK];
     float part[kMaxK];
@@ -390,9 +404,9 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
         acc[c] = float2(0.0f);
         part[c] = 0.0f;
     }
-    add_clusters(acc, part, tl, g, t, prm.nodes);
-    add_near(acc, part, tl, g, prm.n, s, DoubletAt{panels, i, t});
-    if (prm.strips > 0) {
+    add_clusters(acc, part, tl, g, p, P, t, prm.nodes);
+    add_near(acc, part, tl, g, p, P, prm.n, s, DoubletAt{panels, i, t});
+    if (p == 0 && prm.strips > 0) {
         const V3<float> tv = make_v3(t.x, t.y, t.z), e = v3(prm.dir);
         for (uint w = 0; w < prm.strips; ++w) {
             const float om = pf::solid_angle_strip(tv, v3(strips[w].a), v3(strips[w].b), e);
@@ -405,7 +419,7 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
         }
     }
     for (uint c = 0; c < K; ++c) {
-        y[c * prm.npad + i] = acc[c];
+        y[(p * K + c) * prm.npad + i] = acc[c];
     }
 }
 
@@ -422,9 +436,10 @@ kernel void pf_source_tree(device const PanelRecord* panels [[buffer(0)]],
                            device const uint* near_offset [[buffer(12)]],
                            device const uint* near [[buffer(13)]],
                            device const float* moments [[buffer(14)]],
-                           uint i [[thread_position_in_grid]]) {
+                           uint2 gid [[thread_position_in_grid]],
+                           uint2 groups [[threadgroups_per_grid]]) {
     const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
-    const uint g = i / kTreeGroup;
+    const uint i = gid.x, p = gid.y, P = groups.y, g = i / kTreeGroup;
     const float3 t = float3(tx[i], ty[i], tz[i]);
     float2 acc[kMaxK];
     float part[kMaxK];
@@ -432,11 +447,105 @@ kernel void pf_source_tree(device const PanelRecord* panels [[buffer(0)]],
         acc[c] = float2(0.0f);
         part[c] = 0.0f;
     }
-    add_clusters(acc, part, tl, g, t, prm.nodes);
-    add_near(acc, part, tl, g, prm.n, sigma, SourceAt{panels, area, t});
+    add_clusters(acc, part, tl, g, p, P, t, prm.nodes);
+    add_near(acc, part, tl, g, p, P, prm.n, sigma, SourceAt{panels, area, t});
     for (uint c = 0; c < K; ++c) {
-        b[c * prm.npad + i] = acc[c];
+        b[(p * K + c) * prm.npad + i] = acc[c];
     }
+}
+
+// ---- The treecode's upward pass: moments (vector, cluster, term) of k strength vectors s (k x n).
+
+struct MomentParams {
+    uint count;  // leaves, or nodes in the level
+    uint n;
+    uint nodes;
+    uint k;
+    uint doublet;
+};
+
+inline pf::Moments<float> load_moments(device const float* p) {
+    pf::Moments<float> m;
+    for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+        m.m[i] = p[i];
+    }
+    return m;
+}
+
+inline void store_moments(device float* p, pf::Moments<float> m) {
+    for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+        p[i] = m.m[i];
+    }
+}
+
+// The leaves' moments from their panels' integrals of h^k (basis, n x terms): one thread per leaf
+// and vector.
+kernel void pf_leaf_moments(device const uint* leaves [[buffer(0)]],
+                            device const uint2* range [[buffer(1)]],
+                            device const float* basis [[buffer(2)]],
+                            device const PanelRecord* panels [[buffer(3)]],
+                            device const float* area [[buffer(4)]],
+                            device const float* s [[buffer(5)]],
+                            device float* moments [[buffer(6)]],
+                            constant MomentParams& mp [[buffer(7)]],
+                            uint idx [[thread_position_in_grid]]) {
+    if (idx >= mp.count * mp.k) {
+        return;
+    }
+    const uint q = idx / mp.k, c = idx % mp.k, a = leaves[q];
+    const uint2 r = range[q];
+    pf::Moments<float> acc;
+    for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+        acc.m[i] = 0.0f;
+    }
+    for (uint j = r.x; j < r.y; ++j) {
+        pf::Moments<float> layer = load_moments(basis + j * pf::kExpansionTerms);
+        if (mp.doublet != 0) {
+            const float inv = 1.0f / area[j];
+            device const PanelRecord& p = panels[j];
+            layer = pf::doublet_moments(make_v3(p.area[0] * inv, p.area[1] * inv, p.area[2] * inv),
+                                        layer);
+        }
+        const float sj = s[c * mp.n + j];
+        for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+            acc.m[i] = metal::fma(sj, layer.m[i], acc.m[i]);
+        }
+    }
+    store_moments(moments + (c * mp.nodes + a) * pf::kExpansionTerms, acc);
+}
+
+// Adds child b's moments (vector c), moved to centre ca, into sum.
+inline void add_shifted(thread pf::Moments<float>& sum, device const float* moments,
+                        device const float4* centre, float4 ca, int b, uint c, uint nodes) {
+    const float4 cb = centre[b];
+    device const float* mb = moments + (c * nodes + uint(b)) * pf::kExpansionTerms;
+    const pf::Moments<float> r =
+        pf::shift_moments(make_v3(cb.x - ca.x, cb.y - ca.y, cb.z - ca.z), load_moments(mb));
+    for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+        sum.m[i] += r.m[i];
+    }
+}
+
+// One level of internal nodes from their children's moments: one thread per node and vector.
+kernel void pf_shift_moments(device const uint* level [[buffer(0)]],
+                             device const int* left [[buffer(1)]],
+                             device const int* right [[buffer(2)]],
+                             device const float4* centre [[buffer(3)]],
+                             device float* moments [[buffer(4)]],
+                             constant MomentParams& mp [[buffer(5)]],
+                             uint idx [[thread_position_in_grid]]) {
+    if (idx >= mp.count * mp.k) {
+        return;
+    }
+    const uint q = idx / mp.k, c = idx % mp.k, a = level[q];
+    const float4 ca = centre[a];
+    pf::Moments<float> sum;
+    for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+        sum.m[i] = 0.0f;
+    }
+    add_shifted(sum, moments, centre, ca, left[a], c, mp.nodes);
+    add_shifted(sum, moments, centre, ca, right[a], c, mp.nodes);
+    store_moments(moments + (c * mp.nodes + a) * pf::kExpansionTerms, sum);
 }
 
 // Gradient of the perturbation potential (times 4 pi) at field points, for one solution.

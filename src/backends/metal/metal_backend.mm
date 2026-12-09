@@ -36,6 +36,7 @@ struct Device {
     id<MTLComputePipelineState> source[kMaxK + 1] = {};
     id<MTLComputePipelineState> apply_tree[kMaxK + 1] = {};
     id<MTLComputePipelineState> source_tree[kMaxK + 1] = {};
+    id<MTLComputePipelineState> leaf_moments = nil, shift_moments = nil;
     id<MTLComputePipelineState> velocity = nil;
     std::string error;
 
@@ -72,6 +73,8 @@ struct Device {
                 source_tree[k] = pipeline(lib, @"pf_source_tree", static_cast<std::uint32_t>(k));
             }
             velocity = pipeline(lib, @"pf_velocity", 1);
+            leaf_moments = pipeline(lib, @"pf_leaf_moments", 1);
+            shift_moments = pipeline(lib, @"pf_shift_moments", 1);
         }
     }
 
@@ -101,9 +104,14 @@ struct Device {
 
 class MetalBackend final : public Backend {
 public:
-    // The treecode pays off from about this many panels (M4 Max, solves: even at 12k panels, 1.5
-    // times as fast at 37k, 3.3 at 129k, 6.8 at 329k).
-    static constexpr std::size_t kTreeMinPanels = 10000;
+    // Each group's lists are split over several SIMD-groups, which keeps the GPU full and evens
+    // out the groups' unequal work (M4 Max, 129k panels: 8.8 ms unsplit, 5.5 in 8 splits; 12k:
+    // 1.2 and 0.5).
+    static constexpr std::size_t kTreeSplits = 8;
+
+    // The treecode pays off from about this many panels (M4 Max, solves: 1.4 times as fast at 12k
+    // panels, 2.2 at 37k, 4.3 at 129k, 8.2 at 329k; slightly faster even at 5k).
+    static constexpr std::size_t kTreeMinPanels = 5000;
 
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)) {
@@ -117,7 +125,14 @@ public:
                 buffer(t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
             near_ = buffer(t.near.data(), t.near.size() * sizeof(std::uint32_t));
             area_ = buffer(d_.area.data(), d_.area.size() * sizeof(float));
+            basis_ = buffer(t.basis.data(), t.basis.size() * sizeof(float));
+            leaves_ = buffer(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
+            leaf_range_ = buffer(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
+            left_ = buffer(t.left.data(), t.left.size() * sizeof(std::int32_t));
+            right_ = buffer(t.right.data(), t.right.size() * sizeof(std::int32_t));
+            level_ = buffer(t.level.data(), t.level.size() * sizeof(std::uint32_t));
             params_.nodes = static_cast<std::uint32_t>(t.nodes);
+            tree_splits_ = kTreeSplits;
         }
         // Small problems split each target's panel sum over several thread groups, so that the
         // GPU has enough threads in flight.
@@ -150,12 +165,13 @@ public:
             float* sw = floats(sw_, static_cast<std::size_t>(kk) * d_.strips.size() + 1);
             strip_strengths(d_, s, kk, sw);
             if (tree_) {
-                tree_moments(d_, *tree_, s, kk, true, moments(kk), work_);
-                ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-                run(dev_.apply_tree[kk], d_.npad, 1,
-                    {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
-                     far_, near_offset_, near_, moments_});
-                scatter(kk, y + off, 1);
+                ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
+                                 sizeof(float));
+                ensure_moments(kk);
+                run_tree(dev_.apply_tree[kk], kk, true,
+                         {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
+                          far_, near_offset_, near_, moments_});
+                scatter(kk, y + off, tree_splits_);
                 continue;
             }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
@@ -171,12 +187,13 @@ public:
             float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
             gather_sorted(d_, sigma + off, kk, s);
             if (tree_) {
-                tree_moments(d_, *tree_, s, kk, false, moments(kk), work_);
-                ensure(out_, static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-                run(dev_.source_tree[kk], d_.npad, 1,
-                    {panels_, tx_, ty_, tz_, s_, area_, nil, out_, nil, centre_, far_offset_, far_,
-                     near_offset_, near_, moments_});
-                scatter(kk, b + off, 1);
+                ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
+                                 sizeof(float));
+                ensure_moments(kk);
+                run_tree(dev_.source_tree[kk], kk, false,
+                         {panels_, tx_, ty_, tz_, s_, area_, nil, out_, nil, centre_, far_offset_,
+                          far_, near_offset_, near_, moments_});
+                scatter(kk, b + off, tree_splits_);
                 continue;
             }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
@@ -234,9 +251,7 @@ private:
         ensure(b, count * sizeof(float));
         return static_cast<float*>(b.contents);
     }
-    float* moments(int k) {
-        return floats(moments_, static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms);
-    }
+
 
     // Encodes one kernel over threads x splits threads with the buffers at their indices in the
     // list (nil: none) and the parameters at 8, and waits for it.
@@ -255,6 +270,65 @@ private:
             }
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
             [enc dispatchThreads:MTLSizeMake(threads, splits, 1)
+                threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                throw std::runtime_error(std::string("potflow: Metal kernel failed: ") +
+                                         cb.error.localizedDescription.UTF8String);
+            }
+        }
+    }
+
+    // Encodes in one command buffer the treecode's upward pass for the k strength vectors in s_
+    // (the leaves' moments, then the other nodes a level at a time from the deepest) and then the
+    // tree kernel ps over all targets, with the buffers at their indices in the list; and waits.
+    // The moments buffer must be large enough already (ensure_moments): the list holds it.
+    void ensure_moments(int k) {
+        ensure(moments_, static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms * sizeof(float));
+    }
+    void run_tree(id<MTLComputePipelineState> ps, int k, bool doublet,
+                  std::initializer_list<id<MTLBuffer>> buffers) {
+        const TreeCode& t = *tree_;
+        struct MomentParams {
+            std::uint32_t count, n, nodes, k, doublet;
+        } mp{static_cast<std::uint32_t>(t.leaves.size()), static_cast<std::uint32_t>(d_.n),
+             static_cast<std::uint32_t>(t.nodes), static_cast<std::uint32_t>(k),
+             static_cast<std::uint32_t>(doublet)};
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];  // serial dispatches
+            [enc setComputePipelineState:dev_.leaf_moments];
+            NSUInteger index = 0;
+            for (id<MTLBuffer> b : {leaves_, leaf_range_, basis_, panels_, area_, s_, moments_}) {
+                [enc setBuffer:b offset:0 atIndex:index++];
+            }
+            [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+            [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc setComputePipelineState:dev_.shift_moments];
+            index = 0;
+            for (id<MTLBuffer> b : {level_, left_, right_, centre_, moments_}) {
+                [enc setBuffer:b offset:0 atIndex:index++];
+            }
+            for (std::size_t lv = 0; lv + 1 < t.level_offset.size(); ++lv) {
+                mp.count = t.level_offset[lv + 1] - t.level_offset[lv];
+                [enc setBufferOffset:t.level_offset[lv] * sizeof(std::uint32_t) atIndex:0];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            [enc setComputePipelineState:ps];
+            index = 0;
+            for (id<MTLBuffer> b : buffers) {
+                if (b != nil) {
+                    [enc setBuffer:b offset:0 atIndex:index];
+                }
+                ++index;
+            }
+            [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
+            [enc dispatchThreads:MTLSizeMake(d_.npad, tree_splits_, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
             [enc endEncoding];
             [cb commit];
@@ -286,14 +360,15 @@ private:
 
     Device& dev_;
     PanelData d_;
-    std::size_t splits_ = 1;
+    std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
     id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, strips_ = nil;
     id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;
     std::unique_ptr<TreeCode> tree_;
     id<MTLBuffer> centre_ = nil, far_offset_ = nil, far_ = nil, near_offset_ = nil, near_ = nil;
     id<MTLBuffer> area_ = nil, moments_ = nil;
-    std::vector<double> work_;
+    id<MTLBuffer> basis_ = nil, leaves_ = nil, leaf_range_ = nil, left_ = nil, right_ = nil;
+    id<MTLBuffer> level_ = nil;
 };
 
 } // namespace
