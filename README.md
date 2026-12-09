@@ -27,6 +27,9 @@ friction drag and no separation: drag on bluff bodies (cars, buildings, tables) 
 Wakes are not yet joined to the bodies they leave: where a wing meets a fuselage, the wake's inner
 edge runs along the fuselage and spoils the pressure on a strip of panels behind the wing root.
 
+[`examples/gallery`](examples/gallery) solves seven cases, from a sphere to an aircraft and a city
+block, draws them with PyVista and Matplotlib, and shows how to open the results in ParaView.
+
 ## Install
 
 From source (needs a C++20 compiler; wheels on PyPI will follow):
