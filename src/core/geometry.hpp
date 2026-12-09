@@ -18,7 +18,8 @@ struct PanelSet {
     std::vector<double> size;   // centroid-to-farthest-vertex distance
 
     [[nodiscard]] std::size_t count() const { return v0.size(); }
-    void add(const Vec3d& a, const Vec3d& b, const Vec3d& c);
+    void resize(std::size_t n);
+    void set(std::size_t i, const Vec3d& a, const Vec3d& b, const Vec3d& c);
 };
 
 // Wakes shed from trailing edges: one semi-infinite strip per trailing edge, from edge a -> b
