@@ -24,3 +24,6 @@ _skbuild/
 *.swp
 .vscode/
 .idea/
+
+# Example results
+examples/gallery/output/
