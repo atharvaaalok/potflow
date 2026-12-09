@@ -129,7 +129,8 @@ TEST_CASE("metal backend matches the reference operators") {
     exact.far_field_ratio = 1e9;
     auto gpu = detail::make_metal_backend(g, exact, &why);
     if (!gpu) {
-        MESSAGE("skipped: " << why);
+        // Skip only where there is no GPU: kernels that fail to compile are a failure.
+        CHECK_MESSAGE(why == "no Metal device", why);
         return;
     }
     MESSAGE(gpu->name());
@@ -147,7 +148,8 @@ TEST_CASE("cuda backend matches the reference operators") {
     exact.far_field_ratio = 1e9;
     auto gpu = detail::make_cuda_backend(g, exact, &why);
     if (!gpu) {
-        MESSAGE("skipped: " << why);
+        // Skip only where there is no GPU or driver: kernels that fail to load are a failure.
+        CHECK_MESSAGE((why.starts_with("no ") || why.find("too old") != std::string::npos), why);
         return;
     }
     MESSAGE(gpu->name());
