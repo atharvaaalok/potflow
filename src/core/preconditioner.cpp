@@ -1,6 +1,7 @@
 #include "core/preconditioner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <numbers>
 
@@ -131,26 +132,39 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
         rank[order_[i]] = i;
     }
 
-    // Pattern: j near i when closer than radius times either panel's size; symmetric.
+    // Pattern: j near i when closer than radius times either panel's size, so the panels within
+    // radius times i's size, and the transpose of that. Rows stay unsorted, with repeats, until
+    // they are renumbered.
     std::vector<std::vector<std::uint32_t>> rows(n_);
     parallel_for(n_, [&](std::size_t i) {
         const std::uint32_t pi = order_[i];
         tree.for_each_within(b.centroid[pi], radius * b.size[pi],
                              [&](std::uint32_t pj) { rows[i].push_back(rank[pj]); });
     });
-    for (std::uint32_t i = 0; i < n_; ++i) {
-        for (std::size_t e = 0, ne = rows[i].size(); e < ne; ++e) {
-            const std::uint32_t j = rows[i][e];
-            if (j != i) {
-                rows[j].push_back(i);
+    {
+        std::vector<std::atomic<std::uint32_t>> count(n_);
+        parallel_for(n_, [&](std::size_t i) {
+            for (std::uint32_t j : rows[i]) {
+                count[j].fetch_add(1, std::memory_order_relaxed);
             }
+        });
+        std::vector<std::size_t> offset(n_ + 1, 0);
+        for (std::size_t j = 0; j < n_; ++j) {
+            offset[j + 1] = offset[j] + count[j].exchange(0, std::memory_order_relaxed);
         }
+        std::vector<std::uint32_t> transpose(offset[n_]);
+        parallel_for(n_, [&](std::size_t i) {
+            for (std::uint32_t j : rows[i]) {
+                transpose[offset[j] + count[j].fetch_add(1, std::memory_order_relaxed)] =
+                    static_cast<std::uint32_t>(i);
+            }
+        });
+        parallel_for(n_, [&](std::size_t i) {
+            const auto t = transpose.begin();
+            rows[i].insert(rows[i].end(), t + static_cast<std::ptrdiff_t>(offset[i]),
+                           t + static_cast<std::ptrdiff_t>(offset[i + 1]));
+        });
     }
-    parallel_for(n_, [&](std::size_t i) {
-        std::vector<std::uint32_t>& r = rows[i];
-        std::ranges::sort(r);
-        r.erase(std::unique(r.begin(), r.end()), r.end());
-    });
 
     // Nested dissection, renumbering the rows.
     {
@@ -172,6 +186,7 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
                 j = to_new[j];
             }
             std::ranges::sort(r);
+            r.erase(std::unique(r.begin(), r.end()), r.end());
         });
         rows = std::move(renumbered);
     }
