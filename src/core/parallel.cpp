@@ -9,6 +9,9 @@
 #include <thread>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <sys/sysctl.h>
@@ -21,7 +24,7 @@ thread_local bool t_in_parallel = false;
 
 void cpu_relax() {
 #if defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
+    _mm_pause();
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield");
 #endif
