@@ -20,6 +20,11 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Physics",
 ]
 
+[project.urls]
+Homepage = "https://github.com/atharvaaalok/potflow"
+Source = "https://github.com/atharvaaalok/potflow"
+Issues = "https://github.com/atharvaaalok/potflow/issues"
+
 [project.optional-dependencies]
 mcp = ["mcp>=1.2"]
 test = ["pytest>=7"]
