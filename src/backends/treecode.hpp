@@ -84,8 +84,11 @@ struct TreeCode {
     std::size_t nodes = 0;
     std::vector<float> center;           // 4 per node: expansion centre, radius
     std::vector<std::int32_t> left, right;  // children; -1 for leaves
-    // The upward pass: subtrees in parallel, then the nodes above them (children first).
+    // The upward pass on CPUs: subtrees in parallel, then the nodes above them (children first);
+    // on GPUs: the leaves, then the other nodes a level at a time from the deepest.
     std::vector<std::uint32_t> subtrees, top;
+    std::vector<std::uint32_t> leaves, leaf_range;  // leaf_range: (begin, end) of each leaf's panels
+    std::vector<std::uint32_t> level_offset, level;
     std::vector<float> basis;  // per sorted panel: int h^k dA about its leaf's centre, each term
     // Interaction lists, per group g of targets [g kTreeGroup, (g + 1) kTreeGroup):
     std::vector<std::uint32_t> far_offset, far;    // clusters by expansion

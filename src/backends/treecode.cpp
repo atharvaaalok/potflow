@@ -211,6 +211,36 @@ TreeCode make_treecode(const PanelData& d, double theta) {
         std::sort(t.top.begin(), t.top.end(), std::greater<>());  // children after parents
     }
 
+    // Leaves, and the other nodes by depth, deepest first.
+    {
+        std::vector<int> depth(t.nodes, 0);
+        int deepest = 0;
+        for (std::size_t a = 0; a < t.nodes; ++a) {
+            if (t.left[a] < 0) {
+                t.leaves.push_back(static_cast<std::uint32_t>(a));
+                t.leaf_range.push_back(tree[a].begin);
+                t.leaf_range.push_back(tree[a].end);
+                continue;
+            }
+            for (const std::int32_t ch : {t.left[a], t.right[a]}) {
+                depth[static_cast<std::size_t>(ch)] = depth[a] + 1;
+            }
+            deepest = std::max(deepest, depth[a]);
+        }
+        std::vector<std::vector<std::uint32_t>> by_depth(static_cast<std::size_t>(deepest) + 1);
+        for (std::size_t a = 0; a < t.nodes; ++a) {
+            if (t.left[a] >= 0) {
+                const auto lv = static_cast<std::size_t>(depth[a]);
+                by_depth[lv].push_back(static_cast<std::uint32_t>(a));
+            }
+        }
+        t.level_offset.assign(1, 0);
+        for (auto lv = by_depth.rbegin(); lv != by_depth.rend(); ++lv) {
+            t.level.insert(t.level.end(), lv->begin(), lv->end());
+            t.level_offset.push_back(static_cast<std::uint32_t>(t.level.size()));
+        }
+    }
+
     // Interaction lists, group by group.
     const std::size_t groups = d.npad / kTreeGroup;
     std::vector<std::vector<std::uint32_t>> far(groups), near(groups);
