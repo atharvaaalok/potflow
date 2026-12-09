@@ -25,8 +25,9 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     d.n = b.count();
     d.npad = (d.n + width - 1) / width * width;
     {
-        // Neumann rows in a subtree of their own: kernels taking targets in groups (SIMD lanes, GPU
-        // SIMD groups) then rarely see both kinds in one group.
+        // Neumann rows in a subtree of their own, and so last in the order: kernels taking targets
+        // in groups (SIMD lanes, GPU SIMD groups) then rarely see both kinds in one group, and the
+        // GPUs run the kernels with them over the last targets only.
         std::vector<bool> neumann;
         if (g.neumann_rows > 0) {
             neumann.resize(d.n);

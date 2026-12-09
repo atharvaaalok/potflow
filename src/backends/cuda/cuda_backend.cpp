@@ -36,6 +36,7 @@ alignas(8) const unsigned char kImage[] = {
 
 constexpr int kMaxK = 6;
 constexpr std::size_t kGroup = 256;        // threads per block, as in kernels.cu
+constexpr std::size_t kMaxNeumannSplits = 256;  // see CudaBackend::launch
 constexpr std::size_t kChunk = 8 * kGroup;  // elements per block in kernels.cu's reductions
 constexpr int kMaxBasis = 64;              // GMRES's restart + 1, at most, as in kernels.cu
 constexpr std::size_t kPanelWidth = 16;    // columns the block LU factors at a time, as there
@@ -48,7 +49,8 @@ static_assert((2 * kBlockCap - kPanelWidth) * kPanelWidth * sizeof(float) + 256 
 struct Params {
     std::uint32_t n, npad, strips, m;
     float dir[3];
-    std::uint64_t tlo;  // device pointer: the targets' rounding errors (float4)
+    std::uint32_t first;  // the launch's first target (operators)
+    std::uint64_t tlo;    // device pointer: the targets' rounding errors (float4)
 };
 
 // The few driver API types and constants used here, as declared in cuda.h.
@@ -124,12 +126,13 @@ struct Operators {
     CUfunction apply_tree[kMaxK + 1] = {};
     CUfunction source_tree[kMaxK + 1] = {};
 };
+using Kernels = CUfunction (Operators::*)[kMaxK + 1];  // one operator, for each k
 
 // The driver, one GPU's primary context and the loaded kernels, set up once per process.
 struct Device {
     Driver api{};
     CUcontext ctx = nullptr;
-    Operators plain, sheets;  // without and with thin sheets' Neumann rows
+    Operators plain, sheets;  // without and with Neumann rows
     CUfunction leaf_moments = nullptr, shift_moments = nullptr;
     CUfunction velocity = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
@@ -378,6 +381,7 @@ public:
             tl[4 * s + 2] = d_.lz[s];
         }
         params_.tlo = tlo_.upload(tl);
+        neumann_from_ = d_.npad;
         if (!d_.qx.empty()) {
             std::vector<float> q(4 * d_.npad, 0.0f);
             for (std::size_t s = 0; s < d_.npad; ++s) {
@@ -387,7 +391,16 @@ public:
                 q[4 * s + 3] = d_.reach[s];
             }
             dq_ = q_.upload(q);
-            ops_ = &dev.sheets;
+            // Neumann rows come last (make_panel_data keeps them apart): the targets from the
+            // thread block that holds the first take the kernels with them, the others the plain
+            // ones, whose registers and paths they do not burden (L40S, 129k-panel wing with 1.9%
+            // of its rows Neumann: operators 20% faster than with every target taking them).
+            std::size_t first = 0;
+            while (first < d_.n && d_.qx[first] == 0.0f && d_.qy[first] == 0.0f &&
+                   d_.qz[first] == 0.0f) {
+                ++first;
+            }
+            neumann_from_ = first / kGroup * kGroup;
         }
         strips_.upload(d_.strips.data(), d_.strips.size() * sizeof(StripRecord));
         strip_upper_.upload(d_.strip_upper);
@@ -463,10 +476,10 @@ public:
                 compute_moments(ds, kk, false);
                 CUdeviceptr da = area_.get();
                 void* args[] = {&dp, &dx, &dy, &dz, &ds, &da, &dout, &params_, &tree_args_, &dq_};
-                launch(ops_->source_tree[kk], args, tree_splits_);
+                launch(&Operators::source_tree, kk, args, tree_splits_);
             } else {
                 void* args[] = {&dp, &dx, &dy, &dz, &ds, &dout, &params_, &dq_};
-                launch(ops_->source[kk], args, splits_);
+                launch(&Operators::source, kk, args, splits_);
             }
             scatter(kk, b + off);
         }
@@ -570,10 +583,10 @@ private:
             compute_moments(ds, k, true);
             void* args[] = {&dp,  &dx,   &dy,      &dz,         &ds, &dst,
                             &dsw, &dout, &params_, &tree_args_, &dq_};
-            launch(ops_->apply_tree[k], args, tree_splits_);
+            launch(&Operators::apply_tree, k, args, tree_splits_);
         } else {
             void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_, &dq_};
-            launch(ops_->apply[k], args, splits_);
+            launch(&Operators::apply, k, args, splits_);
         }
         if (fix_rows_ > 0) {
             CUdeviceptr row = fix_row_.get(), off = fix_offset_.get(), col = fix_col_.get();
@@ -659,12 +672,30 @@ private:
 
     // Runs a kernel over npad targets x splits, adding into the zeroed output; the download that
     // follows waits for it.
-    void launch(CUfunction f, void** args, std::size_t splits) {
+    // Launches operator kernel `which` of the plain operators over the targets before
+    // neumann_from_ and of the sheets' over the rest, into out_ (zeroed first). The latter are few,
+    // so they take more splits, up to kMaxNeumannSplits, for their launch to fill the GPU too (a
+    // 12k-panel wing's direct sums: 0.59 ms with at most 64, 0.47 with 256). args holds &params_,
+    // whose `first` is set for each launch.
+    void launch(Kernels which, int k, void** args, std::size_t splits) {
         dev_.check(dev_.api.cuMemsetD8(out_.get(), 0, out_.size()), "memset");
-        dev_.check(dev_.api.cuLaunchKernel(f, static_cast<unsigned>(d_.npad / kGroup),
-                                           static_cast<unsigned>(splits), 1, kGroup, 1, 1, 0,
-                                           nullptr, args, nullptr),
-                   "launch");
+        const auto go = [&](const Operators& ops, std::size_t first, std::size_t end,
+                            std::size_t sp) {
+            if (first == end) {
+                return;
+            }
+            params_.first = static_cast<std::uint32_t>(first);
+            dev_.check(dev_.api.cuLaunchKernel((ops.*which)[k],
+                                               static_cast<unsigned>((end - first) / kGroup),
+                                               static_cast<unsigned>(sp), 1, kGroup, 1, 1, 0,
+                                               nullptr, args, nullptr),
+                       "launch");
+        };
+        go(dev_.plain, 0, neumann_from_, splits);
+        go(dev_.sheets, neumann_from_, d_.npad,
+           std::clamp<std::size_t>(splits * d_.npad / std::max<std::size_t>(1, d_.npad - neumann_from_),
+                                   splits, kMaxNeumannSplits));
+        params_.first = 0;
     }
 
     // The treecode's moments of the k strength vectors s (sorted, on the GPU): the leaves from
@@ -720,7 +751,7 @@ private:
     DeviceBuffer fix_row_, fix_offset_, fix_col_, fix_val_;
     std::size_t fix_rows_ = 0;
     CUdeviceptr dq_ = 0;  // the targets' Neumann vectors (float4), or null without thin sheets
-    const Operators* ops_ = &dev_.plain;
+    std::size_t neumann_from_ = 0;  // the first target of the Neumann kernels' launch
     std::unique_ptr<TreeCode> tree_;
     TreeArgs tree_args_{};
     DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;

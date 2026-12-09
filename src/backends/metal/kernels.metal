@@ -35,13 +35,12 @@ struct Params {
     uint m;        // field points (velocity)
     float dir[3];  // wake direction
     uint nodes;    // treecode clusters
+    uint first;    // the dispatch's first target (operators)
 };
 
 constant uint K [[function_constant(0)]];  // right-hand sides per pass
 constant bool kSheetsSet [[function_constant(1)]];
 constant bool kSheets = is_function_constant_defined(kSheetsSet) && kSheetsSet;
-constant bool kListedSet [[function_constant(2)]];  // tree kernels over listed groups only
-constant bool kListed = is_function_constant_defined(kListedSet) && kListedSet;
 constant constexpr uint kMaxK = 6;
 constant constexpr uint kTile = 256;
 constant constexpr float kTwoPi = 6.283185307179586f;
@@ -278,7 +277,7 @@ kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
                      uint lid [[thread_index_in_threadgroup]],
                      uint2 groups [[threadgroups_per_grid]]) {
     threadgroup Tile tile;
-    const uint i = gid.x, p = gid.y, P = groups.y;
+    const uint i = gid.x + prm.first, p = gid.y, P = groups.y;
     const Target t = target(tx, ty, tz, tlo, qn, i);
     const uint2 range = split_range(prm.n, p, P);
     float2 acc[kMaxK];
@@ -339,7 +338,7 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
                       uint lid [[thread_index_in_threadgroup]],
                       uint2 groups [[threadgroups_per_grid]]) {
     threadgroup Tile tile;
-    const uint i = gid.x, p = gid.y, P = groups.y;
+    const uint i = gid.x + prm.first, p = gid.y, P = groups.y;
     const Target t = target(tx, ty, tz, tlo, qn, i);
     const uint2 range = split_range(prm.n, p, P);
     float2 acc[kMaxK];
@@ -381,13 +380,8 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
 //
 // One thread per target; the 32 targets of a SIMD-group form one group of the treecode and share
 // its interaction lists, so every lane walks the same clusters and panels in step: the reads
-// broadcast and the loops do not diverge. With kListed, the kernels take only the groups listed
-// (buffer 18).
+// broadcast and the loops do not diverge.
 constant constexpr uint kTreeGroup = 32;
-
-inline uint tree_target(uint x, device const uint* listed) {
-    return kListed ? listed[x / kTreeGroup] * kTreeGroup + x % kTreeGroup : x;
-}
 
 struct TreeLists {
     device const float4* centre;  // per cluster: centre, radius
@@ -525,11 +519,10 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
                           device const float4* qn [[buffer(15)]],
                           device const float4* tlo [[buffer(16)]],
                           device const PanelLo* lo [[buffer(17)]],
-                          device const uint* listed [[buffer(18)]],
                           uint2 gid [[thread_position_in_grid]],
                           uint2 groups [[threadgroups_per_grid]]) {
     const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
-    const uint i = tree_target(gid.x, listed), p = gid.y, P = groups.y, g = i / kTreeGroup;
+    const uint i = gid.x + prm.first, p = gid.y, P = groups.y, g = i / kTreeGroup;
     const Target t = target(tx, ty, tz, tlo, qn, i);
     float2 acc[kMaxK];
     float part[kMaxK];
@@ -571,11 +564,10 @@ kernel void pf_source_tree(device const PanelRecord* panels [[buffer(0)]],
                            device const float* moments [[buffer(14)]],
                            device const float4* qn [[buffer(15)]],
                            device const float4* tlo [[buffer(16)]],
-                           device const uint* listed [[buffer(18)]],
                            uint2 gid [[thread_position_in_grid]],
                            uint2 groups [[threadgroups_per_grid]]) {
     const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
-    const uint i = tree_target(gid.x, listed), p = gid.y, P = groups.y, g = i / kTreeGroup;
+    const uint i = gid.x + prm.first, p = gid.y, P = groups.y, g = i / kTreeGroup;
     const Target t = target(tx, ty, tz, tlo, qn, i);
     float2 acc[kMaxK];
     float part[kMaxK];

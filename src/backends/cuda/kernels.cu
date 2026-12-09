@@ -35,6 +35,7 @@ struct Params {
     unsigned strips;       // wake strips
     unsigned m;            // field points (velocity)
     float dir[3];          // wake direction
+    unsigned first;        // the launch's first target (operators)
     const float4* tlo;     // the targets' rounding errors (npad)
 };
 
@@ -373,7 +374,7 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
       const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ s,
       const StripRecord* __restrict__ strips, const float* __restrict__ sw, double* __restrict__ y,
       const Params& prm, const float4* __restrict__ qn) {
-    const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
+    const unsigned i = prm.first + blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
     const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     unsigned jb, je;
     split_range(prm.n, p, gridDim.y, jb, je);
@@ -404,7 +405,7 @@ __device__ __forceinline__ void
 source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
        const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ sigma,
        double* __restrict__ b, const Params& prm, const float4* __restrict__ qn) {
-    const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
+    const unsigned i = prm.first + blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
     const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     unsigned jb, je;
     split_range(prm.n, p, gridDim.y, jb, je);
@@ -445,9 +446,8 @@ template <unsigned K, bool Sheets, class Far, class Near>
 __device__ __forceinline__ void tree_sums(const TreeArgs& ta,
                                           const PanelRecord* __restrict__ panels,
                                           const float* __restrict__ s, unsigned n, const Target& t,
-                                          double* acc, Far&& far, Near&& near) {
+                                          unsigned g, double* acc, Far&& far, Near&& near) {
     const float x = t.x, y = t.y, z = t.z;
-    const unsigned g = (blockIdx.x * kGroup + threadIdx.x) / kTreeGroup;
     const unsigned p = blockIdx.y, P = gridDim.y;
     float part[K];
 #pragma unroll
@@ -526,7 +526,7 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
            const StripRecord* __restrict__ strips, const float* __restrict__ sw,
            double* __restrict__ y, const Params& prm, const TreeArgs& ta,
            const float4* __restrict__ qn) {
-    const unsigned i = blockIdx.x * kGroup + threadIdx.x;
+    const unsigned i = prm.first + blockIdx.x * kGroup + threadIdx.x;
     const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     double acc[K];
 #pragma unroll
@@ -534,7 +534,7 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
         acc[c] = 0.0;
     }
     tree_sums<K, Sheets>(
-        ta, panels, s, prm.n, t, acc,
+        ta, panels, s, prm.n, t, i / kTreeGroup, acc,
         [&](unsigned j, float r2, float rx, float ry, float rz) {
             const PanelRecord& p = panels[j];
             return dipole<Sheets>(t, p.area[0], p.area[1], p.area[2], rx, ry, rz, rsqrt_far(r2));
@@ -556,7 +556,7 @@ source_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx
             const float* __restrict__ sigma, const float* __restrict__ area,
             double* __restrict__ b, const Params& prm, const TreeArgs& ta,
             const float4* __restrict__ qn) {
-    const unsigned i = blockIdx.x * kGroup + threadIdx.x;
+    const unsigned i = prm.first + blockIdx.x * kGroup + threadIdx.x;
     const Target t = target<Sheets>(tx, ty, tz, prm, qn, i);
     double acc[K];
 #pragma unroll
@@ -564,7 +564,7 @@ source_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx
         acc[c] = 0.0;
     }
     tree_sums<K, Sheets>(
-        ta, panels, sigma, prm.n, t, acc,
+        ta, panels, sigma, prm.n, t, i / kTreeGroup, acc,
         [&](unsigned j, float r2, float rx, float ry, float rz) {
             return point_source<Sheets>(t, __ldg(&area[j]), rx, ry, rz, rsqrt_far(r2));
         },
