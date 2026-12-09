@@ -24,8 +24,11 @@ Trust it for lift, induced effects, moments and pressures where the flow stays a
 propeller-free drones, streamlined bodies, windward faces. It has no viscosity, so it predicts no
 friction drag and no separation: drag on bluff bodies (cars, buildings, tables) is not meaningful.
 
-Wakes are not yet joined to the bodies they leave: where a wing meets a fuselage, the wake's inner
-edge runs along the fuselage and spoils the pressure on a strip of panels behind the wing root.
+Wakes are joined to the bodies they leave: where a wing meets a fuselage, or spans between walls,
+the wake meets the body along the line its plane cuts on it, back to the body's aft end, and the
+pressure behind the root stays smooth. The join moves mesh vertices onto that line, so it needs
+cells there that are not much thinner across it than along it, as a mesher makes them: slivers
+(a CAD export's, say) can leave a local spike in Cp.
 
 [`examples/gallery`](examples/gallery) solves seven cases, from a sphere to an aircraft and a city
 block, draws them with PyVista and Matplotlib, and shows how to open the results in ParaView.
