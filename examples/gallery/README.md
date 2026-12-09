@@ -14,7 +14,7 @@ python render.py                       # the pictures, output/<case>/*.png
 | Case | Panels | Shows |
 |---|---:|---|
 | `sphere` | 20,480 | Cp on the surface and in the centre plane; Cp against the exact solution |
-| `aircraft` | 81,558 | Cp on the upper and lower surfaces at 4° (CL 0.39); the trailing vortices behind it |
+| `aircraft` | 81,558 | Cp on the upper and lower surfaces at 4° (CL 0.55); the trailing vortices behind it |
 | `quadcopter` | 33,968 | Cp in forward flight; streamlines through the airframe |
 | `ahmed` | 50,846 | Cp; pressure and streamlines in the centre plane |
 | `buildings` | 49,730 | Wind pressure on the buildings; wind speed at pedestrian height |
@@ -73,7 +73,6 @@ What the physics leaves out:
   mesh is the body plus its image, and the pictures show the half above the ground.
 - **Wakes** are flat sheets shed from the trailing edges along a fixed direction. The aircraft's are
   shed along its body axis: straight along the freestream, the wing's would run into the tailplane.
-- **Wing roots.** Wakes are not yet joined to the bodies they leave. Where a wing meets the fuselage,
-  its wake's inner edge runs along the fuselage and puts a vortex on its surface: the dark streaks
-  behind the wing and tail roots of the aircraft, and the pair of vortices beside the fuselage in
-  its cross-flow picture. Elsewhere the solution is unaffected, but those panels' Cp is wrong.
+- **Wing roots.** The wakes of the aircraft's wing and tails meet the fuselage along the lines their
+  planes cut on it, so the wing's lift carries across the fuselage and the trailing vortices leave
+  from the wing tips only.

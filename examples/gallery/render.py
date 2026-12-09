@@ -285,8 +285,8 @@ def aircraft():
     s, surf, flow = _summary("aircraft"), _surface("aircraft"), _flow("aircraft")
     out = OUT / "aircraft"
     extra = f"CL = {s['CL']:.2f} at 4° angle of attack"
-    note = ("Dark streaks along the fuselage behind the wing and tail roots are an artefact: the "
-            "wakes are not yet joined to the fuselage.")
+    note = ("The wakes meet the fuselage along the wing and tail roots, so its pressure stays smooth "
+            "behind them.")
     for name, z, title in (("cp", 10.5, "upper"), ("cp_below", -9.0, "lower")):
         pl = _plotter((2600, 1700))
         _add_body(pl, surf, cp_suction=1.5)
@@ -331,9 +331,9 @@ def _crossflow(flow, surface, x_plane, path, s, extra):
              weight="bold", va="top")
     fig.text(0.02, 0.925, _subtitle(s, extra), fontsize=10.5, color=INK_2, va="top")
     fig.text(0.02, 0.885, f"Seen from behind, {x_plane - 12.2:.1f} m past the tail, freestream "
-             "removed: the crossflow circles the wakes' edges, the trailing vortices.\nThe pair "
-             "beside the fuselage comes from the wing roots: the artefact noted on the surface "
-             "pictures.", fontsize=10.5, color=INK_2, va="top")
+             "removed: the crossflow circles the wakes' edges, the trailing vortices.\nThe wing's "
+             "two roll up at its tips, with downwash between them.", fontsize=10.5, color=INK_2,
+             va="top")
     _cp_bar(fig, (0.28, 0.065, 0.44, 0.025), suction, "Pressure coefficient Cp in the plane   "
             "(blue: low pressure in the vortex cores)")
     fig.savefig(path, dpi=200, facecolor="white")
