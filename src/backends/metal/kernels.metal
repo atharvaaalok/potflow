@@ -56,6 +56,93 @@ inline uint2 split_range(uint n, uint p, uint P) {
     return uint2(jb, metal::min(n, jb + chunk));
 }
 
+// Tiles of source panels in threadgroup memory: (centroid, far2), (per-panel vector, strength 0)
+// and the other strengths four to a float4.
+constant constexpr uint kQuads = 2;  // strengths 1..kMaxK-1
+
+struct Tile {
+    float4 c[kGroup];
+    float4 w[kGroup];
+    float4 s[kQuads][kGroup];
+};
+
+// Stages panels [j0, j0 + cnt) with per-panel vector w and strengths s (K x n).
+inline void stage(threadgroup Tile& tile, uint lid, uint j0, uint cnt, uint n,
+                  device const PanelRecord* panels, device const float* s, float3 w) {
+    if (lid < cnt) {
+        const device PanelRecord& q = panels[j0 + lid];
+        tile.c[lid] = float4(q.c[0], q.c[1], q.c[2], q.far2);
+        tile.w[lid] = float4(w, s[j0 + lid]);
+        for (uint g = 0; g < kQuads && 4 * g + 1 < K; ++g) {
+            float4 v = float4(0.0f);
+            for (uint u = 0; u < 4; ++u) {
+                if (4 * g + 1 + u < K) {
+                    v[u] = s[(4 * g + 1 + u) * n + j0 + lid];
+                }
+            }
+            tile.s[g][lid] = v;
+        }
+    }
+}
+
+// part[c] += k * strength c of tile panel q.
+inline void accumulate(thread float* part, float k, threadgroup const Tile& tile, uint q) {
+    part[0] = metal::fma(k, tile.w[q].w, part[0]);
+    for (uint g = 0; g < kQuads && 4 * g + 1 < K; ++g) {
+        const float4 v = tile.s[g][q];
+        for (uint u = 0; u < 4; ++u) {
+            if (4 * g + 1 + u < K) {
+                part[4 * g + 1 + u] = metal::fma(k, v[u], part[4 * g + 1 + u]);
+            }
+        }
+    }
+}
+
+// The doublet kernel of tile panel q at target t: the point dipole beyond the near field, where
+// the hardware rsqrt's few ulp do not matter next to the O((size / distance)^2) approximation.
+// The SIMD-group vote keeps the common, all-far case free of divergent branches.
+inline float doublet(threadgroup const Tile& tile, uint q, uint j, uint i, float3 t,
+                     device const PanelRecord* panels) {
+    const float4 cf = tile.c[q];
+    const float3 a = tile.w[q].xyz;
+    const float3 r = t - cf.xyz;
+    const float r2 = metal::dot(r, r);
+    const float inv = metal::fast::rsqrt(r2);
+    float om = metal::dot(a, r) * (inv * inv * inv);
+    const bool near = r2 <= cf.w;
+    if (metal::simd_any(near)) {
+        if (near) {
+            const device PanelRecord& p = panels[j];
+            om = j == i ? -kTwoPi
+                        : pf::solid_angle(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2),
+                                          make_v3(a.x, a.y, a.z));
+        }
+    }
+    return om;
+}
+
+// The source kernel likewise; the tile's per-panel vector holds the area in x.
+inline float source(threadgroup const Tile& tile, uint q, uint j, float3 t,
+                    device const PanelRecord* panels) {
+    const float4 cf = tile.c[q];
+    const float area = tile.w[q].x;
+    const float3 r = t - cf.xyz;
+    const float r2 = metal::dot(r, r);
+    float h = area * metal::fast::rsqrt(r2);
+    const bool near = r2 <= cf.w;
+    if (metal::simd_any(near)) {
+        if (near) {
+            const device PanelRecord& p = panels[j];
+            const V3<float> av = v3(p.area);
+            const V3<float> normal = av * (1.0f / area);
+            h = pf::source_doublet(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2), normal,
+                                   av)
+                    .source;
+        }
+    }
+    return h;
+}
+
 kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
                      device const float* tx [[buffer(1)]], device const float* ty [[buffer(2)]],
                      device const float* tz [[buffer(3)]], device const float* s [[buffer(4)]],
@@ -64,12 +151,9 @@ kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
                      constant Params& prm [[buffer(8)]], uint2 gid [[thread_position_in_grid]],
                      uint lid [[thread_index_in_threadgroup]],
                      uint2 groups [[threadgroups_per_grid]]) {
-    threadgroup float4 tile_c[kGroup];  // centroid, far2
-    threadgroup float4 tile_a[kGroup];  // area vector
-    threadgroup float tile_s[kMaxK][kGroup];
+    threadgroup Tile tile;
     const uint i = gid.x, p = gid.y, P = groups.y;
     const float3 t = float3(tx[i], ty[i], tz[i]);
-    const V3<float> tv = make_v3(t.x, t.y, t.z);
     const uint2 range = split_range(prm.n, p, P);
     float2 acc[kMaxK];
     float part[kMaxK];
@@ -78,38 +162,20 @@ kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
     }
     for (uint j0 = range.x; j0 < range.y; j0 += kGroup) {
         const uint cnt = metal::min(kGroup, range.y - j0);
-        if (lid < cnt) {
-            const device PanelRecord& q = panels[j0 + lid];
-            tile_c[lid] = float4(q.c[0], q.c[1], q.c[2], q.far2);
-            tile_a[lid] = float4(q.area[0], q.area[1], q.area[2], 0.0f);
-            for (uint c = 0; c < K; ++c) {
-                tile_s[c][lid] = s[c * prm.n + j0 + lid];
-            }
-        }
+        const device PanelRecord& q = panels[metal::min(j0 + lid, prm.n - 1)];
+        stage(tile, lid, j0, cnt, prm.n, panels, s, float3(q.area[0], q.area[1], q.area[2]));
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         for (uint c = 0; c < K; ++c) {
             part[c] = 0.0f;
         }
-        for (uint q = 0; q < cnt; ++q) {
-            const float4 cf = tile_c[q];
-            const float3 r = t - cf.xyz;
-            const float r2 = metal::dot(r, r);
-            float om;
-            if (r2 <= cf.w) {
-                const uint j = j0 + q;
-                const device PanelRecord& pr = panels[j];
-                const float3 a = tile_a[q].xyz;
-                om = j == i ? -kTwoPi
-                            : pf::solid_angle(tv, v3(pr.v0), v3(pr.v1), v3(pr.v2),
-                                              make_v3(a.x, a.y, a.z));
-            } else {
-                // The point dipole is itself an O((size / distance)^2) approximation: the
-                // hardware rsqrt's few ulp do not matter.
-                const float inv = metal::fast::rsqrt(r2);
-                om = metal::dot(tile_a[q].xyz, r) * (inv * inv * inv);
+        if (cnt == kGroup) {
+#pragma unroll(4)
+            for (uint q = 0; q < kGroup; ++q) {
+                accumulate(part, doublet(tile, q, j0 + q, i, t, panels), tile, q);
             }
-            for (uint c = 0; c < K; ++c) {
-                part[c] = metal::fma(om, tile_s[c][q], part[c]);
+        } else {
+            for (uint q = 0; q < cnt; ++q) {
+                accumulate(part, doublet(tile, q, j0 + q, i, t, panels), tile, q);
             }
         }
         for (uint c = 0; c < K; ++c) {
@@ -118,7 +184,7 @@ kernel void pf_apply(device const PanelRecord* panels [[buffer(0)]],
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
     if (p == 0 && prm.strips > 0) {
-        const V3<float> e = v3(prm.dir);
+        const V3<float> tv = make_v3(t.x, t.y, t.z), e = v3(prm.dir);
         for (uint c = 0; c < K; ++c) {
             part[c] = 0.0f;
         }
@@ -144,12 +210,9 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
                       uint2 gid [[thread_position_in_grid]],
                       uint lid [[thread_index_in_threadgroup]],
                       uint2 groups [[threadgroups_per_grid]]) {
-    threadgroup float4 tile_c[kGroup];  // centroid, far2
-    threadgroup float tile_a[kGroup];   // area
-    threadgroup float tile_s[kMaxK][kGroup];
+    threadgroup Tile tile;
     const uint i = gid.x, p = gid.y, P = groups.y;
     const float3 t = float3(tx[i], ty[i], tz[i]);
-    const V3<float> tv = make_v3(t.x, t.y, t.z);
     const uint2 range = split_range(prm.n, p, P);
     float2 acc[kMaxK];
     float part[kMaxK];
@@ -158,34 +221,22 @@ kernel void pf_source(device const PanelRecord* panels [[buffer(0)]],
     }
     for (uint j0 = range.x; j0 < range.y; j0 += kGroup) {
         const uint cnt = metal::min(kGroup, range.y - j0);
-        if (lid < cnt) {
-            const device PanelRecord& q = panels[j0 + lid];
-            tile_c[lid] = float4(q.c[0], q.c[1], q.c[2], q.far2);
-            const float3 a = float3(q.area[0], q.area[1], q.area[2]);
-            tile_a[lid] = metal::precise::sqrt(metal::dot(a, a));
-            for (uint c = 0; c < K; ++c) {
-                tile_s[c][lid] = sigma[c * prm.n + j0 + lid];
-            }
-        }
+        const device PanelRecord& q = panels[metal::min(j0 + lid, prm.n - 1)];
+        const float3 a = float3(q.area[0], q.area[1], q.area[2]);
+        stage(tile, lid, j0, cnt, prm.n, panels, sigma,
+              float3(metal::precise::sqrt(metal::dot(a, a)), 0.0f, 0.0f));
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         for (uint c = 0; c < K; ++c) {
             part[c] = 0.0f;
         }
-        for (uint q = 0; q < cnt; ++q) {
-            const float4 cf = tile_c[q];
-            const float3 r = t - cf.xyz;
-            const float r2 = metal::dot(r, r);
-            float h;
-            if (r2 <= cf.w) {
-                const device PanelRecord& pr = panels[j0 + q];
-                const V3<float> area = v3(pr.area);
-                const V3<float> normal = area * (1.0f / tile_a[q]);
-                h = pf::source_doublet(tv, v3(pr.v0), v3(pr.v1), v3(pr.v2), normal, area).source;
-            } else {
-                h = tile_a[q] * metal::fast::rsqrt(r2);
+        if (cnt == kGroup) {
+#pragma unroll(4)
+            for (uint q = 0; q < kGroup; ++q) {
+                accumulate(part, source(tile, q, j0 + q, t, panels), tile, q);
             }
-            for (uint c = 0; c < K; ++c) {
-                part[c] = metal::fma(h, tile_s[c][q], part[c]);
+        } else {
+            for (uint q = 0; q < cnt; ++q) {
+                accumulate(part, source(tile, q, j0 + q, t, panels), tile, q);
             }
         }
         for (uint c = 0; c < K; ++c) {
