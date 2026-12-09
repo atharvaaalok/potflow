@@ -46,8 +46,8 @@ struct SolverOptions {
     // (a half aircraft and its centre plane) or for the ground (a car, a building). The mesh lies
     // on one side of each; faces on a plane are left out, and open edges on it close against the
     // mirror image (a building needs no floor). Conditions must be symmetric: freestream along
-    // each plane, rotation about its normal. The body and its images are solved together, so a
-    // half model costs what the whole one does.
+    // each plane, rotation about its normal. Only the mesh's own panels are unknowns, each
+    // standing for its images too, so a half model solves in about half the whole one's time.
     std::vector<Plane> symmetry_planes;
 
     // Faces meeting at more than this angle do not share surface-gradient stencils.

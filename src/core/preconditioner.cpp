@@ -162,11 +162,20 @@ void Preconditioner::factor_row(std::size_t i, double* w) {
     }
 }
 
-Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.count()) {
+Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.unknowns()) {
     const PanelSet& b = g.body;
     const Wake& w = g.wake;
+    // Rows and columns are the unknowns; a column sums its panel's influence and its mirror
+    // images', and a row's neighbours found among the images stand for their unknowns.
+    const std::size_t copies = g.copies;
     const KdTree tree(b.centroid);
-    order_ = tree.order();
+    if (copies == 1) {
+        order_ = tree.order();
+    } else {
+        const std::vector<Vec3d> own(b.centroid.begin(),
+                                     b.centroid.begin() + static_cast<std::ptrdiff_t>(n_));
+        order_ = KdTree(own).order();
+    }
     std::vector<std::uint32_t> rank(n_);
     for (std::uint32_t i = 0; i < n_; ++i) {
         rank[order_[i]] = i;
@@ -204,7 +213,7 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
                     r.resize(cap);
                 }
                 for (std::uint32_t pj : r) {
-                    found[c].push_back(rank[pj]);
+                    found[c].push_back(rank[pj % n_]);
                 }
                 near.offset[i + 1] = r.size();
             }
@@ -267,12 +276,12 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
     val_.resize(row_[n_]);
     diag_.resize(n_);
 
-    // Wake strips by the panels whose strengths they carry: +1 upper, -1 lower.
+    // Wake strips by the unknowns whose strengths they carry: +1 upper, -1 lower.
     std::vector<std::vector<std::pair<std::uint32_t, double>>> strips_of(n_);
     for (std::uint32_t s = 0; s < w.count(); ++s) {
-        strips_of[rank[w.upper[s]]].push_back({s, 1.0});
+        strips_of[rank[w.upper[s] % n_]].push_back({s, 1.0});
         if (w.lower[s] != kNoPanel) {
-            strips_of[rank[w.lower[s]]].push_back({s, -1.0});
+            strips_of[rank[w.lower[s] % n_]].push_back({s, -1.0});
         }
     }
 
@@ -283,21 +292,22 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
         const pf::V3<double> q = neumann ? v(g.neumann[pi]) : pf::make_v3(0.0, 0.0, 0.0);
         for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
             const std::uint32_t j = col_[e];
-            const std::uint32_t pj = order_[j];
-            double a;
-            if (neumann) {
-                a = pf::dot(q, pf::solid_angle_grad(x, v(b.v0[pj]), v(b.v1[pj]), v(b.v2[pj])));
-                for (const auto& [s, sign] : strips_of[j]) {
-                    a += sign * pf::dot(q, pf::solid_angle_strip_grad(x, v(w.a[s]), v(w.b[s]),
-                                                                      v(w.direction)));
+            double a = 0;
+            for (std::size_t k = 0; k < copies; ++k) {
+                const std::size_t pj = order_[j] + k * n_;
+                if (neumann) {
+                    a += pf::dot(q, pf::solid_angle_grad(x, v(b.v0[pj]), v(b.v1[pj]), v(b.v2[pj])));
+                } else {
+                    a += k == 0 && j == i ? -2 * std::numbers::pi
+                                          : pf::solid_angle(x, v(b.v0[pj]), v(b.v1[pj]),
+                                                            v(b.v2[pj]), v(b.area[pj]));
                 }
-            } else {
-                a = j == i ? -2 * std::numbers::pi
-                           : pf::solid_angle(x, v(b.v0[pj]), v(b.v1[pj]), v(b.v2[pj]),
-                                             v(b.area[pj]));
-                for (const auto& [s, sign] : strips_of[j]) {
-                    a += sign * pf::solid_angle_strip(x, v(w.a[s]), v(w.b[s]), v(w.direction));
-                }
+            }
+            for (const auto& [s, sign] : strips_of[j]) {
+                a += sign * (neumann ? pf::dot(q, pf::solid_angle_strip_grad(
+                                                      x, v(w.a[s]), v(w.b[s]), v(w.direction)))
+                                     : pf::solid_angle_strip(x, v(w.a[s]), v(w.b[s]),
+                                                             v(w.direction)));
             }
             val_[e] = a;
             if (j == i) {

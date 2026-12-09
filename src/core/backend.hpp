@@ -12,8 +12,9 @@
 namespace potflow::detail {
 
 // Evaluates the discrete operators of the Morino (internal Dirichlet) formulation for one geometry.
-// Vectors are panel fields of length n = geometry.body.count(); a block of k vectors is stored as k
-// consecutive vectors. Positions are in the geometry's body frame. All results omit 1/(4 pi).
+// Vectors are fields of its unknowns, length n = geometry.unknowns() (all panels but mirror
+// images, whose strengths are their originals'); a block of k vectors is stored as k consecutive
+// vectors. Positions are in the geometry's body frame. All results omit 1/(4 pi).
 class Backend {
 public:
     virtual ~Backend() = default;

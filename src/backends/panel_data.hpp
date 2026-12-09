@@ -59,21 +59,31 @@ constexpr std::size_t kLeafSize = 8;
 // together and a batch of them (SIMD lanes, a GPU SIMD-group) tends to be uniformly near or far
 // from a source panel, and every tree node is a range of consecutive panels. Fields passed to the
 // kernels are in this sorted order.
+//
+// Every panel is a source; the targets solved are the unknowns (Geometry::unknowns), all panels
+// but mirror images, and come first: the operators' vectors hold m values, the kernels' outputs
+// npad, and the panels' strengths, n, repeat the unknowns' on their images (gather_sorted).
 struct PanelData {
-    std::size_t n = 0;                 // body panels
-    std::size_t npad = 0;              // n rounded up to the batch width
+    std::size_t n = 0;                 // body panels: sources
+    std::size_t m = 0;                 // unknowns: targets, the first m sorted panels
+    std::size_t npad = 0;              // m rounded up to the batch width
     std::vector<std::uint32_t> order;  // sorted position -> original panel
     std::vector<std::uint32_t> rank;   // original panel -> sorted position
+    // With mirror images: sorted position -> the sorted position of the unknown whose strength it
+    // carries (itself for the first m); empty without.
+    std::vector<std::uint32_t> unknown;
     std::vector<KdTree::Node> tree;    // node k holds the sorted panels [begin, end); 0 is the root
     std::vector<PanelRecord> panels;   // sorted
     std::vector<PanelLo> lo;           // sorted
     std::vector<float> area;           // |area vector| of each panel, sorted
     std::vector<float> size;           // centroid-to-farthest-vertex distance, sorted
-    std::vector<float> tx, ty, tz;     // collocation points (centroids), sorted, padded to npad
-    std::vector<float> lx, ly, lz;     // their rounding errors, likewise
+    // Collocation points (centroids), sorted: every panel's (the block preconditioner's rows take
+    // images'), padded to npad if that is more (with the last unknown's).
+    std::vector<float> tx, ty, tz;
+    std::vector<float> lx, ly, lz;  // their rounding errors, likewise
     // Neumann rows' targets take every kernel's derivative along their scaled normal
-    // (Geometry::neumann), zero at other targets; sorted, padded to npad, and empty without them.
-    // reach: far2's factor for each target, kSheetFar2 at thin sheets' and 1 elsewhere.
+    // (Geometry::neumann), zero at other targets; as tx, and empty without them. reach: far2's
+    // factor for each target, kSheetFar2 at thin sheets' and 1 elsewhere.
     std::vector<float> qx, qy, qz, reach;
     std::vector<StripRecord> strips;
     std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions; lower may be kNoPanel
@@ -108,8 +118,12 @@ PanelData make_panel_data(const Geometry& geometry, double far_field_ratio, std:
 [[nodiscard]] std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d);
 [[nodiscard]] double precise_solid_angle(const PanelData& d, std::size_t i, std::size_t j);
 
-// out (k x n, sorted, float) <- x (k x n, original order).
+// out (k x n, sorted, float) <- the strengths x (k x m, original order), the unknowns' repeated on
+// their images.
 void gather_sorted(const PanelData& d, const double* x, int k, float* out);
+
+// y (k x m, original order) <- out (k x npad, sorted): the targets' values.
+void scatter_sorted(const PanelData& d, const double* out, int k, double* y);
 
 // sw (k x strips) <- mu[upper] - mu[lower] of each strip (mu[upper] without a lower panel), from s
 // (k x n, sorted).

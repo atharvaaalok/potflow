@@ -213,7 +213,7 @@ public:
             // 129k-panel wing with 1.9% of its rows Neumann: operators 2% slower than with none,
             // where all targets taking them are 8-11% slower).
             std::size_t first = 0;
-            while (first < d_.n && d_.qx[first] == 0.0f && d_.qy[first] == 0.0f &&
+            while (first < d_.m && d_.qx[first] == 0.0f && d_.qy[first] == 0.0f &&
                    d_.qz[first] == 0.0f) {
                 ++first;
             }
@@ -238,7 +238,7 @@ public:
     void apply(const double* mu, double* y, int k) override {
         for (int done = 0; done < k; done += kMaxK) {
             const int kk = std::min(kMaxK, k - done);
-            const auto off = static_cast<std::size_t>(done) * d_.n;
+            const auto off = static_cast<std::size_t>(done) * d_.m;
             float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
             gather_sorted(d_, mu + off, kk, s);
             float* sw = floats(sw_, static_cast<std::size_t>(kk) * d_.strips.size() + 1);
@@ -261,7 +261,7 @@ public:
     void source(const double* sigma, double* b, int k) override {
         for (int done = 0; done < k; done += kMaxK) {
             const int kk = std::min(kMaxK, k - done);
-            const auto off = static_cast<std::size_t>(done) * d_.n;
+            const auto off = static_cast<std::size_t>(done) * d_.m;
             float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
             gather_sorted(d_, sigma + off, kk, s);
             if (tree_) {
@@ -471,16 +471,16 @@ private:
         }
     }
 
-    // y (k x n, original order) <- the sums over splits of the float-float results
-    // (splits x k x npad, sorted).
+    // y (k x m, original order) <- the sums over splits of the float-float results (sorted, laid
+    // out as out_floats says).
     void scatter(int k, double* y, std::size_t splits) const {
         const auto kk = static_cast<std::size_t>(k);
         const auto range = [&](const float* o, std::size_t first, std::size_t end,
                                std::size_t sp) {
             const std::size_t stride = end - first;
-            end = std::min(end, d_.n);
+            end = std::min(end, d_.m);
             for (std::size_t c = 0; c < kk; ++c) {
-                double* yc = y + c * d_.n;
+                double* yc = y + c * d_.m;
                 for (std::size_t s = first; s < end; ++s) {
                     double sum = 0;
                     for (std::size_t p = 0; p < sp; ++p) {

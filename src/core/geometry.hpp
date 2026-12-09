@@ -63,6 +63,12 @@ struct Geometry {
     Vec3d origin;  // the body frame's origin in mesh coordinates
     PanelSet body;
     Wake wake;
+    // With symmetry planes the body is a mesh and its mirror images, `copies` blocks of unknowns()
+    // panels, the mesh's first, and the flow is symmetric: panel j's strength is that of panel
+    // j % unknowns(). The operators then act on the unknowns alone: their rows are the first
+    // unknowns() panels', and each column sums a panel's influence and its images'.
+    std::size_t copies = 1;
+    [[nodiscard]] std::size_t unknowns() const { return body.count() / copies; }
     double length = 0;  // bounding-box diagonal
     // Convex edges sharp enough to shed a wake for some freestream direction.
     std::size_t sharp_edges = 0;

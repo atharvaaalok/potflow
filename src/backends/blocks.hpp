@@ -22,8 +22,9 @@ namespace potflow::detail {
 
 struct BlockLayout {
     // Block b's panels are panel[offset[b] .. offset[b + 1]), sorted positions: its core, the
-    // first core_size[b] of them in increasing order, then its neighbours. The cores partition the
-    // panels.
+    // first core_size[b] of them in increasing order, then its neighbours, mirror images among
+    // them (whose values are their unknowns', PanelData::unknown). The cores partition the
+    // unknowns.
     std::vector<std::uint32_t> offset, panel, core_size;
     // Block b's dense matrix (size^2 floats, column-major) starts at matrix[b].
     std::vector<std::uint64_t> matrix;

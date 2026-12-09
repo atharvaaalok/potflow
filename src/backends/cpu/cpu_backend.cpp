@@ -67,7 +67,7 @@ public:
         } else {
             k_.apply(d_, s_.data(), sw_.data(), out_.data(), k);
         }
-        from_sorted(y, k);
+        scatter_sorted(d_, out_.data(), k, y);
     }
 
     void source(const double* sigma, double* b, int k) override {
@@ -80,7 +80,7 @@ public:
         } else {
             k_.source(d_, s_.data(), out_.data(), k);
         }
-        from_sorted(b, k);
+        scatter_sorted(d_, out_.data(), k, b);
     }
 
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
@@ -107,15 +107,6 @@ private:
     void to_sorted(const double* x, int k) {
         s_.resize(static_cast<std::size_t>(k) * d_.n);
         gather_sorted(d_, x, k, s_.data());
-    }
-    void from_sorted(double* y, int k) const {
-        for (int c = 0; c < k; ++c) {
-            const std::size_t off = static_cast<std::size_t>(c) * d_.n;
-            const std::size_t pad = static_cast<std::size_t>(c) * d_.npad;
-            for (std::size_t s = 0; s < d_.n; ++s) {
-                y[off + d_.order[s]] = out_[pad + s];
-            }
-        }
     }
     const cpu::Kernels& k_;
     PanelData d_;

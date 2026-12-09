@@ -23,19 +23,21 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     const PanelSet& b = g.body;
     PanelData d;
     d.n = b.count();
-    d.npad = (d.n + width - 1) / width * width;
+    d.m = g.unknowns();
+    d.npad = (d.m + width - 1) / width * width;
     {
-        // Neumann rows in a subtree of their own, and so last in the order: kernels taking targets
-        // in groups (SIMD lanes, GPU SIMD groups) then rarely see both kinds in one group, and the
-        // GPUs run the kernels with them over the last targets only.
-        std::vector<std::uint8_t> neumann;
-        if (g.neumann_rows > 0) {
-            neumann.resize(d.n);
+        // The unknowns' plain rows, their Neumann rows, then mirror images, each in a subtree of
+        // its own: the targets solved come first, kernels taking targets in groups (SIMD lanes,
+        // GPU SIMD groups) rarely see both kinds of rows in one group, and the GPUs run the
+        // kernels with Neumann rows over the last targets only.
+        std::vector<std::uint8_t> classes;
+        if (g.neumann_rows > 0 || d.m < d.n) {
+            classes.resize(d.n);
             for (std::size_t i = 0; i < d.n; ++i) {
-                neumann[i] = g.is_neumann(i) ? 1 : 0;
+                classes[i] = i >= d.m ? 2 : g.is_neumann(i) ? 1 : 0;
             }
         }
-        const KdTree kd(b.centroid, kLeafSize, neumann);
+        const KdTree kd(b.centroid, kLeafSize, classes);
         d.order = kd.order();
         d.tree = kd.nodes();
     }
@@ -43,24 +45,31 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     for (std::uint32_t s = 0; s < d.n; ++s) {
         d.rank[d.order[s]] = s;
     }
+    if (d.m < d.n) {
+        d.unknown.resize(d.n);
+        for (std::uint32_t s = 0; s < d.n; ++s) {
+            d.unknown[s] = d.rank[d.order[s] % d.m];
+        }
+    }
+    const std::size_t targets = std::max(d.n, d.npad);
     d.panels.resize(d.n);
     d.area.resize(d.n);
     d.size.resize(d.n);
     d.lo.resize(d.n);
-    d.tx.resize(d.npad);
-    d.ty.resize(d.npad);
-    d.tz.resize(d.npad);
-    d.lx.resize(d.npad);
-    d.ly.resize(d.npad);
-    d.lz.resize(d.npad);
+    d.tx.resize(targets);
+    d.ty.resize(targets);
+    d.tz.resize(targets);
+    d.lx.resize(targets);
+    d.ly.resize(targets);
+    d.lz.resize(targets);
     if (g.neumann_rows > 0) {
-        d.qx.assign(d.npad, 0.0f);
-        d.qy.assign(d.npad, 0.0f);
-        d.qz.assign(d.npad, 0.0f);
-        d.reach.assign(d.npad, 1.0f);
+        d.qx.assign(targets, 0.0f);
+        d.qy.assign(targets, 0.0f);
+        d.qz.assign(targets, 0.0f);
+        d.reach.assign(targets, 1.0f);
     }
-    for (std::size_t s = 0; s < d.npad; ++s) {
-        const std::uint32_t i = d.order[std::min(s, d.n - 1)];
+    for (std::size_t s = 0; s < targets; ++s) {
+        const std::uint32_t i = d.order[s < d.n ? s : d.m - 1];
         float c[3], cl[3];
         split(b.centroid[i], c, cl);
         d.tx[s] = c[0];
@@ -109,9 +118,26 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
 
 void gather_sorted(const PanelData& d, const double* x, int k, float* out) {
     for (int c = 0; c < k; ++c) {
-        const std::size_t off = static_cast<std::size_t>(c) * d.n;
-        for (std::size_t s = 0; s < d.n; ++s) {
-            out[off + s] = static_cast<float>(x[off + d.order[s]]);
+        const double* xc = x + static_cast<std::size_t>(c) * d.m;
+        float* oc = out + static_cast<std::size_t>(c) * d.n;
+        if (d.unknown.empty()) {
+            for (std::size_t s = 0; s < d.n; ++s) {
+                oc[s] = static_cast<float>(xc[d.order[s]]);
+            }
+        } else {
+            for (std::size_t s = 0; s < d.n; ++s) {
+                oc[s] = static_cast<float>(xc[d.order[s] % d.m]);
+            }
+        }
+    }
+}
+
+void scatter_sorted(const PanelData& d, const double* out, int k, double* y) {
+    for (int c = 0; c < k; ++c) {
+        const double* oc = out + static_cast<std::size_t>(c) * d.npad;
+        double* yc = y + static_cast<std::size_t>(c) * d.m;
+        for (std::size_t s = 0; s < d.m; ++s) {
+            yc[d.order[s]] = oc[s];
         }
     }
 }
@@ -218,7 +244,7 @@ std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d) {
                 }
                 for (std::size_t i = nd.begin; i < nd.end; ++i) {
                     const Vec3d& t = targets[i];
-                    if (!pn.box.meets(t, t) || i == j || neumann(i)) {
+                    if (i >= d.m || !pn.box.meets(t, t) || i == j || neumann(i)) {
                         continue;
                     }
                     const Vec3d d0 = pn.v0 - t, d1 = pn.v1 - t, d2 = pn.v2 - t;

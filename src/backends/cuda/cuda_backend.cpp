@@ -359,7 +359,8 @@ public:
 
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), panels_(dev),
-          tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev),
+          tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), unknown_(dev), strips_(dev), s_(dev),
+          sw_(dev),
           sigma_(dev), points_(dev), out_(dev), fix_row_(dev), fix_offset_(dev), fix_col_(dev),
           fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
           area_(dev), moments_(dev), basis_(dev), leaves_(dev), leaf_range_(dev), left_(dev),
@@ -371,11 +372,13 @@ public:
                                           std::max<std::size_t>(1, d_.n / kGroup));
         set_current();
         panels_.upload(d_.panels.data(), d_.panels.size() * sizeof(PanelRecord));
-        tx_.upload(d_.tx.data(), d_.npad * sizeof(float));
-        ty_.upload(d_.ty.data(), d_.npad * sizeof(float));
-        tz_.upload(d_.tz.data(), d_.npad * sizeof(float));
-        std::vector<float> tl(4 * d_.npad, 0.0f);
-        for (std::size_t s = 0; s < d_.npad; ++s) {
+        // Every panel's target data: the blocks' rows take mirror images' too.
+        const std::size_t targets = d_.tx.size();
+        tx_.upload(d_.tx.data(), targets * sizeof(float));
+        ty_.upload(d_.ty.data(), targets * sizeof(float));
+        tz_.upload(d_.tz.data(), targets * sizeof(float));
+        std::vector<float> tl(4 * targets, 0.0f);
+        for (std::size_t s = 0; s < targets; ++s) {
             tl[4 * s] = d_.lx[s];
             tl[4 * s + 1] = d_.ly[s];
             tl[4 * s + 2] = d_.lz[s];
@@ -383,8 +386,8 @@ public:
         params_.tlo = tlo_.upload(tl);
         neumann_from_ = d_.npad;
         if (!d_.qx.empty()) {
-            std::vector<float> q(4 * d_.npad, 0.0f);
-            for (std::size_t s = 0; s < d_.npad; ++s) {
+            std::vector<float> q(4 * targets, 0.0f);
+            for (std::size_t s = 0; s < targets; ++s) {
                 q[4 * s] = d_.qx[s];
                 q[4 * s + 1] = d_.qy[s];
                 q[4 * s + 2] = d_.qz[s];
@@ -396,11 +399,14 @@ public:
             // ones, whose registers and paths they do not burden (L40S, 129k-panel wing with 1.9%
             // of its rows Neumann: operators 20% faster than with every target taking them).
             std::size_t first = 0;
-            while (first < d_.n && d_.qx[first] == 0.0f && d_.qy[first] == 0.0f &&
+            while (first < d_.m && d_.qx[first] == 0.0f && d_.qy[first] == 0.0f &&
                    d_.qz[first] == 0.0f) {
                 ++first;
             }
             neumann_from_ = first / kGroup * kGroup;
+        }
+        if (!d_.unknown.empty()) {
+            unknown_.upload(d_.unknown);
         }
         strips_.upload(d_.strips.data(), d_.strips.size() * sizeof(StripRecord));
         strip_upper_.upload(d_.strip_upper);
@@ -444,7 +450,7 @@ public:
         set_current();
         for (int done = 0; done < k; done += kMaxK) {
             const int kk = std::min(kMaxK, k - done);
-            const auto off = static_cast<std::size_t>(done) * d_.n;
+            const auto off = static_cast<std::size_t>(done) * d_.m;
             const std::size_t count = static_cast<std::size_t>(kk) * d_.n;
             float* s = hs_.ensure(count);
             gather_sorted(d_, mu + off, kk, s);
@@ -465,7 +471,7 @@ public:
         set_current();
         for (int done = 0; done < k; done += kMaxK) {
             const int kk = std::min(kMaxK, k - done);
-            const auto off = static_cast<std::size_t>(done) * d_.n;
+            const auto off = static_cast<std::size_t>(done) * d_.m;
             const std::size_t count = static_cast<std::size_t>(kk) * d_.n;
             float* s = hs_.ensure(count);
             gather_sorted(d_, sigma + off, kk, s);
@@ -602,7 +608,8 @@ private:
         auto n = static_cast<std::uint32_t>(d_.n), strips = static_cast<std::uint32_t>(d_.strips.size());
         CUdeviceptr ds = s_.ensure(static_cast<std::size_t>(k) * d_.n * sizeof(float));
         CUdeviceptr dsw = sw_.ensure(static_cast<std::size_t>(k) * strips * sizeof(float));
-        void* to_float[] = {&v, &ds, &n};
+        CUdeviceptr unknown = unknown_.get();
+        void* to_float[] = {&v, &unknown, &ds, &n};
         run(dev_.to_float, groups(n), static_cast<std::size_t>(k), to_float);
         if (strips > 0) {
             CUdeviceptr up = strip_upper_.get(), lo = strip_lower_.get();
@@ -659,9 +666,9 @@ private:
     // z = M^-1 v for k vectors on the GPU (double, sorted), with the blocks built.
     void precondition(Vectors v, Vectors z, int k) {
         BlockArgs args = blocks_->args();
-        CUdeviceptr size = blocks_->core_size.get();
+        CUdeviceptr size = blocks_->core_size.get(), unknown = unknown_.get();
         auto kk = static_cast<std::uint32_t>(k);
-        void* a[] = {&args, &size, &v, &z, &kk};
+        void* a[] = {&args, &size, &unknown, &v, &z, &kk};
         run(dev_.block_solve, blocks_->count, 1, a,
             static_cast<std::size_t>(k) * blocks_->max_size * sizeof(float));
     }
@@ -728,18 +735,12 @@ private:
         }
     }
 
-    // y (k x n, original order) <- the results (k x npad, sorted).
+    // y (k x m, original order) <- the results (k x npad, sorted).
     void scatter(int k, double* y) {
         const std::size_t count = out_count(k);
         double* o = hout_.ensure(count);
         dev_.check(dev_.api.cuMemcpyDtoH(o, out_.get(), count * sizeof(double)), "download");
-        for (std::size_t c = 0; c < static_cast<std::size_t>(k); ++c) {
-            const double* oc = o + c * d_.npad;
-            double* yc = y + c * d_.n;
-            for (std::size_t s = 0; s < d_.n; ++s) {
-                yc[d_.order[s]] = oc[s];
-            }
-        }
+        scatter_sorted(d_, o, k, y);
     }
 
     Device& dev_;
@@ -747,6 +748,7 @@ private:
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
     DeviceBuffer panels_, tx_, ty_, tz_, tlo_, q_, strips_, s_, sw_, sigma_, points_, out_;
+    DeviceBuffer unknown_;  // PanelData::unknown, unallocated (null) without mirror images
     // The precise path's corrections (correct_precise), by target.
     DeviceBuffer fix_row_, fix_offset_, fix_col_, fix_val_;
     std::size_t fix_rows_ = 0;
@@ -771,7 +773,7 @@ private:
 class CudaKrylov final : public Krylov {
 public:
     CudaKrylov(CudaBackend& be, const double* b, int k, int restart, double reach)
-        : be_(be), n_(be.d_.n), k_(static_cast<std::size_t>(k)),
+        : be_(be), n_(be.d_.m), k_(static_cast<std::size_t>(k)),
           m_(static_cast<std::size_t>(restart)), chunks_((n_ + kChunk - 1) / kChunk),
           hstride_(2 * (m_ + 1) + 1), reach_(reach), b_(be.dev_), x_(be.dev_), v_(be.dev_),
           z_(be.dev_), part_(be.dev_), h_(be.dev_), y_(be.dev_) {

@@ -60,10 +60,12 @@ its critical Mach number): results report the share of the surface where it does
 set, the body is stretched along it for every freestream, so sweeps share one solve, approximately.
 
 Symmetry planes (`symmetry_planes`, up to three at right angles) take half a model, or a quarter or
-an eighth, as the whole: the solver mirrors the mesh across them and solves the whole, so the half
-costs what the whole does but is half the mesh to make. A building or a car on the ground takes the
-ground as a plane, with or without floor faces on it (faces lying on a plane are dropped), and a
-wing set at its incidence above one is in ground effect. The flow must be symmetric about every
+an eighth, as the whole: the solver mirrors the mesh across them, and only the mesh's own panels are
+unknowns, each panel's images taking its strength, so a half model solves in about half the whole's
+time (repeated solves of a 128,636-panel wing: 85 ms for its half against 164 ms on the M4 Max GPU,
+0.78 s against 1.57 s on its CPU). A building or a car on the ground takes the ground as a plane,
+with or without floor faces on it (faces lying on a plane are dropped), and a wing set at its
+incidence above one is in ground effect. The flow must be symmetric about every
 plane, the freestream along it and any rotation about its normal; the solver refuses anything else.
 Results cover the faces given, and so do forces: take the half's reference area for a half model.
 

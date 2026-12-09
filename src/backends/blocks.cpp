@@ -16,8 +16,10 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
     const std::vector<float>& size = d.size;
 
     BlockLayout L;
-    // Cores: the leaves of a tree of their own, each's panels at cores[core_at[b] ..), in order.
-    const KdTree split(c, core);
+    // Cores: the leaves of a tree of the unknowns' own, each's panels at cores[core_at[b] ..), in
+    // order. Their neighbours may be mirror images: a block is then the full mesh's.
+    const std::vector<Vec3d> unknowns(c.begin(), c.begin() + static_cast<std::ptrdiff_t>(d.m));
+    const KdTree split(unknowns, core);
     std::vector<std::uint32_t> cores = split.order(), core_at;
     for (const KdTree::Node& nd : split.nodes()) {
         if (nd.left < 0) {

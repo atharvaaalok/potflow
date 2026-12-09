@@ -270,7 +270,13 @@ TreeCode make_treecode(const PanelData& d, double theta) {
     const std::size_t groups = d.npad / kTreeGroup;
     std::vector<std::vector<std::uint32_t>> far(groups), near(groups);
     parallel_for(groups, [&](std::size_t g) {
-        const std::size_t begin = g * kTreeGroup, end = begin + kTreeGroup;
+        // The group's targets solved: not mirror images (their sums are not read), and a group of
+        // padding alone takes no lists.
+        const std::size_t begin = g * kTreeGroup;
+        const std::size_t end = std::min(begin + kTreeGroup, d.m == d.n ? d.npad : d.m);
+        if (begin >= end) {
+            return;
+        }
         const Ball all = ball(begin, end);
         Ball part[kTreeGroup];
         std::size_t parts = 0;

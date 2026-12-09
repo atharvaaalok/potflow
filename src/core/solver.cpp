@@ -62,6 +62,7 @@ struct Solver::Impl {
         w.min_angle_deg = options.trailing_edge_angle;
         w.sheets = options.thin_sheets;
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
+        geo.copies = copies;
         backend.reset();
         preconditioner.reset();
         mach = 0, beta = 1;
@@ -204,12 +205,12 @@ struct Solver::Impl {
         return to_solved(onset(c, geo.body.centroid[i], ref));
     }
 
-    // sigma (n) <- the source strengths for a condition in the problem solved: minus the onset
-    // flow's normal component on closed bodies; none on thin sheets.
+    // sigma (unknowns) <- the source strengths for a condition in the problem solved: minus the
+    // onset flow's normal component on closed bodies; none on thin sheets.
     void sources(const Conditions& c, double* sigma) const {
         const detail::Geometry& s = solving();
         const Vec3d ref = c.reference_point - geo.origin;
-        for (std::size_t i = 0; i < s.body.count(); ++i) {
+        for (std::size_t i = 0; i < s.unknowns(); ++i) {
             sigma[i] = s.is_sheet(i) ? 0.0 : -dot(s.body.normal[i], panel_onset(c, i, ref));
         }
     }
@@ -255,7 +256,7 @@ struct Solver::Impl {
             };
         }
         return detail::make_host_krylov(
-            geo.body.count(), k, restart,
+            geo.unknowns(), k, restart,
             [this](const double* x, double* y, int kk) { backend->apply(x, y, kk); }, rhs.data(),
             mu, std::move(make));
     }
@@ -263,8 +264,7 @@ struct Solver::Impl {
     // Solves A mu = S sigma for the given conditions' onset flows (all sharing the current
     // geometry), k = conditions.size() right-hand sides solved together.
     std::vector<double> solve_mu(std::span<const Conditions> conds, detail::GmresStats& stats) {
-        const detail::PanelSet& b = geo.body;
-        const std::size_t n = b.count();
+        const std::size_t n = geo.unknowns();
         const auto k = static_cast<int>(conds.size());
         std::vector<double> sigma(n * conds.size()), rhs(n * conds.size()),
             mu(n * conds.size(), 0.0);
@@ -313,7 +313,7 @@ struct Solver::Impl {
 
     Result finish(const Conditions& c, std::vector<double> mu, const detail::GmresStats& stats) {
         const detail::PanelSet& b = geo.body;
-        const std::size_t n = own_faces();  // the rest are mirror images
+        const std::size_t n = geo.unknowns();  // the rest are mirror images
         Result r;
         r.conditions = c;
         r.iterations = stats.iterations;
@@ -340,7 +340,7 @@ struct Solver::Impl {
                 }
             }
             std::vector<Vec3d> grad(at.size());
-            std::vector<double> sigma(b.count());
+            std::vector<double> sigma(n);
             sources(c, sigma.data());
             backend->velocity(at.data(), at.size(), mu.data(), sigma.data(), grad.data());
             for (std::size_t i = 0, q = 0; i < n; ++i) {
@@ -349,11 +349,16 @@ struct Solver::Impl {
                 }
             }
         }
-        // The physical perturbation potential, on the physical surface.
+        // The physical perturbation potential, on the physical surface, and on the mirror images
+        // as on their originals (the stencils reach across symmetry planes).
         if (mach > 0) {
             for (double& m : mu) {
                 m /= beta;
             }
+        }
+        mu.resize(b.count());
+        for (std::size_t j = n; j < b.count(); ++j) {
+            mu[j] = mu[j % n];
         }
         const double sonic = sonic_q2();
         double area = 0, supersonic = 0;
@@ -467,7 +472,7 @@ std::vector<Result> Solver::solve_all(std::span<const Conditions> conditions) {
             rotating = rotating || norm(conditions[i].rotation) > 0;
         }
         const std::size_t basis = rotating ? 6 : 3;
-        const std::size_t n = impl_->geo.body.count();
+        const std::size_t n = impl_->geo.unknowns();
         detail::GmresStats stats;
         if (group.size() <= basis) {
             std::vector<Conditions> cs;
@@ -519,8 +524,8 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
     const Conditions& c = result.conditions;
     impl_->prepare(c.velocity, c.mach);
     const detail::Geometry& g = impl_->geo;
-    const std::size_t n = g.body.count(), own = impl_->own_faces();
-    if (result.potential.size() != own) {
+    const std::size_t n = g.unknowns();
+    if (result.potential.size() != n) {
         throw std::invalid_argument("potflow: result does not belong to this solver's mesh");
     }
     const Vec3d ref = c.reference_point - g.origin;
@@ -531,13 +536,12 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
         local[i] = points[i] - g.origin;
         at[i] = impl_->to_solved_point(local[i]);
     }
-    // The potential of the problem solved: on every mirror image as on the mesh (the flow is
-    // symmetric), and beta times the physical one.
+    // The potential of the problem solved: beta times the physical one.
     std::vector<double> mu;
-    if (impl_->mach > 0 || n != own) {
+    if (impl_->mach > 0) {
         mu.resize(n);
         for (std::size_t i = 0; i < n; ++i) {
-            mu[i] = result.potential[i % own] * impl_->beta;
+            mu[i] = result.potential[i] * impl_->beta;
         }
     }
     impl_->backend->velocity(at.data(), at.size(), mu.empty() ? result.potential.data() : mu.data(),

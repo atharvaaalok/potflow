@@ -1,4 +1,5 @@
-// Dense double-precision operators: every influence computed exactly once and stored.
+// Dense double-precision operators: every influence computed exactly once and stored, mirror
+// images' added into their unknowns' columns.
 #include <cmath>
 #include <numbers>
 #include <vector>
@@ -15,10 +16,11 @@ Vec3d v(const pf::V3<double>& a) { return {a.x, a.y, a.z}; }
 
 class ReferenceBackend final : public Backend {
 public:
-    explicit ReferenceBackend(const Geometry& g) : g_(g), n_(g.body.count()) {
+    explicit ReferenceBackend(const Geometry& g)
+        : g_(g), n_(g.unknowns()), all_(g.body.count()) {
         const PanelSet& b = g.body;
-        a_.resize(n_ * n_);
-        s_.resize(n_ * n_);
+        a_.assign(n_ * n_, 0.0);
+        s_.assign(n_ * n_, 0.0);
         parallel_for(n_, [&](std::size_t i) {
             const pf::V3<double> p = v(b.centroid[i]);
             double* arow = &a_[i * n_];
@@ -28,14 +30,14 @@ public:
                 // Neumann: the scaled normal velocity, the panel's own ring included, and its own
                 // source's from inside (2 pi along the normal; its in-plane part is normal to q).
                 const pf::V3<double> q = v(g.neumann[i]);
-                for (std::size_t j = 0; j < n_; ++j) {
+                for (std::size_t j = 0; j < all_; ++j) {
                     const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
                                                       v(b.normal[j]), v(b.area[j]));
-                    arow[j] = pf::dot(q, pf::solid_angle_grad(p, v(b.v0[j]), v(b.v1[j]),
-                                                              v(b.v2[j])));
-                    srow[j] = pf::dot(q, k.source_grad);
+                    arow[j % n_] += pf::dot(q, pf::solid_angle_grad(p, v(b.v0[j]), v(b.v1[j]),
+                                                                    v(b.v2[j])));
+                    srow[j % n_] += j == i ? 2 * std::numbers::pi * pf::dot(q, v(b.normal[i]))
+                                           : pf::dot(q, k.source_grad);
                 }
-                srow[i] = 2 * std::numbers::pi * pf::dot(q, v(b.normal[i]));
                 for (std::size_t j = 0; j < w.count(); ++j) {
                     add_strip(arow, w, j,
                               pf::dot(q, pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]),
@@ -43,13 +45,13 @@ public:
                 }
                 return;
             }
-            for (std::size_t j = 0; j < n_; ++j) {
+            for (std::size_t j = 0; j < all_; ++j) {
                 const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
                                                   v(b.normal[j]), v(b.area[j]));
-                arow[j] = k.omega;
-                srow[j] = k.source;
+                // The panel itself, seen from inside: -2 pi.
+                arow[j % n_] += j == i ? -2 * std::numbers::pi : k.omega;
+                srow[j % n_] += k.source;
             }
-            arow[i] = -2 * std::numbers::pi;  // the panel itself, seen from inside
             for (std::size_t j = 0; j < w.count(); ++j) {
                 add_strip(arow, w, j,
                           pf::solid_angle_strip(p, v(w.a[j]), v(w.b[j]), v(w.direction)));
@@ -69,14 +71,15 @@ public:
         parallel_for(m, [&](std::size_t i) {
             const pf::V3<double> p = v(points[i]);
             pf::V3<double> sum = pf::make_v3(0.0, 0.0, 0.0);
-            for (std::size_t j = 0; j < n_; ++j) {
+            for (std::size_t j = 0; j < all_; ++j) {
                 const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
                                                   v(b.normal[j]), v(b.area[j]));
                 const auto go = pf::solid_angle_grad(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]));
-                sum = sum + go * mu[j] - k.source_grad * sigma[j];
+                sum = sum + go * mu[j % n_] - k.source_grad * sigma[j % n_];
             }
             for (std::size_t j = 0; j < w.count(); ++j) {
-                const double mw = mu[w.upper[j]] - (w.lower[j] != kNoPanel ? mu[w.lower[j]] : 0.0);
+                const double mw = mu[w.upper[j] % n_] -
+                                  (w.lower[j] != kNoPanel ? mu[w.lower[j] % n_] : 0.0);
                 sum = sum + pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]), v(w.direction)) * mw;
             }
             grad[i] = v(sum);
@@ -84,11 +87,11 @@ public:
     }
 
 private:
-    // Adds strip j's influence on a row to its panels' columns.
-    static void add_strip(double* row, const Wake& w, std::size_t j, double influence) {
-        row[w.upper[j]] += influence;
+    // Adds strip j's influence on a row to its panels' unknowns' columns.
+    void add_strip(double* row, const Wake& w, std::size_t j, double influence) const {
+        row[w.upper[j] % n_] += influence;
         if (w.lower[j] != kNoPanel) {
-            row[w.lower[j]] -= influence;
+            row[w.lower[j] % n_] -= influence;
         }
     }
 
@@ -107,7 +110,7 @@ private:
     }
 
     const Geometry& g_;
-    std::size_t n_;
+    std::size_t n_, all_;        // unknowns, panels
     std::vector<double> a_, s_;  // row-major n x n
 };
 

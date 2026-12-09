@@ -946,6 +946,7 @@ Geometry stretched(const Geometry& g, const Vec3d& axis, double factor) {
     const auto s = [&](const Vec3d& p) { return p + axis * ((factor - 1) * dot(p, axis)); };
     Geometry t;
     t.origin = g.origin;
+    t.copies = g.copies;
     t.length = g.length;
     t.sharp_edges = g.sharp_edges;
     t.sheet_panels = g.sheet_panels;

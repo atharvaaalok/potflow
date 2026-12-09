@@ -957,9 +957,11 @@ extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
 // block, the unknowns in shared memory (k s floats, dynamic). The triangular solves go 32 columns
 // at a time: warp 0 solves the diagonal triangle, holding a row of it per lane, then all threads
 // update the rows beyond it, whose loads do not wait on one another.
+// unknown: with mirror images, the unknown each sorted panel's strength is (PanelData::unknown);
+// null without.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_block_solve(BlockArgs b, const unsigned* __restrict__ core_size, ConstVectors v, Vectors z,
-                   unsigned k) {
+    pf_block_solve(BlockArgs b, const unsigned* __restrict__ core_size,
+                   const unsigned* __restrict__ unknown, ConstVectors v, Vectors z, unsigned k) {
     extern __shared__ float x[];
     const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
     const unsigned tid = threadIdx.x, lane = tid % 32;
@@ -967,7 +969,8 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     const unsigned* __restrict__ P = b.panel + first;
     const unsigned* __restrict__ perm = b.perm + first;
     for (unsigned q = tid; q < k * s; q += kGroup) {
-        x[q] = static_cast<float>(v.p[q / s][P[perm[q % s]]]);
+        const unsigned p = P[perm[q % s]];
+        x[q] = static_cast<float>(v.p[q / s][unknown != nullptr ? unknown[p] : p]);
     }
     __syncthreads();
     // L, unit lower triangular, from the top.
@@ -1116,12 +1119,14 @@ __device__ __forceinline__ void chunk_dots(const double* __restrict__ v, unsigne
 
 }  // namespace
 
-// s (k x n, float) <- the vectors v, the operator's input. Grid: (elements, systems).
+// s (k x n, float) <- the vectors v, the operator's input: each panel's unknown's value (unknown as
+// in pf_block_solve). Grid: (elements, systems).
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_to_float(ConstVectors v, float* __restrict__ s, unsigned n) {
+    pf_to_float(ConstVectors v, const unsigned* __restrict__ unknown, float* __restrict__ s,
+                unsigned n) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
     if (i < n) {
-        s[c * n + i] = static_cast<float>(v.p[c][i]);
+        s[c * n + i] = static_cast<float>(v.p[c][unknown != nullptr ? unknown[i] : i]);
     }
 }
 

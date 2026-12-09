@@ -2,6 +2,7 @@
 // as the whole mirrored model does.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
@@ -51,11 +52,13 @@ TriMesh with_mirror(const TriMesh& m, Vec3d axis) {
 }
 
 // Double precision throughout: float kernels leave a whole mirrored mesh's halves different by
-// about 3e-5 of its lift, the part's results none.
+// about 3e-5 of its lift, the part's results none. The part and the whole are different systems,
+// which GMRES solves to its tolerance: a tight one.
 SolverOptions exact(std::vector<Plane> planes = {}) {
     SolverOptions o;
     o.backend = Backend::Reference;
     o.symmetry_planes = std::move(planes);
+    o.tolerance = 1e-10;
     return o;
 }
 
@@ -104,6 +107,67 @@ TEST_CASE(
     CHECK(s.stats().trailing_edges == 6);
     CHECK(whole.stats().trailing_edges == 12);
     CHECK(s.stats().hole_edges == 0);
+}
+
+TEST_CASE("the fast backends solve a half wing, or a half plate, as the whole") {
+    // Their operators act on the half's panels and sum each panel's influence with its image's;
+    // their preconditioners do the same. With direct sums the lifts agree to GMRES's tolerance,
+    // and Cp to float's rounding at the trailing edges (the whole wing's own halves differ by up to
+    // 3e-4 there); the treecode's trees, and so its approximations, differ.
+    std::vector<Backend> backends = {Backend::Cpu};
+#if defined(POTFLOW_HAVE_METAL)
+    backends.push_back(Backend::Metal);
+#endif
+#if defined(POTFLOW_HAVE_CUDA)
+    backends.push_back(Backend::Cuda);
+#endif
+    const Plane centre{{0, 0, 0}, {0, 1, 0}};
+    const double al = 4 * std::numbers::pi / 180;
+    Conditions c;
+    c.velocity = {std::cos(al), 0, std::sin(al)};
+    for (const bool plate : {false, true}) {
+        const TriMesh whole =
+            plate ? shapes::plate(1.0, 6.0, 12, 24) : shapes::naca_wing("2412", 1.0, 6.0, 24, 16);
+        const TriMesh half = select_faces(whole, [](Vec3d p) { return p.y > 0; });
+        for (const Backend be : backends) {
+            for (const double theta : {0.0, 0.4}) {
+                CAPTURE(plate);
+                CAPTURE(static_cast<int>(be));
+                CAPTURE(theta);
+                SolverOptions o;
+                o.backend = be;
+                o.tree_theta = theta;
+                o.tolerance = 1e-8;
+                Solver w(whole, o);
+                o.symmetry_planes = {centre};
+                Solver s(half, o);
+                const Result r = s.solve(c), rw = w.solve(c);
+                const double tol = theta > 0 ? 5e-4 : 1e-5;
+                CHECK(2 * r.force.z == doctest::Approx(rw.force.z).epsilon(tol));
+                // The whole's faces: the half's, then their images (select_faces keeps order).
+                double worst = 0;
+                for (std::size_t f = 0; f < r.cp.size(); ++f) {
+                    const std::size_t g = static_cast<std::size_t>(
+                        std::find_if(whole.faces.begin(), whole.faces.end(),
+                                     [&](const auto& face) {
+                                         const Vec3d a = (whole.vertices[face[0]] +
+                                                          whole.vertices[face[1]] +
+                                                          whole.vertices[face[2]]) *
+                                                         (1.0 / 3);
+                                         const auto& h = half.faces[f];
+                                         const Vec3d b = (half.vertices[h[0]] + half.vertices[h[1]] +
+                                                          half.vertices[h[2]]) *
+                                                         (1.0 / 3);
+                                         return norm(a - b) < 1e-12;
+                                     }) -
+                        whole.faces.begin());
+                    REQUIRE(g < whole.faces.size());
+                    worst = std::max(worst, std::abs(r.cp[f] - rw.cp[g]));
+                }
+                CHECK(worst < (theta > 0 ? 5e-3 : 1e-3));
+            }
+        }
+    }
 }
 
 TEST_CASE("building on the ground: open or with a floor, it solves as with its mirror image") {
