@@ -21,6 +21,9 @@ endif()
 set(POTFLOW_CUDA AUTO CACHE STRING "Build the CUDA (NVIDIA GPU) backend: ON, OFF or AUTO")
 set_property(CACHE POTFLOW_CUDA PROPERTY STRINGS AUTO ON OFF)
 set(POTFLOW_NVCC_FLAGS "" CACHE STRING "Extra nvcc flags, e.g. -ccbin=/usr/bin/g++")
+# Machine code ahead of time for these GPU architectures (e.g. 75;80;86;89;90): those then load at
+# once, others compile the kernels' PTX at first use (the driver caches it).
+set(POTFLOW_CUDA_ARCHS "" CACHE STRING "GPU architectures to compile the CUDA kernels for")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)

@@ -66,29 +66,34 @@ if(POTFLOW_METAL)
     target_link_libraries(potflow_core PUBLIC "-framework Metal" "-framework Foundation")
 endif()
 
-# The CUDA backend: kernels compiled to PTX here, embedded, and compiled for the GPU by the driver.
+# The CUDA backend: the kernels compiled here to a fat binary (PTX, and machine code for the GPUs in
+# POTFLOW_CUDA_ARCHS), embedded, and loaded through the driver.
 if(NOT APPLE AND NOT WIN32 AND NOT POTFLOW_CUDA STREQUAL "OFF")
     find_program(POTFLOW_NVCC nvcc HINTS ENV CUDA_PATH ENV CUDA_HOME PATH_SUFFIXES bin
                  PATHS /usr/local/cuda/bin)
     if(POTFLOW_NVCC)
         set(cuda_kernels ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda/kernels.cu)
-        set(cuda_ptx ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_kernels.ptx)
-        set(cuda_inc ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_ptx.inc)
+        set(cuda_image ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_kernels.fatbin)
+        set(cuda_inc ${CMAKE_CURRENT_BINARY_DIR}/generated/cuda_image.inc)
         file(GLOB kernel_headers ${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.hpp)
         separate_arguments(nvcc_flags UNIX_COMMAND "${POTFLOW_NVCC_FLAGS}")
         # compute_75 (Turing) PTX runs on every GPU CUDA still supports; the driver's compiler
         # tunes it for the GPU at hand.
-        add_custom_command(OUTPUT ${cuda_ptx}
+        set(gencode -gencode arch=compute_75,code=compute_75)
+        foreach(arch IN LISTS POTFLOW_CUDA_ARCHS)
+            list(APPEND gencode -gencode arch=compute_${arch},code=sm_${arch})
+        endforeach()
+        add_custom_command(OUTPUT ${cuda_image}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
-            COMMAND ${POTFLOW_NVCC} -ptx -std=c++17 -O3 -arch=compute_75 ${nvcc_flags}
-                    -I${CMAKE_CURRENT_SOURCE_DIR} ${cuda_kernels} -o ${cuda_ptx}
+            COMMAND ${POTFLOW_NVCC} -fatbin -std=c++17 -O3 ${gencode} ${nvcc_flags}
+                    -I${CMAKE_CURRENT_SOURCE_DIR} ${cuda_kernels} -o ${cuda_image}
             DEPENDS ${cuda_kernels} ${kernel_headers}
-            COMMENT "Compiling the CUDA kernels to PTX"
+            COMMENT "Compiling the CUDA kernels"
             VERBATIM)
         add_custom_command(OUTPUT ${cuda_inc}
-            COMMAND ${CMAKE_COMMAND} -DOUTPUT=${cuda_inc} -DINPUTS=${cuda_ptx}
-                    -P ${PROJECT_SOURCE_DIR}/cmake/EmbedSources.cmake
-            DEPENDS ${cuda_ptx} ${PROJECT_SOURCE_DIR}/cmake/EmbedSources.cmake
+            COMMAND ${CMAKE_COMMAND} -DOUTPUT=${cuda_inc} -DINPUT=${cuda_image}
+                    -P ${PROJECT_SOURCE_DIR}/cmake/EmbedBinary.cmake
+            DEPENDS ${cuda_image} ${PROJECT_SOURCE_DIR}/cmake/EmbedBinary.cmake
             VERBATIM)
         target_sources(potflow_core PRIVATE backends/cuda/cuda_backend.cpp ${cuda_inc})
         set_source_files_properties(backends/cuda/cuda_backend.cpp PROPERTIES

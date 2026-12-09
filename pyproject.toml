@@ -57,8 +57,9 @@ manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 
 # The NVIDIA backend's kernels are compiled to PTX when the wheel is built; at run time the library
-# opens the driver itself, so the wheel needs no CUDA libraries. CUDA 11.8's PTX loads on drivers
-# from 520 on (2022); its nvcc needs the system GCC (8.5), older than the image's default.
+# opens the driver itself, so the wheel needs no CUDA libraries. Machine code for Turing to Hopper
+# GPUs loads at once; others compile the PTX at first use. CUDA 11.8's PTX loads on drivers from 520
+# on (2022); its nvcc needs the system GCC (8.5), older than the image's default.
 [[tool.cibuildwheel.overrides]]
 select = "*-manylinux_x86_64"
 before-all = [
@@ -67,7 +68,7 @@ before-all = [
     "dnf install -y gcc-c++ cuda-nvcc-11-8 cuda-cudart-devel-11-8",
 ]
 environment.CUDA_PATH = "/usr/local/cuda-11.8"
-environment.CMAKE_ARGS = "-DPOTFLOW_CUDA=ON -DPOTFLOW_NVCC_FLAGS=-ccbin=/usr/bin/g++"
+environment.CMAKE_ARGS = "-DPOTFLOW_CUDA=ON -DPOTFLOW_NVCC_FLAGS=-ccbin=/usr/bin/g++ -DPOTFLOW_CUDA_ARCHS=75;80;86;89;90"
 
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "13.3" }

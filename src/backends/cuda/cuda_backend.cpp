@@ -23,8 +23,10 @@
 namespace potflow::detail {
 namespace {
 
-const char kPtx[] =
-#include "cuda_ptx.inc"
+// The kernels: a fat binary holding PTX and machine code for the GPUs the build chose.
+alignas(8) const unsigned char kImage[] = {
+#include "cuda_image.inc"
+};
     ;
 
 constexpr int kMaxK = 6;
@@ -147,12 +149,13 @@ struct Device {
         name = buf;
         threads = static_cast<std::size_t>(sms) * static_cast<std::size_t>(per_sm);
 
-        // Compile the PTX for this GPU; the driver caches the result across runs.
+        // Machine code if the image has it for this GPU, else the driver compiles the PTX (and
+        // caches the result across runs).
         std::vector<char> log(8192, '\0');
         int opts[] = {kJitErrorLog, kJitErrorLogSize};
         void* vals[] = {log.data(), reinterpret_cast<void*>(log.size())};
         CUmodule mod = nullptr;
-        if (const CUresult r = api.cuModuleLoadDataEx(&mod, kPtx, 2, opts, vals); r != 0) {
+        if (const CUresult r = api.cuModuleLoadDataEx(&mod, kImage, 2, opts, vals); r != 0) {
             error = "the CUDA kernels failed to compile for " + name + " (" + message(r) +
                     "): " + log.data();
             return;
