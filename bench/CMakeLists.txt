@@ -8,6 +8,9 @@ target_include_directories(operator_throughput PRIVATE ${PROJECT_SOURCE_DIR}/src
 add_executable(iterations iterations.cpp)
 target_link_libraries(iterations PRIVATE potflow::core potflow_warnings)
 
+add_executable(solve_times solve_times.cpp)
+target_link_libraries(solve_times PRIVATE potflow::core potflow_warnings)
+
 if(POTFLOW_METAL)
     target_compile_definitions(operator_throughput PRIVATE POTFLOW_HAVE_METAL=1)
 endif()
