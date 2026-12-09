@@ -148,14 +148,14 @@ Incidence vertex_faces(const TriMesh& mesh) {
 // is too thin across the curve to take the move, the strips leave from just off the surface.
 void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours& nb,
                   Geometry& g, Barriers& barrier) {
-    const std::size_t nv = pos.size(), nf = mesh.num_faces();
+    const std::size_t nverts = pos.size(), nf = mesh.num_faces();
     const std::size_t strips = g.wake.count();
     if (strips == 0) {
         return;
     }
     const Incidence inc = vertex_faces(mesh);
     const Vec3d d = g.wake.direction;
-    std::vector<std::uint32_t> te_uses(nv, 0);
+    std::vector<std::uint32_t> te_uses(nverts, 0);
     std::vector<bool> te_face(nf, false);
     for (std::size_t s = 0; s < strips; ++s) {
         ++te_uses[g.wake.edges[s][0]];
@@ -182,7 +182,7 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     };
     const double cos_smooth = std::cos(25 * std::numbers::pi / 180);
     const double kAft = std::sin(10 * std::numbers::pi / 180);
-    std::vector<bool> fixed(nv, false);  // on a cut: stays where it is from then on
+    std::vector<bool> fixed(nverts, false);  // on a cut: stays where it is from then on
     std::unordered_set<std::uint32_t> touched;
     // Adds a strip carrying strip s's wake edge from vertex p to vertex q, for a cut that leaves
     // strip s's end a (else b).
