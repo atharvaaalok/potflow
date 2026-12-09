@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -31,8 +32,11 @@ struct Solver::Impl {
     Vec3d wake_dir{};
     detail::Geometry geo;
     std::unique_ptr<detail::Backend> backend;
-    std::unique_ptr<detail::Preconditioner> preconditioner;
+    std::unique_ptr<detail::Preconditioner> preconditioner;  // the host's, built when needed
     double radius = 0;  // preconditioner radius for this backend
+    // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
+    // other bodies get it once they turn out to need it (see solve_mu).
+    bool needs_preconditioner = false;
 
     void build(const Vec3d& dir) {
         detail::WakeOptions w;
@@ -97,12 +101,8 @@ struct Solver::Impl {
         const std::string name = backend->name();
         const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
         radius = options.preconditioner_radius.value_or(gpu ? 1.0 : 2.0);
-        // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
-        // other bodies get it only if they turn out to need it (see solve_mu).
         preconditioner.reset();
-        if (radius > 0 && geo.wake.count() > 0) {
-            make_preconditioner();
-        }
+        needs_preconditioner = geo.wake.count() > 0;
         built = true;
         wake_dir = dir;
     }
@@ -129,16 +129,35 @@ struct Solver::Impl {
         return c.velocity - cross(c.rotation, r_local - ref_local);
     }
 
-    // Solves A mu = S sigma for the given conditions' onset flows (all sharing the current
-    // geometry), k = conditions.size() right-hand sides solved together.
-    void make_preconditioner() {
-        preconditioner = std::make_unique<detail::Preconditioner>(geo, radius);
-    }
-
     // Smooth closed bodies converge in a handful of iterations without preconditioning, faster than
     // building it; bodies with thin regions do not.
     static constexpr int kUnaidedIterations = 10;
 
+    // GMRES on the backend's device if it can, else on the host with the ILU preconditioner.
+    std::unique_ptr<detail::Krylov> krylov(const std::vector<double>& rhs, double* mu, int k,
+                                           int restart) {
+        if (auto device = backend->krylov(rhs.data(), k, restart, radius)) {
+            return device;
+        }
+        std::function<detail::BlockOperator()> make;
+        if (radius > 0) {
+            make = [this] {
+                if (!preconditioner) {
+                    preconditioner = std::make_unique<detail::Preconditioner>(geo, radius);
+                }
+                return detail::BlockOperator([this](const double* r, double* z, int kk) {
+                    preconditioner->apply(r, z, kk);
+                });
+            };
+        }
+        return detail::make_host_krylov(
+            geo.body.count(), k, restart,
+            [this](const double* x, double* y, int kk) { backend->apply(x, y, kk); }, rhs.data(),
+            mu, std::move(make));
+    }
+
+    // Solves A mu = S sigma for the given conditions' onset flows (all sharing the current
+    // geometry), k = conditions.size() right-hand sides solved together.
     std::vector<double> solve_mu(std::span<const Conditions> conds, detail::GmresStats& stats) {
         const detail::PanelSet& b = geo.body;
         const std::size_t n = b.count();
@@ -152,34 +171,30 @@ struct Solver::Impl {
             }
         }
         backend->source(sigma.data(), rhs.data(), k);
-        const detail::BlockOperator apply = [this](const double* x, double* y, int kk) {
-            backend->apply(x, y, kk);
-        };
-        const detail::BlockOperator precondition = [this](const double* r, double* z, int kk) {
-            preconditioner->apply(r, z, kk);
-        };
         detail::GmresOptions go;
         go.tolerance = options.tolerance;
         go.max_iterations = options.max_iterations;
-        if (preconditioner) {
-            stats = detail::gmres(n, k, apply, rhs.data(), mu.data(), go, precondition);
-            return mu;
+        const std::unique_ptr<detail::Krylov> kr = krylov(rhs, mu.data(), k, go.restart);
+        if (needs_preconditioner && kr->precondition()) {
+            stats = detail::gmres(*kr, k, go);
+        } else {
+            const bool can_precondition = radius > 0;
+            if (can_precondition) {
+                go.max_iterations = std::min(go.max_iterations, kUnaidedIterations);
+            }
+            stats = detail::gmres(*kr, k, go);
+            if (!stats.converged && can_precondition && stats.iterations < options.max_iterations &&
+                kr->precondition()) {
+                // Continue from the current iterate, preconditioned from now on.
+                needs_preconditioner = true;
+                go.max_iterations = options.max_iterations - stats.iterations;
+                const detail::GmresStats more = detail::gmres(*kr, k, go);
+                stats.iterations += more.iterations;
+                stats.residual = more.residual;
+                stats.converged = more.converged;
+            }
         }
-        const bool can_precondition = radius > 0;
-        if (can_precondition) {
-            go.max_iterations = std::min(go.max_iterations, kUnaidedIterations);
-        }
-        stats = detail::gmres(n, k, apply, rhs.data(), mu.data(), go);
-        if (!stats.converged && can_precondition && stats.iterations < options.max_iterations) {
-            // Continue from the current iterate, preconditioned from now on.
-            make_preconditioner();
-            go.max_iterations = options.max_iterations - stats.iterations;
-            const detail::GmresStats more =
-                detail::gmres(n, k, apply, rhs.data(), mu.data(), go, precondition);
-            stats.iterations += more.iterations;
-            stats.residual = more.residual;
-            stats.converged = more.converged;
-        }
+        kr->solution(mu.data());
         return mu;
     }
 

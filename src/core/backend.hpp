@@ -7,6 +7,7 @@
 #include <string>
 
 #include "core/geometry.hpp"
+#include "core/gmres.hpp"
 
 namespace potflow::detail {
 
@@ -29,6 +30,14 @@ public:
     // Gradient of the perturbation potential (times 4 pi) at m field points, for one solution.
     virtual void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
                           Vec3d* grad) = 0;
+
+    // GMRES's vectors and operations on the backend's own device, for k systems A x = b (b: k
+    // vectors; x starts at zero), with a preconditioner of the backend's own whose reach is
+    // `radius` panel sizes (0: none). Null if the backend has none: GMRES then runs on the host.
+    virtual std::unique_ptr<Krylov> krylov(const double* /*b*/, int /*k*/, int /*restart*/,
+                                           double /*radius*/) {
+        return nullptr;
+    }
 };
 
 struct BackendOptions {

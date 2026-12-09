@@ -108,138 +108,228 @@ double orthogonalize(std::size_t n, std::size_t m, const double* V, double* w, d
     return std::sqrt(norm2);
 }
 
+// The host's Krylov vectors: the operator and the preconditioner see batches of the systems'
+// vectors, copied one after another.
+class HostKrylov final : public Krylov {
+public:
+    HostKrylov(std::size_t n, int k, int restart, const BlockOperator& apply, const double* b,
+               double* x, std::function<BlockOperator()> make_preconditioner)
+        : n_(n), m_(static_cast<std::size_t>(std::max(1, restart))), apply_(apply), b_(b), x_(x),
+          make_preconditioner_(std::move(make_preconditioner)),
+          V_(static_cast<std::size_t>(k), std::vector<double>((m_ + 1) * n)) {}
+
+    void b_norms(double* out) override {
+        for (std::size_t s = 0; s < V_.size(); ++s) {
+            out[s] = std::sqrt(dot(n_, b_ + s * n_, b_ + s * n_));
+        }
+    }
+
+    void restart(std::span<const int> systems, double* beta) override {
+        batch_apply(systems, [this](int s) { return x_ + static_cast<std::size_t>(s) * n_; },
+                    false);
+        for (std::size_t q = 0; q < systems.size(); ++q) {
+            const auto s = static_cast<std::size_t>(systems[q]);
+            double* r = V_[s].data();
+            const double* b = b_ + s * n_;
+            for (std::size_t i = 0; i < n_; ++i) {
+                r[i] = b[i] - out_[q * n_ + i];
+            }
+            beta[q] = std::sqrt(dot(n_, r, r));
+            scale(r, beta[q]);
+        }
+    }
+
+    void step(std::span<const int> systems, int j, double* h) override {
+        const auto jj = static_cast<std::size_t>(j);
+        batch_apply(
+            systems,
+            [this, jj](int s) { return V_[static_cast<std::size_t>(s)].data() + jj * n_; },
+            true);
+        for (std::size_t q = 0; q < systems.size(); ++q) {
+            double* V = V_[static_cast<std::size_t>(systems[q])].data();
+            double* w = V + (jj + 1) * n_;
+            std::copy_n(out_.data() + q * n_, n_, w);
+            double* hq = h + q * (jj + 2);
+            hq[jj + 1] = orthogonalize(n_, jj + 1, V, w, hq);
+            scale(w, hq[jj + 1]);
+        }
+    }
+
+    void update(int system, const double* y, int count) override {
+        const double* V = V_[static_cast<std::size_t>(system)].data();
+        std::vector<double> u(n_, 0.0);
+        parallel_for(chunks_of(n_), [&](std::size_t c) {
+            const std::size_t bgn = c * kChunk, e = std::min(n_, bgn + kChunk);
+            for (std::size_t l = 0; l < static_cast<std::size_t>(count); ++l) {
+                const double* v = V + l * n_;
+                for (std::size_t i = bgn; i < e; ++i) {
+                    u[i] += y[l] * v[i];
+                }
+            }
+        });
+        if (precondition_) {
+            std::vector<double> mu(n_);
+            precondition_(u.data(), mu.data(), 1);
+            u.swap(mu);
+        }
+        double* x = x_ + static_cast<std::size_t>(system) * n_;
+        for (std::size_t i = 0; i < n_; ++i) {
+            x[i] += u[i];
+        }
+    }
+
+    bool precondition() override {
+        if (!precondition_ && make_preconditioner_) {
+            precondition_ = make_preconditioner_();
+        }
+        return static_cast<bool>(precondition_);
+    }
+
+    void solution(double* x) override {
+        if (x != x_) {
+            std::copy_n(x_, V_.size() * n_, x);
+        }
+    }
+
+private:
+    void scale(double* v, double norm) const {
+        if (norm > 0) {
+            for (std::size_t i = 0; i < n_; ++i) {
+                v[i] /= norm;
+            }
+        }
+    }
+
+    // out_ = A in, or A M^-1 in, for the listed systems' vectors.
+    template <class VectorOf>
+    void batch_apply(std::span<const int> systems, VectorOf vector_of, bool preconditioned) {
+        const std::size_t na = systems.size();
+        in_.resize(na * n_);
+        out_.resize(na * n_);
+        for (std::size_t q = 0; q < na; ++q) {
+            std::copy_n(vector_of(systems[q]), n_, in_.data() + q * n_);
+        }
+        if (preconditioned && precondition_) {
+            z_.resize(na * n_);
+            precondition_(in_.data(), z_.data(), static_cast<int>(na));
+            std::swap(in_, z_);
+        }
+        apply_(in_.data(), out_.data(), static_cast<int>(na));
+    }
+
+    std::size_t n_, m_;
+    BlockOperator apply_;
+    const double* b_;
+    double* x_;
+    std::function<BlockOperator()> make_preconditioner_;
+    BlockOperator precondition_;
+    std::vector<std::vector<double>> V_;  // per system, restart + 1 vectors
+    std::vector<double> in_, out_, z_;
+};
+
+// One system's least-squares problem: the Hessenberg matrix reduced to triangular by Givens
+// rotations as it grows.
 struct System {
-    const double* b;
-    double* x;
     double bnorm = 0;
     double residual = 0;
     bool done = false;
-    std::vector<double> V;  // (restart + 1) Krylov vectors of length n
-    std::vector<double> H;  // Hessenberg, column-major (restart + 1) x restart
+    int steps = 0;          // Arnoldi steps since the last restart
+    std::vector<double> H;  // column-major (restart + 1) x restart
     std::vector<double> cs, sn, g;
 };
 
 }  // namespace
 
-GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double* b, double* x,
-                 const GmresOptions& options, const BlockOperator& precondition) {
-    const int m = std::max(1, options.restart);
-    const std::size_t mm = static_cast<std::size_t>(m);
+std::unique_ptr<Krylov> make_host_krylov(std::size_t n, int k, int restart,
+                                         const BlockOperator& apply, const double* b, double* x,
+                                         std::function<BlockOperator()> make_preconditioner) {
+    return std::make_unique<HostKrylov>(n, k, restart, apply, b, x,
+                                        std::move(make_preconditioner));
+}
+
+GmresStats gmres(Krylov& krylov, int k, const GmresOptions& options) {
+    const std::size_t mm = static_cast<std::size_t>(std::max(1, options.restart));
     std::vector<System> sys(static_cast<std::size_t>(k));
-    for (int r = 0; r < k; ++r) {
-        System& s = sys[static_cast<std::size_t>(r)];
-        s.b = b + static_cast<std::size_t>(r) * n;
-        s.x = x + static_cast<std::size_t>(r) * n;
-        s.bnorm = std::sqrt(dot(n, s.b, s.b));
-        s.V.resize((mm + 1) * n);
+    std::vector<double> bnorm(sys.size());
+    krylov.b_norms(bnorm.data());
+    for (std::size_t r = 0; r < sys.size(); ++r) {
+        System& s = sys[r];
+        s.bnorm = bnorm[r];
         s.H.assign((mm + 1) * mm, 0.0);
         s.cs.resize(mm);
         s.sn.resize(mm);
         s.g.resize(mm + 1);
-        if (s.bnorm == 0) {
-            std::fill(s.x, s.x + n, 0.0);
-            s.done = true;
-        }
+        s.done = s.bnorm == 0;
     }
 
     GmresStats stats;
-    std::vector<double> in, out, z;
-    std::vector<System*> active;
-    // out = A in, or A M^-1 in for the Krylov vectors (preconditioned).
-    auto batch_apply = [&](auto vector_of, bool preconditioned) {
-        const std::size_t na = active.size();
-        in.resize(na * n);
-        out.resize(na * n);
-        for (std::size_t a = 0; a < na; ++a) {
-            std::copy_n(vector_of(*active[a]), n, in.data() + a * n);
-        }
-        if (preconditioned && precondition) {
-            z.resize(na * n);
-            precondition(in.data(), z.data(), static_cast<int>(na));
-            std::swap(in, z);
-        }
-        apply(in.data(), out.data(), static_cast<int>(na));
-    };
-
+    std::vector<int> active, still;
+    std::vector<double> beta, h;
     while (stats.iterations < options.max_iterations) {
         // Restart: r = b - A x.
         active.clear();
-        for (System& s : sys) {
-            if (!s.done) {
-                active.push_back(&s);
+        for (std::size_t r = 0; r < sys.size(); ++r) {
+            if (!sys[r].done) {
+                active.push_back(static_cast<int>(r));
             }
         }
         if (active.empty()) {
             break;
         }
-        batch_apply([](System& s) { return static_cast<const double*>(s.x); }, false);
-        for (std::size_t a = 0; a < active.size(); ++a) {
-            System& s = *active[a];
-            double* r = s.V.data();
-            for (std::size_t i = 0; i < n; ++i) {
-                r[i] = s.b[i] - out[a * n + i];
-            }
-            const double beta = std::sqrt(dot(n, r, r));
-            s.residual = beta / s.bnorm;
+        beta.resize(active.size());
+        krylov.restart(active, beta.data());
+        still.clear();
+        for (std::size_t q = 0; q < active.size(); ++q) {
+            System& s = sys[static_cast<std::size_t>(active[q])];
+            s.residual = beta[q] / s.bnorm;
             if (s.residual <= options.tolerance) {
                 s.done = true;
                 continue;
             }
-            for (std::size_t i = 0; i < n; ++i) {
-                r[i] /= beta;
-            }
             std::fill(s.g.begin(), s.g.end(), 0.0);
-            s.g[0] = beta;
+            s.g[0] = beta[q];
+            still.push_back(active[q]);
         }
-        std::erase_if(active, [](System* s) { return s->done; });
+        active.swap(still);
 
         // Arnoldi steps, in lockstep across the active systems.
-        std::vector<int> steps(sys.size(), 0);
         for (std::size_t j = 0;
              j < mm && !active.empty() && stats.iterations < options.max_iterations; ++j) {
-            batch_apply(
-                [j, n](System& s) { return static_cast<const double*>(s.V.data() + j * n); }, true);
+            h.resize(active.size() * (j + 2));
+            krylov.step(active, static_cast<int>(j), h.data());
             ++stats.iterations;
-            std::vector<System*> still;
-            for (std::size_t a = 0; a < active.size(); ++a) {
-                System& s = *active[a];
-                double* w = s.V.data() + (j + 1) * n;
-                std::copy_n(out.data() + a * n, n, w);
-                double* h = s.H.data() + j * (mm + 1);
-                const double hn = orthogonalize(n, j + 1, s.V.data(), w, h);
-                h[j + 1] = hn;
-                if (hn > 0) {
-                    for (std::size_t i = 0; i < n; ++i) {
-                        w[i] /= hn;
-                    }
-                }
-                // Apply the previous rotations, then make a new one to zero h[j + 1].
+            still.clear();
+            for (std::size_t q = 0; q < active.size(); ++q) {
+                System& s = sys[static_cast<std::size_t>(active[q])];
+                double* hj = s.H.data() + j * (mm + 1);
+                std::copy_n(h.data() + q * (j + 2), j + 2, hj);
+                const double hn = hj[j + 1];
+                // Apply the previous rotations, then make a new one to zero hj[j + 1].
                 for (std::size_t i = 0; i < j; ++i) {
-                    const double t = s.cs[i] * h[i] + s.sn[i] * h[i + 1];
-                    h[i + 1] = -s.sn[i] * h[i] + s.cs[i] * h[i + 1];
-                    h[i] = t;
+                    const double t = s.cs[i] * hj[i] + s.sn[i] * hj[i + 1];
+                    hj[i + 1] = -s.sn[i] * hj[i] + s.cs[i] * hj[i + 1];
+                    hj[i] = t;
                 }
-                const double rr = std::hypot(h[j], h[j + 1]);
-                s.cs[j] = rr > 0 ? h[j] / rr : 1.0;
-                s.sn[j] = rr > 0 ? h[j + 1] / rr : 0.0;
-                h[j] = rr;
-                h[j + 1] = 0;
+                const double rr = std::hypot(hj[j], hj[j + 1]);
+                s.cs[j] = rr > 0 ? hj[j] / rr : 1.0;
+                s.sn[j] = rr > 0 ? hj[j + 1] / rr : 0.0;
+                hj[j] = rr;
+                hj[j + 1] = 0;
                 s.g[j + 1] = -s.sn[j] * s.g[j];
                 s.g[j] = s.cs[j] * s.g[j];
                 s.residual = std::abs(s.g[j + 1]) / s.bnorm;
-                const std::size_t idx = static_cast<std::size_t>(&s - sys.data());
-                steps[idx] = static_cast<int>(j + 1);
+                s.steps = static_cast<int>(j + 1);
                 if (s.residual > options.tolerance && hn > 0) {
-                    still.push_back(&s);
+                    still.push_back(active[q]);
                 }
             }
-            active = std::move(still);
+            active.swap(still);
         }
 
         // Update x with the least-squares solution of each system's Hessenberg problem.
         for (std::size_t idx = 0; idx < sys.size(); ++idx) {
             System& s = sys[idx];
-            const std::size_t js = static_cast<std::size_t>(steps[idx]);
+            const auto js = static_cast<std::size_t>(s.steps);
             if (js == 0) {
                 continue;
             }
@@ -251,25 +341,8 @@ GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double*
                 }
                 y[i] = t / s.H[i * (mm + 1) + i];
             }
-            // x += M^-1 V y.
-            std::vector<double> u(n, 0.0);
-            parallel_for(chunks_of(n), [&](std::size_t c) {
-                const std::size_t bgn = c * kChunk, e = std::min(n, bgn + kChunk);
-                for (std::size_t l = 0; l < js; ++l) {
-                    const double* v = s.V.data() + l * n;
-                    for (std::size_t i = bgn; i < e; ++i) {
-                        u[i] += y[l] * v[i];
-                    }
-                }
-            });
-            if (precondition) {
-                std::vector<double> mu(n);
-                precondition(u.data(), mu.data(), 1);
-                u.swap(mu);
-            }
-            for (std::size_t i = 0; i < n; ++i) {
-                s.x[i] += u[i];
-            }
+            krylov.update(static_cast<int>(idx), y.data(), s.steps);
+            s.steps = 0;
             // Trust the recurrence's residual: checking it would cost one more application.
             if (s.residual <= options.tolerance) {
                 s.done = true;
