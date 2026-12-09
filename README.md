@@ -24,6 +24,9 @@ Trust it for lift, induced effects, moments and pressures where the flow stays a
 propeller-free drones, streamlined bodies, windward faces. It has no viscosity, so it predicts no
 friction drag and no separation: drag on bluff bodies (cars, buildings, tables) is not meaningful.
 
+Wakes are not yet joined to the bodies they leave: where a wing meets a fuselage, the wake's inner
+edge runs along the fuselage and spoils the pressure on a strip of panels behind the wing root.
+
 ## Install
 
 From source (needs a C++20 compiler; wheels on PyPI will follow):
