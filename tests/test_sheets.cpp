@@ -190,4 +190,8 @@ TEST_CASE("thin sheets: the fast backends solve like the reference") {
     check(Backend::Metal, 0.0, 1e-3);
     check(Backend::Metal, 0.4, 2e-3);
 #endif
+#if defined(POTFLOW_HAVE_CUDA)
+    check(Backend::Cuda, 0.0, 1e-3);
+    check(Backend::Cuda, 0.4, 2e-3);
+#endif
 }

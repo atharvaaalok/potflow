@@ -48,10 +48,6 @@ struct Solver::Impl {
         bo.far_field_ratio = options.far_field;
         bo.tree_theta = options.tree_theta;
         backend.reset();
-        // Thin sheets' rows are on every backend but CUDA, so far.
-        if (geo.sheet_panels > 0 && options.backend == Backend::Cuda) {
-            throw std::runtime_error("potflow: thin sheets are not on the CUDA backend yet");
-        }
         switch (options.backend) {
         case Backend::Reference:
             backend = detail::make_reference_backend(geo);
@@ -84,9 +80,7 @@ struct Solver::Impl {
             // even at 5k panels, 2.5-4.5x faster at 13k-33k).
             if (geo.body.count() >= kGpuMinPanels) {
 #if defined(POTFLOW_HAVE_CUDA)
-                if (geo.sheet_panels == 0) {  // thin sheets are not on CUDA yet
-                    backend = detail::make_cuda_backend(geo, bo);
-                }
+                backend = detail::make_cuda_backend(geo, bo);
 #endif
 #if defined(POTFLOW_HAVE_METAL)
                 if (!backend) {

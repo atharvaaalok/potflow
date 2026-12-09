@@ -115,14 +115,19 @@ struct Driver {
     }
 };
 
-// The driver, one GPU's primary context and the loaded kernels, set up once per process.
-struct Device {
-    Driver api{};
-    CUcontext ctx = nullptr;
+// The operator kernels for each right-hand side count k, in one version (kernels.cu).
+struct Operators {
     CUfunction apply[kMaxK + 1] = {};
     CUfunction source[kMaxK + 1] = {};
     CUfunction apply_tree[kMaxK + 1] = {};
     CUfunction source_tree[kMaxK + 1] = {};
+};
+
+// The driver, one GPU's primary context and the loaded kernels, set up once per process.
+struct Device {
+    Driver api{};
+    CUcontext ctx = nullptr;
+    Operators plain, sheets;  // without and with thin sheets' Neumann rows
     CUfunction leaf_moments = nullptr, shift_moments = nullptr;
     CUfunction velocity = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
@@ -176,16 +181,21 @@ struct Device {
                     "): " + log.data();
             return;
         }
-        for (int k = 1; k <= kMaxK; ++k) {
-            const std::string kk = std::to_string(k);
-            if (api.cuModuleGetFunction(&apply[k], mod, ("pf_apply" + kk).c_str()) != 0 ||
-                api.cuModuleGetFunction(&source[k], mod, ("pf_source" + kk).c_str()) != 0 ||
-                api.cuModuleGetFunction(&apply_tree[k], mod, ("pf_apply_tree" + kk).c_str()) !=
-                    0 ||
-                api.cuModuleGetFunction(&source_tree[k], mod, ("pf_source_tree" + kk).c_str()) !=
-                    0) {
-                error = "CUDA kernel missing";
-                return;
+        for (auto [ops, version] : {std::pair{&plain, ""}, std::pair{&sheets, "_sheets"}}) {
+            for (int k = 1; k <= kMaxK; ++k) {
+                const std::string kk = version + std::to_string(k);
+                const std::pair<CUfunction*, std::string> kernels[] = {
+                    {&ops->apply[k], "pf_apply" + kk},
+                    {&ops->source[k], "pf_source" + kk},
+                    {&ops->apply_tree[k], "pf_apply_tree" + kk},
+                    {&ops->source_tree[k], "pf_source_tree" + kk},
+                };
+                for (const auto& [fn, kernel] : kernels) {
+                    if (api.cuModuleGetFunction(fn, mod, kernel.c_str()) != 0) {
+                        error = "CUDA kernel missing: " + kernel;
+                        return;
+                    }
+                }
             }
         }
         const std::pair<CUfunction*, const char*> named[] = {
@@ -341,7 +351,8 @@ public:
 
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), panels_(dev),
-          tx_(dev), ty_(dev), tz_(dev), strips_(dev), s_(dev), sw_(dev), sigma_(dev), points_(dev),
+          tx_(dev), ty_(dev), tz_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev), sigma_(dev),
+          points_(dev),
           out_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
           area_(dev), moments_(dev), basis_(dev), leaves_(dev), leaf_range_(dev), left_(dev),
           right_(dev), level_(dev), strip_upper_(dev), strip_lower_(dev), hs_(dev), hsw_(dev),
@@ -355,6 +366,16 @@ public:
         tx_.upload(d_.tx.data(), d_.npad * sizeof(float));
         ty_.upload(d_.ty.data(), d_.npad * sizeof(float));
         tz_.upload(d_.tz.data(), d_.npad * sizeof(float));
+        if (!d_.qx.empty()) {
+            std::vector<float> q(4 * d_.npad, 0.0f);
+            for (std::size_t s = 0; s < d_.npad; ++s) {
+                q[4 * s] = d_.qx[s];
+                q[4 * s + 1] = d_.qy[s];
+                q[4 * s + 2] = d_.qz[s];
+            }
+            dq_ = q_.upload(q);
+            ops_ = &dev.sheets;
+        }
         strips_.upload(d_.strips.data(), d_.strips.size() * sizeof(StripRecord));
         strip_upper_.upload(d_.strip_upper);
         strip_lower_.upload(d_.strip_lower);
@@ -427,11 +448,11 @@ public:
             if (tree_) {
                 compute_moments(ds, kk, false);
                 CUdeviceptr da = area_.get();
-                void* args[] = {&dp, &dx, &dy, &dz, &ds, &da, &dout, &params_, &tree_args_};
-                launch(dev_.source_tree[kk], args, tree_splits_);
+                void* args[] = {&dp, &dx, &dy, &dz, &ds, &da, &dout, &params_, &tree_args_, &dq_};
+                launch(ops_->source_tree[kk], args, tree_splits_);
             } else {
-                void* args[] = {&dp, &dx, &dy, &dz, &ds, &dout, &params_};
-                launch(dev_.source[kk], args, splits_);
+                void* args[] = {&dp, &dx, &dy, &dz, &ds, &dout, &params_, &dq_};
+                launch(ops_->source[kk], args, splits_);
             }
             scatter(kk, b + off);
         }
@@ -498,11 +519,12 @@ private:
         CUdeviceptr dout = out_.ensure(out_count(k) * sizeof(double));
         if (tree_) {
             compute_moments(ds, k, true);
-            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_, &tree_args_};
-            launch(dev_.apply_tree[k], args, tree_splits_);
+            void* args[] = {&dp,  &dx,   &dy,      &dz,         &ds, &dst,
+                            &dsw, &dout, &params_, &tree_args_, &dq_};
+            launch(ops_->apply_tree[k], args, tree_splits_);
         } else {
-            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_};
-            launch(dev_.apply[k], args, splits_);
+            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_, &dq_};
+            launch(ops_->apply[k], args, splits_);
         }
     }
 
@@ -555,7 +577,7 @@ private:
         BlockArgs args = b->args();
         CUdeviceptr dp = panels_.get(), dst = strips_.get();
         CUdeviceptr so = b->strip_offset.get(), sf = b->strip_of.get();
-        void* assemble[] = {&dp, &dst, &so, &sf, &args, &params_};
+        void* assemble[] = {&dp, &dst, &so, &sf, &args, &params_, &dq_};
         run(dev_.block_assemble, b->count, groups(b->max_size * b->max_size / 4 + 1), assemble);
         // The LU's stage: a panel of the block's rows and U's rows beside it.
         void* lu[] = {&args};
@@ -638,7 +660,9 @@ private:
     PanelData d_;
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
-    DeviceBuffer panels_, tx_, ty_, tz_, strips_, s_, sw_, sigma_, points_, out_;
+    DeviceBuffer panels_, tx_, ty_, tz_, q_, strips_, s_, sw_, sigma_, points_, out_;
+    CUdeviceptr dq_ = 0;  // the targets' Neumann vectors (float4), or null without thin sheets
+    const Operators* ops_ = &dev_.plain;
     std::unique_ptr<TreeCode> tree_;
     TreeArgs tree_args_{};
     DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;

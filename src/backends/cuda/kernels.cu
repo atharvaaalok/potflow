@@ -6,6 +6,10 @@
 // panels, tiles of source panels staged through shared memory so that all threads of a block read
 // each one from there (a broadcast), and float partial sums per tile. Tiles are added in double:
 // one double add per 256 interactions costs little even where double precision is slow.
+//
+// Thin sheets' targets (Neumann rows) take each kernel's derivative along their scaled normal q
+// instead of its value. The operator kernels come in two versions: without that code, for meshes
+// without sheets, and with it (the _sheets entry points).
 #include "kernels/expansion.hpp"
 #include "kernels/fastmath.hpp"
 #include "kernels/panel.hpp"
@@ -87,6 +91,130 @@ __device__ __noinline__ float near_source(const PanelRecord* __restrict__ panels
     return pf::source_doublet(make_v3(x, y, z), v3(p.v0), v3(p.v1), v3(p.v2), normal, area).source;
 }
 
+// A target: its point and, for a thin sheet's (a Neumann row), its scaled normal q and the factor
+// on panels' far2 within which it takes their exact kernels (src/backends/panel_data.hpp).
+struct Target {
+    float x, y, z;
+    V3<float> q;
+    bool neumann;
+    float far_scale;
+};
+
+constexpr float kSheetFar2 = 4.0f;
+
+template <bool Sheets>
+__device__ __forceinline__ Target target(const float* __restrict__ tx,
+                                         const float* __restrict__ ty,
+                                         const float* __restrict__ tz,
+                                         const float4* __restrict__ qn, unsigned i) {
+    Target t{tx[i], ty[i], tz[i], make_v3(0.0f, 0.0f, 0.0f), false, 1.0f};
+    if constexpr (Sheets) {
+        const float4 q = qn[i];
+        t.q = make_v3(q.x, q.y, q.z);
+        t.neumann = q.x != 0.0f || q.y != 0.0f || q.z != 0.0f;
+        t.far_scale = t.neumann ? kSheetFar2 : 1.0f;
+    }
+    return t;
+}
+
+// The exact kernels' derivatives along q. A panel's own vortex ring has a finite velocity at its
+// centroid, so the doublet needs no special case.
+__device__ __noinline__ float near_doublet_q(const PanelRecord* __restrict__ panels, unsigned j,
+                                             const Target& t) {
+    const PanelRecord& p = panels[j];
+    return pf::dot(t.q, pf::solid_angle_grad(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2)));
+}
+
+__device__ __noinline__ float near_source_q(const PanelRecord* __restrict__ panels, unsigned j,
+                                            const Target& t) {
+    const PanelRecord& p = panels[j];
+    const V3<float> area = v3(p.area);
+    const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
+    return pf::dot(t.q, pf::source_doublet(make_v3(t.x, t.y, t.z), v3(p.v0), v3(p.v1), v3(p.v2),
+                                           normal, area)
+                            .source_grad);
+}
+
+// The point dipole (area vector a) at r = target - centroid, or at a Neumann target its
+// derivative along q.
+template <bool Sheets>
+__device__ __forceinline__ float dipole(const Target& t, float ax, float ay, float az, float rx,
+                                        float ry, float rz, float inv) {
+    const float inv3 = inv * inv * inv;
+    const float ar = fmaf(ax, rx, fmaf(ay, ry, az * rz));
+    if constexpr (Sheets) {
+        if (t.neumann) {
+            const float qa = fmaf(t.q.x, ax, fmaf(t.q.y, ay, t.q.z * az));
+            const float qr = fmaf(t.q.x, rx, fmaf(t.q.y, ry, t.q.z * rz));
+            return (qa - 3.0f * ar * qr * (inv * inv)) * inv3;
+        }
+    }
+    return ar * inv3;
+}
+
+// The point source of area a likewise.
+template <bool Sheets>
+__device__ __forceinline__ float point_source(const Target& t, float a, float rx, float ry,
+                                              float rz, float inv) {
+    if constexpr (Sheets) {
+        if (t.neumann) {
+            const float qr = fmaf(t.q.x, rx, fmaf(t.q.y, ry, t.q.z * rz));
+            return -a * qr * (inv * inv * inv);
+        }
+    }
+    return a * inv;
+}
+
+// The exact kernels at a target.
+template <bool Sheets>
+__device__ __forceinline__ float near_doublet_at(const PanelRecord* __restrict__ panels,
+                                                 unsigned j, unsigned i, const Target& t) {
+    if constexpr (Sheets) {
+        if (t.neumann) {
+            return near_doublet_q(panels, j, t);
+        }
+    }
+    return near_doublet(panels, j, i, t.x, t.y, t.z);
+}
+
+template <bool Sheets>
+__device__ __forceinline__ float near_source_at(const PanelRecord* __restrict__ panels,
+                                                unsigned j, const Target& t) {
+    if constexpr (Sheets) {
+        if (t.neumann) {
+            return near_source_q(panels, j, t);
+        }
+    }
+    return near_source(panels, j, t.x, t.y, t.z);
+}
+
+// A wake strip's kernel at a target.
+template <bool Sheets>
+__device__ __forceinline__ float strip_at(const Target& t, const StripRecord& s, V3<float> e) {
+    const V3<float> x = make_v3(t.x, t.y, t.z);
+    if constexpr (Sheets) {
+        if (t.neumann) {
+            return pf::dot(t.q, pf::solid_angle_strip_grad(x, v3(s.a), v3(s.b), e));
+        }
+    }
+    return pf::solid_angle_strip(x, v3(s.a), v3(s.b), e);
+}
+
+// The treecode's expansion coefficients at r from a cluster centre: for the potential, or at a
+// Neumann target for its derivative along q.
+template <bool Sheets>
+__device__ __forceinline__ pf::Taylor<float> expansion(const Target& t, float rx, float ry,
+                                                       float rz) {
+    const V3<float> r = make_v3(rx, ry, rz);
+    const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
+    if constexpr (Sheets) {
+        if (t.neumann) {
+            return pf::taylor_derivative(r, inv_r, t.q);
+        }
+    }
+    return pf::taylor(r, inv_r);
+}
+
 // Runs body(q) for the q < cnt panels of a tile; full tiles have a fixed trip count and unroll.
 template <class Body>
 __device__ __forceinline__ void for_tile(unsigned cnt, Body&& body) {
@@ -104,12 +232,14 @@ __device__ __forceinline__ void for_tile(unsigned cnt, Body&& body) {
 
 // The sums over source panels [jb, je) of a kernel times K strengths, for one target per thread:
 // tiles of panels are staged in shared memory as (centroid, far2), (w, strength 0) and the other
-// strengths, and each pair evaluates far(r2, r, w) or, in the near field, near(j).
+// strengths, and each pair evaluates far(r2, r, w) or, in the near field (r2 at most far2 times
+// far_scale), near(j).
 template <unsigned K, class Stage, class Far, class Near>
 __device__ __forceinline__ void tile_sums(unsigned jb, unsigned je, unsigned n,
                                           const PanelRecord* __restrict__ panels,
                                           const float* __restrict__ s, float x, float y, float z,
-                                          double* acc, Stage&& stage, Far&& far, Near&& near) {
+                                          float far_scale, double* acc, Stage&& stage, Far&& far,
+                                          Near&& near) {
     __shared__ float4 tile_c[kGroup];                     // centroid, far2
     __shared__ float4 tile_w[kGroup];                     // per-panel vector (stage), strength 0
     constexpr unsigned kQuads = K > 1 ? (K + 2) / 4 : 1;  // strengths 1..K-1, four at a time
@@ -147,7 +277,7 @@ __device__ __forceinline__ void tile_sums(unsigned jb, unsigned je, unsigned n,
             const float r2 = fmaf(rx, rx, fmaf(ry, ry, rz * rz));
             float k = far(r2, rx, ry, rz, w);
             // The vote keeps the common, all-far case free of divergence bookkeeping.
-            const bool is_near = r2 <= cf.w;
+            const bool is_near = r2 <= cf.w * far_scale;
             if (__any_sync(0xffffffffu, is_near)) {
                 if (is_near) {
                     k = near(j0 + q);
@@ -174,15 +304,39 @@ __device__ __forceinline__ void tile_sums(unsigned jb, unsigned je, unsigned n,
     }
 }
 
+// The wake strips' terms for K vectors of strengths sw (K x strips), added into acc.
+template <unsigned K, bool Sheets>
+__device__ __forceinline__ void strip_sums(const Target& t, const StripRecord* __restrict__ strips,
+                                           const float* __restrict__ sw, const Params& prm,
+                                           double* acc) {
+    const V3<float> e = v3(prm.dir);
+    float part[K];
+#pragma unroll
+    for (unsigned c = 0; c < K; ++c) {
+        part[c] = 0.0f;
+    }
+    for (unsigned w = 0; w < prm.strips; ++w) {
+        const float om = strip_at<Sheets>(t, strips[w], e);
+#pragma unroll
+        for (unsigned c = 0; c < K; ++c) {
+            part[c] = fmaf(om, sw[c * prm.strips + w], part[c]);
+        }
+    }
+#pragma unroll
+    for (unsigned c = 0; c < K; ++c) {
+        acc[c] += part[c];
+    }
+}
+
 // y (K x npad, double, zeroed) += A mu for K vectors s (K x n, float); the splits add atomically.
-template <unsigned K>
+template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
 apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
       const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ s,
       const StripRecord* __restrict__ strips, const float* __restrict__ sw, double* __restrict__ y,
-      const Params& prm) {
+      const Params& prm, const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
-    const float x = tx[i], yy = ty[i], z = tz[i];
+    const Target t = target<Sheets>(tx, ty, tz, qn, i);
     unsigned jb, je;
     split_range(prm.n, p, gridDim.y, jb, je);
     double acc[K];
@@ -191,31 +345,14 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
         acc[c] = 0.0;
     }
     tile_sums<K>(
-        jb, je, prm.n, panels, s, x, yy, z, acc,
+        jb, je, prm.n, panels, s, t.x, t.y, t.z, t.far_scale, acc,
         [](const PanelRecord& q) { return make_float3(q.area[0], q.area[1], q.area[2]); },
-        [](float r2, float rx, float ry, float rz, float4 a) {
-            const float inv = rsqrt_far(r2);  // point dipole
-            return fmaf(a.x, rx, fmaf(a.y, ry, a.z * rz)) * (inv * inv * inv);
+        [&](float r2, float rx, float ry, float rz, float4 a) {
+            return dipole<Sheets>(t, a.x, a.y, a.z, rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_doublet(panels, j, i, x, yy, z); });
+        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t); });
     if (p == 0 && prm.strips > 0) {
-        const V3<float> t = make_v3(x, yy, z), e = v3(prm.dir);
-        float part[K];
-#pragma unroll
-        for (unsigned c = 0; c < K; ++c) {
-            part[c] = 0.0f;
-        }
-        for (unsigned w = 0; w < prm.strips; ++w) {
-            const float om = pf::solid_angle_strip(t, v3(strips[w].a), v3(strips[w].b), e);
-#pragma unroll
-            for (unsigned c = 0; c < K; ++c) {
-                part[c] = fmaf(om, sw[c * prm.strips + w], part[c]);
-            }
-        }
-#pragma unroll
-        for (unsigned c = 0; c < K; ++c) {
-            acc[c] += part[c];
-        }
+        strip_sums<K, Sheets>(t, strips, sw, prm, acc);
     }
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
@@ -224,13 +361,13 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
 }
 
 // b (K x npad, double, zeroed) += S sigma for K vectors (K x n, float); the splits add atomically.
-template <unsigned K>
+template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
 source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
        const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ sigma,
-       double* __restrict__ b, const Params& prm) {
+       double* __restrict__ b, const Params& prm, const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x, p = blockIdx.y;
-    const float x = tx[i], y = ty[i], z = tz[i];
+    const Target t = target<Sheets>(tx, ty, tz, qn, i);
     unsigned jb, je;
     split_range(prm.n, p, gridDim.y, jb, je);
     double acc[K];
@@ -239,16 +376,16 @@ source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
         acc[c] = 0.0;
     }
     tile_sums<K>(
-        jb, je, prm.n, panels, sigma, x, y, z, acc,
+        jb, je, prm.n, panels, sigma, t.x, t.y, t.z, t.far_scale, acc,
         [](const PanelRecord& q) {
             const float a =
                 sqrtf(q.area[0] * q.area[0] + q.area[1] * q.area[1] + q.area[2] * q.area[2]);
             return make_float3(a, 0.0f, 0.0f);
         },
-        [](float r2, float, float, float, float4 a) {
-            return a.x * rsqrt_far(r2);
-        },  // point source
-        [&](unsigned j) { return near_source(panels, j, x, y, z); });
+        [&](float r2, float rx, float ry, float rz, float4 a) {
+            return point_source<Sheets>(t, a.x, rx, ry, rz, rsqrt_far(r2));
+        },
+        [&](unsigned j) { return near_source_at<Sheets>(panels, j, t); });
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
         atomicAdd(&b[c * prm.npad + i], acc[c]);
@@ -266,11 +403,12 @@ constexpr unsigned kTreeGroup = 32;
 // by their expansions (moments: vector, cluster, term), and of its near panels by
 // far(j, r2, rx, ry, rz) or, in the near field, near(j). Splits keep the GPU full when there are
 // few groups.
-template <unsigned K, class Far, class Near>
+template <unsigned K, bool Sheets, class Far, class Near>
 __device__ __forceinline__ void tree_sums(const TreeArgs& ta,
                                           const PanelRecord* __restrict__ panels,
-                                          const float* __restrict__ s, unsigned n, float x, float y,
-                                          float z, double* acc, Far&& far, Near&& near) {
+                                          const float* __restrict__ s, unsigned n, const Target& t,
+                                          double* acc, Far&& far, Near&& near) {
+    const float x = t.x, y = t.y, z = t.z;
     const unsigned g = (blockIdx.x * kGroup + threadIdx.x) / kTreeGroup;
     const unsigned p = blockIdx.y, P = gridDim.y;
     float part[K];
@@ -292,9 +430,7 @@ __device__ __forceinline__ void tree_sums(const TreeArgs& ta,
     for (unsigned f = ta.far_offset[g] + fb; f < ta.far_offset[g] + fe; ++f) {
         const unsigned a = ta.far[f];
         const float4 cc = __ldg(&ta.centre[a]);
-        const float rx = x - cc.x, ry = y - cc.y, rz = z - cc.z;
-        const pf::Taylor<float> ak =
-            pf::taylor(make_v3(rx, ry, rz), rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz))));
+        const pf::Taylor<float> ak = expansion<Sheets>(t, x - cc.x, y - cc.y, z - cc.z);
 #pragma unroll
         for (unsigned c = 0; c < K; ++c) {
             const float* m = ta.moments + (c * ta.nodes + a) * pf::kExpansionTerms;
@@ -327,7 +463,7 @@ __device__ __forceinline__ void tree_sums(const TreeArgs& ta,
             const float rx = x - p.c[0], ry = y - p.c[1], rz = z - p.c[2];
             const float r2 = fmaf(rx, rx, fmaf(ry, ry, rz * rz));
             float k = far(j, r2, rx, ry, rz);
-            const bool is_near = r2 <= p.far2;
+            const bool is_near = r2 <= p.far2 * t.far_scale;
             if (__any_sync(0xffffffffu, is_near)) {
                 if (is_near) {
                     k = near(j);
@@ -345,45 +481,29 @@ __device__ __forceinline__ void tree_sums(const TreeArgs& ta,
     flush();
 }
 
-template <unsigned K>
+template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
 apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
            const float* __restrict__ ty, const float* __restrict__ tz, const float* __restrict__ s,
            const StripRecord* __restrict__ strips, const float* __restrict__ sw,
-           double* __restrict__ y, const Params& prm, const TreeArgs& ta) {
+           double* __restrict__ y, const Params& prm, const TreeArgs& ta,
+           const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x;
-    const float x = tx[i], yy = ty[i], z = tz[i];
+    const Target t = target<Sheets>(tx, ty, tz, qn, i);
     double acc[K];
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
         acc[c] = 0.0;
     }
-    tree_sums<K>(
-        ta, panels, s, prm.n, x, yy, z, acc,
+    tree_sums<K, Sheets>(
+        ta, panels, s, prm.n, t, acc,
         [&](unsigned j, float r2, float rx, float ry, float rz) {
             const PanelRecord& p = panels[j];
-            const float inv = rsqrt_far(r2);  // point dipole
-            return fmaf(p.area[0], rx, fmaf(p.area[1], ry, p.area[2] * rz)) * (inv * inv * inv);
+            return dipole<Sheets>(t, p.area[0], p.area[1], p.area[2], rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_doublet(panels, j, i, x, yy, z); });
+        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t); });
     if (blockIdx.y == 0 && prm.strips > 0) {
-        const V3<float> t = make_v3(x, yy, z), e = v3(prm.dir);
-        float part[K];
-#pragma unroll
-        for (unsigned c = 0; c < K; ++c) {
-            part[c] = 0.0f;
-        }
-        for (unsigned w = 0; w < prm.strips; ++w) {
-            const float om = pf::solid_angle_strip(t, v3(strips[w].a), v3(strips[w].b), e);
-#pragma unroll
-            for (unsigned c = 0; c < K; ++c) {
-                part[c] = fmaf(om, sw[c * prm.strips + w], part[c]);
-            }
-        }
-#pragma unroll
-        for (unsigned c = 0; c < K; ++c) {
-            acc[c] += part[c];
-        }
+        strip_sums<K, Sheets>(t, strips, sw, prm, acc);
     }
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
@@ -391,25 +511,26 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
     }
 }
 
-template <unsigned K>
+template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
 source_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
             const float* __restrict__ ty, const float* __restrict__ tz,
             const float* __restrict__ sigma, const float* __restrict__ area,
-            double* __restrict__ b, const Params& prm, const TreeArgs& ta) {
+            double* __restrict__ b, const Params& prm, const TreeArgs& ta,
+            const float4* __restrict__ qn) {
     const unsigned i = blockIdx.x * kGroup + threadIdx.x;
-    const float x = tx[i], y = ty[i], z = tz[i];
+    const Target t = target<Sheets>(tx, ty, tz, qn, i);
     double acc[K];
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
         acc[c] = 0.0;
     }
-    tree_sums<K>(
-        ta, panels, sigma, prm.n, x, y, z, acc,
-        [&](unsigned j, float r2, float, float, float) {
-            return __ldg(&area[j]) * rsqrt_far(r2);  // point source
+    tree_sums<K, Sheets>(
+        ta, panels, sigma, prm.n, t, acc,
+        [&](unsigned j, float r2, float rx, float ry, float rz) {
+            return point_source<Sheets>(t, __ldg(&area[j]), rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_source(panels, j, x, y, z); });
+        [&](unsigned j) { return near_source_at<Sheets>(panels, j, t); });
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
         atomicAdd(&b[c * prm.npad + i], acc[c]);
@@ -418,36 +539,41 @@ source_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx
 
 }  // namespace
 
-// Entry points, one per number of right-hand sides, with C names for the driver API.
-#define PF_ENTRY_POINTS(K)                                                                         \
-    extern "C" __global__ void __launch_bounds__(kGroup) pf_apply##K(                              \
-        const PanelRecord* panels, const float* tx, const float* ty, const float* tz,              \
-        const float* s, const StripRecord* strips, const float* sw, double* y, Params prm) {       \
-        apply<K>(panels, tx, ty, tz, s, strips, sw, y, prm);                                       \
-    }                                                                                              \
-    extern "C" __global__ void __launch_bounds__(kGroup)                                           \
-        pf_source##K(const PanelRecord* panels, const float* tx, const float* ty, const float* tz, \
-                     const float* sigma, double* b, Params prm) {                                  \
-        source<K>(panels, tx, ty, tz, sigma, b, prm);                                              \
-    }                                                                                              \
-    extern "C" __global__ void __launch_bounds__(kGroup) pf_apply_tree##K(                         \
-        const PanelRecord* panels, const float* tx, const float* ty, const float* tz,              \
-        const float* s, const StripRecord* strips, const float* sw, double* y, Params prm,         \
-        TreeArgs ta) {                                                                             \
-        apply_tree<K>(panels, tx, ty, tz, s, strips, sw, y, prm, ta);                              \
-    }                                                                                              \
-    extern "C" __global__ void __launch_bounds__(kGroup) pf_source_tree##K(                        \
-        const PanelRecord* panels, const float* tx, const float* ty, const float* tz,              \
-        const float* sigma, const float* area, double* b, Params prm, TreeArgs ta) {               \
-        source_tree<K>(panels, tx, ty, tz, sigma, area, b, prm, ta);                               \
+// Entry points, one per number of right-hand sides and version (Sheets; NAME empty or _sheets),
+// with C names for the driver API. qn: the targets' Neumann vectors, null without sheets.
+#define PF_ENTRY_POINTS(K, Sheets, NAME)                                                          \
+    extern "C" __global__ void __launch_bounds__(kGroup) pf_apply##NAME##K(                       \
+        const PanelRecord* panels, const float* tx, const float* ty, const float* tz,             \
+        const float* s, const StripRecord* strips, const float* sw, double* y, Params prm,        \
+        const float4* qn) {                                                                       \
+        apply<K, Sheets>(panels, tx, ty, tz, s, strips, sw, y, prm, qn);                          \
+    }                                                                                             \
+    extern "C" __global__ void __launch_bounds__(kGroup) pf_source##NAME##K(                      \
+        const PanelRecord* panels, const float* tx, const float* ty, const float* tz,             \
+        const float* sigma, double* b, Params prm, const float4* qn) {                            \
+        source<K, Sheets>(panels, tx, ty, tz, sigma, b, prm, qn);                                 \
+    }                                                                                             \
+    extern "C" __global__ void __launch_bounds__(kGroup) pf_apply_tree##NAME##K(                  \
+        const PanelRecord* panels, const float* tx, const float* ty, const float* tz,             \
+        const float* s, const StripRecord* strips, const float* sw, double* y, Params prm,        \
+        TreeArgs ta, const float4* qn) {                                                          \
+        apply_tree<K, Sheets>(panels, tx, ty, tz, s, strips, sw, y, prm, ta, qn);                 \
+    }                                                                                             \
+    extern "C" __global__ void __launch_bounds__(kGroup) pf_source_tree##NAME##K(                 \
+        const PanelRecord* panels, const float* tx, const float* ty, const float* tz,             \
+        const float* sigma, const float* area, double* b, Params prm, TreeArgs ta,                \
+        const float4* qn) {                                                                       \
+        source_tree<K, Sheets>(panels, tx, ty, tz, sigma, area, b, prm, ta, qn);                  \
     }
 
-PF_ENTRY_POINTS(1)
-PF_ENTRY_POINTS(2)
-PF_ENTRY_POINTS(3)
-PF_ENTRY_POINTS(4)
-PF_ENTRY_POINTS(5)
-PF_ENTRY_POINTS(6)
+#define PF_BOTH_VERSIONS(K) PF_ENTRY_POINTS(K, false, ) PF_ENTRY_POINTS(K, true, _sheets)
+
+PF_BOTH_VERSIONS(1)
+PF_BOTH_VERSIONS(2)
+PF_BOTH_VERSIONS(3)
+PF_BOTH_VERSIONS(4)
+PF_BOTH_VERSIONS(5)
+PF_BOTH_VERSIONS(6)
 
 // ---- The treecode's upward pass: moments (vector, cluster, term) of k strength vectors s (k x n).
 
@@ -614,11 +740,12 @@ struct ConstVectors {
 
 // Each block's dense matrix: the operator restricted to the block's panels, the wake strips their
 // strengths feed included. Grid: (blocks, tiles of entries).
+// qn: the targets' Neumann vectors (thin sheets' rows), or null.
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_block_assemble(const PanelRecord* __restrict__ panels,
                       const StripRecord* __restrict__ strips,
                       const unsigned* __restrict__ strip_offset, const int* __restrict__ strip_of,
-                      BlockArgs b, Params prm) {
+                      BlockArgs b, Params prm, const float4* __restrict__ qn) {
     const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
     const unsigned* __restrict__ P = b.panel + first;
     float* __restrict__ A = b.factors + b.matrix[blk];
@@ -626,11 +753,16 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     for (unsigned q = blockIdx.y * kGroup + threadIdx.x; q < s * s; q += gridDim.y * kGroup) {
         const unsigned i = P[q % s], j = P[q / s];
         const V3<float> x = v3(panels[i].c);
-        float a = near_doublet(panels, j, i, x.x, x.y, x.z);
+        Target t{x.x, x.y, x.z, make_v3(0.0f, 0.0f, 0.0f), false, 1.0f};
+        if (qn != nullptr) {
+            const float4 qi = qn[i];
+            t.q = make_v3(qi.x, qi.y, qi.z);
+            t.neumann = qi.x != 0.0f || qi.y != 0.0f || qi.z != 0.0f;
+        }
+        float a = near_doublet_at<true>(panels, j, i, t);
         for (unsigned w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
             const int id = strip_of[w];
-            const StripRecord& st = strips[abs(id) - 1];
-            const float om = pf::solid_angle_strip(x, v3(st.a), v3(st.b), e);
+            const float om = strip_at<true>(t, strips[abs(id) - 1], e);
             a += id > 0 ? om : -om;
         }
         A[q] = a;
@@ -952,7 +1084,8 @@ extern "C" __global__ void __launch_bounds__(kGroup)
                        unsigned strips) {
     const unsigned w = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
     if (w < strips) {
-        sw[c * strips + w] = s[c * n + upper[w]] - s[c * n + lower[w]];
+        const unsigned lo = lower[w];  // 0xffffffff: none (a thin sheet's strip)
+        sw[c * strips + w] = s[c * n + upper[w]] - (lo != 0xffffffffu ? s[c * n + lo] : 0.0f);
     }
 }
 
