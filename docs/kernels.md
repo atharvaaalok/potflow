@@ -62,6 +62,18 @@ vertices project to e on the unit sphere, so its solid angle is the spherical tr
 
     tan(Omega/2) = -a^.(b^ x e) / (1 + a^.b^ + a^.e + b^.e)
 
+The denominator cancels when p is close to the edge between its ends (a^ and b^ nearly opposite).
+Multiplying through by g = 2 r_a r_b, with l = b - a and S = r_b a + r_a b:
+
+    tan(Omega/2) = g e.(l x w) / (|S|^2 + g S.e)
+
+since r_a r_b + a.b = |S|^2 / g. Here w = a + alpha l, alpha = -a.l / l.l, is p's offset from the
+edge's line, and S = (r_a + r_b) w + k l with k = r_a (1 - alpha) - alpha r_b, taken between the
+ends as w^2 (1 - 2 alpha) / (r_a (1 - alpha) + alpha r_b), which does not cancel. The kernel uses
+this form where 1 + a^.b^ < 0.1, with w formed from the two-float positions below: in float, w is
+otherwise the rounding error of the edge vector l, and points just upstream of a trailing edge
+landed on the wrong side of the wake.
+
 Its velocity is the bound segment plus two semi-infinite vortex lines, each
 (e x r) / (|r| (|r| - e.r)), with |r| - e.r replaced by |e x r|^2 / (|r| + e.r) downstream.
 
@@ -104,7 +116,10 @@ above. The truncation error is O(theta^(p + 1)) relative to the cluster's influe
 
 On a NACA 0012 wing of 128,636 panels, against exact integrals for every pair, the lift coefficient
 is within 2.8e-4 (direct sums with point forms from 10 radii: 1.0e-3) and Cp within 7.4e-4 RMS
-(9.2e-4) away from the tips and trailing edge. Order 5 gains little.
+(9.2e-4) away from the tips and trailing edge. Fine meshes of thin wings feel it more: on a NACA
+0004 wing of 16,600 panels the circulation is 0.33% below the double reference's at theta 0.4,
+0.14% at 0.3, and 0.09% with direct sums. Order 5 (56 terms) cuts the treecode's error about
+threefold for 39% more time per operator on CPUs and 22% on Apple GPUs; order 4 stays the default.
 
 ## Thin sheets
 
@@ -137,6 +152,44 @@ wake continues it) and zero on the other open edges (leading edges and tips, whe
 vanishes). Constant-strength panels with centroid collocation are the vortex lattice shifted by a
 quarter panel: exact for the 2D flat plate's lift on any spacing, and first order in panel size
 in 3D, where the tips and leading edges are singular.
+
+## Positions in float
+
+Float rounds a coordinate to 6e-8 of its size, and the solver works in a frame centred on the mesh,
+so a position is known to about 6e-8 of the mesh's size. A wing's trailing-edge panels are much
+smaller than that allows for: on a 16,600-panel NACA wing the last panels are 1e-4 chord wide and
+the two surfaces 1e-5 chord apart, and differences of float positions made the lift 1.1-1.6% too
+high. So the fast backends (src/backends/panel_data.hpp) hold
+
+- each panel's reference point c, its centroid rounded to float, and its vertices as float offsets
+  o_k from c, with the offsets' rounding errors kept apart (PanelLo) for the precise path below;
+- each target and field point as two floats, p + p_lo, about 48 bits;
+- each wake strip's start a and edge vector l as two floats each, and 1 / |l|^2.
+
+A kernel takes the target's offset from the panel, dd = (p - c) + p_lo, and the vertices relative
+to the target, d_k = o_k - dd. These are as precise as the panel's own size and the distance
+between them allow, wherever the panel is in the mesh.
+
+The solid angle's fan form (above) still needs the point's position relative to an edge to a few
+digits. Within 1e-4 of the scale of a singular configuration (num^2 + den^2 < 1e-8 (r0 r1 r2)^2,
+which by the identity above means the point is next to one of the edges, between its ends) the
+kernel recomputes the lane from the 48-bit positions: in double on CPUs, in float-float on Apple
+GPUs, which have no double (`solid_angle_ff`). Fewer than 0.1 pairs per target take it on a wing. On
+NVIDIA GPUs either form in the kernel took registers from every thread and made the operator 20%
+(double) or 8% (float-float) slower, so there the host corrects those pairs instead
+(`precise_pairs`, `correct_precise`): it finds every pair that may need it, in double and with a
+margin of 100 over the kernel's test, has the GPU evaluate them with the kernel's own exact
+function (one out-of-line function for every kernel, so the values match), and adds each one's
+difference from the double value after every operator, as a sparse matrix.
+
+The exact source kernel loses accuracy with distance from a sliver, about eps r / w for width w,
+while the point form gains it. A CPU SIMD batch of targets therefore picks exact or point form per
+lane for sources; the solid angle is accurate at any distance, so a batch with any lane in the near
+field evaluates exact doublets for all.
+
+On NACA 0004, 0012 and 2412 wings of 16,600 panels the lift is within 0.09% of the double
+reference's with direct sums, on every backend. The operator costs 7% more on CPUs and the same on
+GPUs; on NVIDIA GPUs the search for the pairs makes a first solve's set-up 6-10% longer.
 
 ## Accumulation
 

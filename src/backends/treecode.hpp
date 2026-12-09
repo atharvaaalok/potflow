@@ -12,8 +12,10 @@
 //
 // Measured on a 37k-panel wing against exact panel integrals (CPU, order 4): theta 0.4 changes Cp
 // by 3.5e-3 RMS and CL by 1e-5, against 2.6e-3 and 3e-4 for the dense point forms at
-// far_field 10, and solves 3.4 times as fast. Order 5 is no more accurate at theta <= 0.4: there
-// the error is the near panels' point forms, shared with the dense sums.
+// far_field 10, and solves 3.4 times as fast. Fine meshes of thin wings are harder: a 16,600-panel
+// NACA 0004 wing's circulation is 0.33% low at theta 0.4 (0.09% with direct sums). Order 5 cuts
+// the treecode's share about threefold but makes an operator 39% slower on CPUs and 22% on Apple
+// GPUs; theta 0.3 halves it for a third more time.
 //
 // Targets go in groups of kTreeGroup consecutive sorted targets, which share interaction lists:
 // clusters far enough to use their expansion (radius at most theta times the distance to the

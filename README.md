@@ -126,15 +126,15 @@ backend, preconditioner) and a repeated one on the same mesh. A NACA 0012 wing o
 NVIDIA GPUs take the fewest, with dense blocks of nearby panels, and CPUs fewer than Apple GPUs,
 whose iterations cost too little to pay for a wider one.
 
-| Case | Panels | Iterations, CPU / M4 Max GPU / L40S | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
+| Case | Panels | Iterations, M4 Max CPU / c7i CPU / M4 Max GPU / L40S | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 3 / 3–4 / 3 | 9 / 8 | 4 / 2 | 10 / 5 | 5 / 1 |
-| Sphere | 20,480 | 3 / 3 / 3 | 29 / 24 | 9 / 3 | 29 / 17 | 16 / 5 |
-| Sphere | 81,920 | 3 / 3 / 3 | 116 / 103 | 31 / 11 | 126 / 69 | 79 / 8 |
-| Wing | 12,476 | 17 / 24 / 14 | 87 / 67 | 26 / 18 | 115 / 71 | 20 / 9 |
-| Wing | 37,244 | 21 / 28 / 18 | 390 / 333 | 73 / 52 | 392 / 256 | 63 / 19 |
-| Wing | 128,636 | 27 / 32 / 23 | 1,931 / 1,779 | 268 / 212 | 1,477 / 1,123 | 227 / 77 |
-| Wing | 328,700 | 30 / 37 / 28 | 6,207 / 5,905 | 795 / 637 | 4,183 / 3,283 | 672 / 223 |
+| Sphere | 5,120 | 3 / 3 / 4 / 3 | 10 / 9 | 4 / 2 | 10 / 5 | 6 / 1 |
+| Sphere | 20,480 | 3 / 3 / 3 / 3 | 31 / 26 | 10 / 4 | 29 / 17 | 17 / 4 |
+| Sphere | 81,920 | 3 / 3 / 3 / 3 | 135 / 116 | 35 / 12 | 135 / 83 | 87 / 8 |
+| Wing | 12,476 | 16 / 15 / 23 / 13 | 95 / 75 | 26 / 18 | 103 / 58 | 22 / 9 |
+| Wing | 37,244 | 20 / 18 / 25 / 17 | 425 / 364 | 70 / 49 | 375 / 229 | 67 / 18 |
+| Wing | 128,636 | 25 / 24 / 28 / 20 | 2,058 / 1,909 | 261 / 198 | 1,407 / 1,051 | 245 / 70 |
+| Wing | 328,700 | 28 / 26 / 33 / 26 | 6,542 / 6,141 | 751 / 590 | 3,850 / 2,915 | 678 / 209 |
 
 The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
 c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs only do the setup
@@ -168,16 +168,18 @@ between the surfaces, and the solver finds a spurious circulation that refining 
 remove: about 6% of the lift of a NACA 2412 wing, and lift that differs between the halves of a
 symmetric one. Split quads the same way on both surfaces, as `shapes.naca_wing` does.
 
-The CPU and GPU backends evaluate kernels in float and accumulate in double (or float-float). Their
-operators agree with the double-precision reference to 2e-5 or better. Solved Cp differs from the
-reference by about 2e-4 RMS on a wing, and by up to 2e-3 on the last panel before a sharp trailing
-edge. Fine meshes of thin trailing edges, whose surfaces come within 1e-5 chord of each other there,
-cost more: at 16,600 panels a wing's circulation is 0.3-0.8% below the reference's, varying with the
-mesh's size and position. The far-field approximation (10 panel radii by default) changes sphere Cp
-by at most 7e-4. The treecode costs no accuracy against these: on the wing above at 128,636 panels,
-against exact integrals for every pair, the lift coefficient is within 2.8e-4 with the treecode and
-1.0e-3 with direct sums, and Cp within 7.4e-4 and 9.2e-4 RMS away from the tips and trailing edge.
-`tree_theta=0` turns the treecode off. A thin sheet's condition takes the kernels' derivatives,
+The CPU and GPU backends evaluate kernels in float and accumulate in double (or float-float). They
+hold each panel's vertices relative to its centroid and each point as two floats, so their accuracy
+does not depend on where the mesh is, and recompute in double the rare pairs that float cannot
+resolve. Their operators agree with the double-precision reference to 2e-5 or better. Solved Cp
+differs from the reference by about 2e-4 RMS on a wing, and by up to 2e-3 on the last panel before a
+sharp trailing edge. On NACA 0004, 0012 and 2412 wings of 16,600 panels, whose surfaces come within
+1e-5 chord of each other at the trailing edge, the lift is within 0.09% of the reference's with
+direct sums. The treecode at its default `tree_theta=0.4` adds to that on fine meshes of thin
+wings: the 0004 wing's lift is about 0.3% low, and the 0012's and 2412's, swept 30 degrees or not,
+within 0.16%. `tree_theta=0.3` halves that and takes about a third longer; `tree_theta=0` turns the
+treecode off. The far-field approximation (10 panel radii by default) changes sphere Cp by at most
+7e-4. A thin sheet's condition takes the kernels' derivatives,
 whose approximations are less accurate, and its operator amplifies smooth errors such as lift's, so
 sheets get exact kernels out to twice the far-field radius and a treecode 0.6 times as coarse: a
 20,480-panel plate's lift slope is then within 0.05% of exact integrals (0.5% without). The kernels,
