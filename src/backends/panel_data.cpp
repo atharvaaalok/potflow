@@ -5,9 +5,6 @@
 namespace potflow::detail {
 namespace {
 
-// Panels per k-d tree leaf: the smallest clusters the treecode considers.
-constexpr std::size_t kLeafSize = 16;
-
 void put(float* dst, const Vec3d& v) {
     dst[0] = static_cast<float>(v.x);
     dst[1] = static_cast<float>(v.y);

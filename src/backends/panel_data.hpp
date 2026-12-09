@@ -24,6 +24,9 @@ struct StripRecord {
     float a[3], b[3];
 };
 
+// Panels per k-d tree leaf at most: the smallest clusters the treecode considers.
+constexpr std::size_t kLeafSize = 16;
+
 // Panels in the order of a k-d tree over their centroids, so that consecutive targets are close
 // together and a batch of them (SIMD lanes, a GPU SIMD-group) tends to be uniformly near or far
 // from a source panel, and every tree node is a range of consecutive panels. Fields passed to the
