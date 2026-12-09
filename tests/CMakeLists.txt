@@ -19,6 +19,8 @@ add_executable(potflow_tests
 )
 target_link_libraries(potflow_tests PRIVATE potflow::core doctest::doctest potflow_warnings)
 target_include_directories(potflow_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(potflow_tests PRIVATE
+    POTFLOW_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
 if(POTFLOW_METAL)
     target_compile_definitions(potflow_tests PRIVATE POTFLOW_HAVE_METAL=1)
 endif()

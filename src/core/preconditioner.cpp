@@ -181,13 +181,21 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.unknowns
         rank[order_[i]] = i;
     }
 
-    // Pattern: j near i when closer than radius times either panel's size, so the panels within
-    // radius times i's size, and the transpose of that. Rows stay unsorted, with repeats, until
-    // they are renumbered. A row keeps its 64 r^2 nearest panels at most: a large panel among small
-    // ones would otherwise couple to thousands (a wing tip's cap at a clustered leading edge, 8,600
-    // with r = 2), and the ILU's work grows with the square of the rows' lengths (328k-panel wing,
-    // r = 2: a third the set-up time, as many iterations).
-    const auto cap = std::max<std::size_t>(16, static_cast<std::size_t>(64 * radius * radius));
+    // Pattern: j near i when closer than r times either panel's size, so the panels within r times
+    // i's size, and the transpose of that. Rows stay unsorted, with repeats, until they are
+    // renumbered. A row keeps its 64 r^2 nearest panels at most: a large panel among small ones
+    // would otherwise couple to thousands (a wing tip's cap at a clustered leading edge, 8,600
+    // with r = 2), and the ILU's work grows with the square of the rows' lengths (328k-panel
+    // wing, r = 2: a third the set-up time, as many iterations).
+    //
+    // Neumann rows take r = 2 at least. Across a thin trailing edge the two surfaces' panels, in
+    // normal-velocity rows, nearly cancel (equal doublets on both stand for no jump): within a
+    // panel's reach the rows are close to singular, and only the panels further along fix the
+    // sum. Meshed with a mesher's triangles, ILU(0) on r = 1 then finds pivots of 1e-3 times the
+    // diagonal and GMRES stalls (an 82k-panel aircraft, a 10.7k-panel wing: no convergence in 500
+    // iterations, and 192; with r = 2 for these rows, 35 and 28, about as many as r = 2 gives
+    // throughout).
+    constexpr double kNeumannRadius = 2;
     Csr near;  // the rows' queries, in chunks of rows, each into its own buffer, then into one
     {
         constexpr std::size_t kRows = 1024;
@@ -199,8 +207,11 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.unknowns
             for (std::size_t i = c * kRows; i < std::min(n_, (c + 1) * kRows); ++i) {
                 const std::uint32_t pi = order_[i];
                 const Vec3d x = b.centroid[pi];
+                const double reach = g.is_neumann(pi) ? std::max(radius, kNeumannRadius) : radius;
+                const auto cap =
+                    std::max<std::size_t>(16, static_cast<std::size_t>(64 * reach * reach));
                 r.clear();
-                tree.for_each_within(x, radius * b.size[pi], [&](std::uint32_t pj) {
+                tree.for_each_within(x, reach * b.size[pi], [&](std::uint32_t pj) {
                     r.push_back(pj);
                 });
                 if (r.size() > cap) {

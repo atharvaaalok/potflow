@@ -7,6 +7,7 @@
 #include <numbers>
 
 #include "exact.hpp"
+#include "potflow/mesh.hpp"
 #include "potflow/shapes.hpp"
 #include "potflow/solver.hpp"
 
@@ -233,4 +234,24 @@ TEST_CASE("near-field preconditioning: same lifting solution in far fewer iterat
     CHECK(b.iterations <= 15);
     CHECK(b.iterations * 4 < a.iterations);
     CHECK(norm(a.force - b.force) < 1e-5 * norm(a.force));
+}
+
+TEST_CASE("a mesher's wing: Neumann rows at its thin trailing edge keep the preconditioner sound") {
+    // Its trailing edge's panels, a mesher's triangles on either surface, nearly cancel in each
+    // other's normal-velocity rows: with the GPUs' radius 1 for them, ILU(0) found pivots near
+    // zero and GMRES took 56 iterations (76 unrounded); 192 on a finer mesh, none on an aircraft.
+    const TriMesh wing = read_mesh(POTFLOW_TEST_DATA "/gmsh_wing_2412.obj");
+    Conditions c;
+    const double al = 4 * kPi / 180;
+    c.velocity = {std::cos(al), 0, std::sin(al)};
+    SolverOptions o;
+    o.backend = Backend::Cpu;
+    o.preconditioner_radius = 1;
+    const Result near = Solver(wing, o).solve(c);
+    o.preconditioner_radius = 2;
+    const Result wide = Solver(wing, o).solve(c);
+    MESSAGE("iterations: " << near.iterations << " at radius 1, " << wide.iterations
+                           << " at radius 2");
+    CHECK(near.iterations < 25);
+    CHECK(norm(near.force - wide.force) < 1e-4 * norm(wide.force));
 }
