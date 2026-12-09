@@ -958,8 +958,8 @@ extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
 // at a time: warp 0 solves the diagonal triangle, holding a row of it per lane, then all threads
 // update the rows beyond it, whose loads do not wait on one another.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_block_solve(BlockArgs b, const unsigned* __restrict__ core,
-                   const unsigned* __restrict__ core_size, ConstVectors v, Vectors z, unsigned k) {
+    pf_block_solve(BlockArgs b, const unsigned* __restrict__ core_size, ConstVectors v, Vectors z,
+                   unsigned k) {
     extern __shared__ float x[];
     const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
     const unsigned tid = threadIdx.x, lane = tid % 32;
@@ -1059,9 +1059,9 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             break;
         }
     }
-    const unsigned cf = core[blk], cs = core_size[blk];
+    const unsigned cs = core_size[blk];  // the core: the block's first panels
     for (unsigned q = tid; q < k * cs; q += kGroup) {
-        z.p[q / cs][cf + q % cs] = x[(q / cs) * s + q % cs];
+        z.p[q / cs][P[q % cs]] = x[(q / cs) * s + q % cs];
     }
 }
 

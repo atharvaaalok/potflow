@@ -22,8 +22,9 @@ namespace potflow::detail {
 
 struct BlockLayout {
     // Block b's panels are panel[offset[b] .. offset[b + 1]), sorted positions: its core, the
-    // consecutive positions [core[b], core[b] + core_size[b]), then its neighbours.
-    std::vector<std::uint32_t> offset, panel, core, core_size;
+    // first core_size[b] of them in increasing order, then its neighbours. The cores partition the
+    // panels.
+    std::vector<std::uint32_t> offset, panel, core_size;
     // Block b's dense matrix (size^2 floats, column-major) starts at matrix[b].
     std::vector<std::uint64_t> matrix;
     std::size_t max_size = 0;
@@ -32,12 +33,14 @@ struct BlockLayout {
     std::vector<std::uint32_t> strip_offset;
     std::vector<std::int32_t> strip_of;
 
-    [[nodiscard]] std::size_t blocks() const { return core.size(); }
+    [[nodiscard]] std::size_t blocks() const { return core_size.size(); }
 };
 
-// Cores are the largest k-d tree clusters of at most `core` panels. A block adds the panels within
-// `reach` panel sizes of any of its core's panels, the nearest first (distance over size), up to
-// `cap` panels in all.
+// Cores are the leaves of a k-d tree of the panels with at most `core` each: not the clusters of
+// data.tree, which keeps Neumann rows apart (make_panel_data) and would cut trailing edges from
+// the panels beside them (a 129k-panel wing: 33 iterations against 20). A block adds the panels
+// within `reach` panel sizes of any of its core's panels, the nearest first (distance over size),
+// up to `cap` panels in all.
 BlockLayout make_blocks(const PanelData& data, std::size_t core, double reach, std::size_t cap);
 
 }  // namespace potflow::detail

@@ -16,17 +16,14 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
     const std::vector<float>& size = d.size;
 
     BlockLayout L;
-    // Cores, in order: the largest clusters of at most `core` panels.
-    std::vector<std::int32_t> stack{0};
-    while (!stack.empty()) {
-        const KdTree::Node& nd = d.tree[static_cast<std::size_t>(stack.back())];
-        stack.pop_back();
-        if (nd.end - nd.begin <= core || nd.left < 0) {
-            L.core.push_back(nd.begin);
+    // Cores: the leaves of a tree of their own, each's panels at cores[core_at[b] ..), in order.
+    const KdTree split(c, core);
+    std::vector<std::uint32_t> cores = split.order(), core_at;
+    for (const KdTree::Node& nd : split.nodes()) {
+        if (nd.left < 0) {
+            core_at.push_back(nd.begin);
             L.core_size.push_back(nd.end - nd.begin);
-        } else {
-            stack.push_back(nd.right);
-            stack.push_back(nd.left);
+            std::sort(cores.begin() + nd.begin, cores.begin() + nd.end);
         }
     }
 
@@ -61,7 +58,7 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
     // Each block's neighbours, the nearest (in distance over the finding panel's size) first. A
     // range of blocks shares scratch: a panel's stamp says which block found it last, and its
     // ratio is the nearest so far for that block.
-    const std::size_t blocks = L.core.size();
+    const std::size_t blocks = L.core_size.size();
     std::vector<std::vector<std::uint32_t>> extra(blocks);
     parallel_for_chunks(blocks, std::max<std::size_t>(1, blocks / (4 * num_threads())),
                         [&](std::size_t b0, std::size_t b1) {
@@ -69,20 +66,22 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
         std::vector<float> ratio(n);
         for (std::size_t b = b0; b < b1; ++b) {
             const auto id = static_cast<std::uint32_t>(b + 1);
-            const std::uint32_t first = L.core[b], last = first + L.core_size[b];
+            const std::uint32_t* own = cores.data() + core_at[b];
             std::vector<std::uint32_t>& found = extra[b];
-            for (std::uint32_t i = first; i < last; ++i) {
+            for (std::uint32_t q = 0; q < L.core_size[b]; ++q) {
+                stamp[own[q]] = id;
+                ratio[own[q]] = -1;  // the core's own
+            }
+            for (std::uint32_t q = 0; q < L.core_size[b]; ++q) {
+                const std::uint32_t i = own[q];
                 within(c[i], reach * size[i], [&](std::uint32_t j) {
-                    if (j >= first && j < last) {
-                        return;
-                    }
                     const Vec3d e = c[j] - c[i];
                     const auto r = static_cast<float>(std::sqrt(dot(e, e)) / size[i]);
                     if (stamp[j] != id) {
                         stamp[j] = id;
                         ratio[j] = r;
                         found.push_back(j);
-                    } else {
+                    } else if (ratio[j] >= 0) {
                         ratio[j] = std::min(ratio[j], r);
                     }
                 });
@@ -111,9 +110,7 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
     L.panel.resize(L.offset[blocks]);
     parallel_for(blocks, [&](std::size_t b) {
         std::uint32_t* p = L.panel.data() + L.offset[b];
-        for (std::uint32_t i = 0; i < L.core_size[b]; ++i) {
-            *p++ = L.core[b] + i;
-        }
+        p = std::copy_n(cores.data() + core_at[b], L.core_size[b], p);
         std::ranges::copy(extra[b], p);
     });
 

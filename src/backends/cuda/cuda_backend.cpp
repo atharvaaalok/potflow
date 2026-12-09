@@ -602,11 +602,11 @@ private:
     // The block preconditioner (src/backends/blocks.hpp), assembled and factored on the GPU.
     struct Blocks {
         explicit Blocks(Device& dev)
-            : offset(dev), panel(dev), matrix(dev), factors(dev), perm(dev), core(dev),
-              core_size(dev), strip_offset(dev), strip_of(dev) {}
+            : offset(dev), panel(dev), matrix(dev), factors(dev), perm(dev), core_size(dev),
+              strip_offset(dev), strip_of(dev) {}
         double reach = 0;
         std::size_t count = 0, max_size = 0;
-        DeviceBuffer offset, panel, matrix, factors, perm, core, core_size, strip_offset, strip_of;
+        DeviceBuffer offset, panel, matrix, factors, perm, core_size, strip_offset, strip_of;
         [[nodiscard]] BlockArgs args() const {
             return {offset.get(), panel.get(), matrix.get(), factors.get(), perm.get()};
         }
@@ -624,7 +624,6 @@ private:
         b->offset.upload(layout.offset);
         b->panel.upload(layout.panel);
         b->matrix.upload(layout.matrix);
-        b->core.upload(layout.core);
         b->core_size.upload(layout.core_size);
         b->strip_offset.upload(layout.strip_offset);
         b->strip_of.upload(layout.strip_of);
@@ -647,9 +646,9 @@ private:
     // z = M^-1 v for k vectors on the GPU (double, sorted), with the blocks built.
     void precondition(Vectors v, Vectors z, int k) {
         BlockArgs args = blocks_->args();
-        CUdeviceptr core = blocks_->core.get(), size = blocks_->core_size.get();
+        CUdeviceptr size = blocks_->core_size.get();
         auto kk = static_cast<std::uint32_t>(k);
-        void* a[] = {&args, &core, &size, &v, &z, &kk};
+        void* a[] = {&args, &size, &v, &z, &kk};
         run(dev_.block_solve, blocks_->count, 1, a,
             static_cast<std::size_t>(k) * blocks_->max_size * sizeof(float));
     }

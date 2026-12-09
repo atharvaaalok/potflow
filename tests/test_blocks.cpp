@@ -15,7 +15,7 @@
 
 using namespace potflow;
 
-TEST_CASE("block layout: cores tile the panels, neighbours are near, strips match") {
+TEST_CASE("block layout: cores partition the panels, neighbours are near, strips match") {
     const TriMesh m = shapes::naca_wing("2412", 1, 5, 40, 48);
     detail::WakeOptions wo;
     wo.direction = {1, 0, 0};
@@ -30,14 +30,13 @@ TEST_CASE("block layout: cores tile the panels, neighbours are near, strips matc
     REQUIRE(L.offset.size() == L.blocks() + 1);
     REQUIRE(L.matrix.size() == L.blocks() + 1);
     std::vector<int> covered(d.n, 0);
-    std::uint32_t next = 0;
     std::size_t largest = 0, extended = 0;
     for (std::size_t b = 0; b < L.blocks(); ++b) {
-        // Cores are consecutive runs of sorted panels, in order, at most `core` long.
-        CHECK(L.core[b] == next);
+        // Cores: at most `core` panels, in increasing order.
         CHECK(L.core_size[b] >= 1);
         CHECK(L.core_size[b] <= core);
-        next += L.core_size[b];
+        const std::uint32_t* own = L.panel.data() + L.offset[b];
+        CHECK(std::is_sorted(own, own + L.core_size[b]));
         const std::size_t s = L.offset[b + 1] - L.offset[b];
         CHECK(s <= cap);
         CHECK(L.matrix[b + 1] - L.matrix[b] == s * s);
@@ -50,13 +49,12 @@ TEST_CASE("block layout: cores tile the panels, neighbours are near, strips matc
             REQUIRE(p < d.n);
             CHECK(seen.insert(p).second);
             if (q < L.core_size[b]) {
-                CHECK(p == L.core[b] + q);
                 ++covered[p];
                 continue;
             }
-            CHECK((p < L.core[b] || p >= L.core[b] + L.core_size[b]));
             bool near = false;
-            for (std::uint32_t i = L.core[b]; i < L.core[b] + L.core_size[b] && !near; ++i) {
+            for (std::uint32_t c = 0; c < L.core_size[b] && !near; ++c) {
+                const std::uint32_t i = own[c];
                 const double dx = d.tx[p] - d.tx[i], dy = d.ty[p] - d.ty[i],
                              dz = d.tz[p] - d.tz[i];
                 near = std::sqrt(dx * dx + dy * dy + dz * dz) <= reach * d.size[i] * (1 + 1e-6);
@@ -64,7 +62,6 @@ TEST_CASE("block layout: cores tile the panels, neighbours are near, strips matc
             CHECK(near);
         }
     }
-    CHECK(next == d.n);
     for (int c : covered) {
         CHECK(c == 1);
     }
