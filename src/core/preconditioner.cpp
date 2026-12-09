@@ -14,12 +14,13 @@ namespace {
 
 pf::V3<double> v(const Vec3d& a) { return pf::make_v3(a.x, a.y, a.z); }
 
-// Levels of nested dissection for n rows: subdomains of at least 8192 rows, and at most 8 (from 74k
-// rows); smaller ones cost more in overhead than they gain. A function of n alone, so that the
-// preconditioner, and the iterates, do not depend on the number of threads.
+// Levels of nested dissection for n rows: subdomains of at least 4096 rows, and at most 32 (from
+// 262k rows), enough for 16-core CPUs; smaller ones cost more in separators than they gain. A
+// function of n alone, so that the preconditioner, and the iterates, do not depend on the number of
+// threads.
 int dissection_levels(std::size_t n) {
     int levels = 0;
-    while (levels < 3 && (n >> (levels + 1)) >= 8192) {
+    while (levels < 5 && (n >> (levels + 1)) >= 4096) {
         ++levels;
     }
     return levels;
@@ -63,14 +64,17 @@ struct Dissection {
         for (std::size_t q = 0; q < set.size(); ++q) {
             second[set[q]] = q >= half ? 1 : 0;
         }
+        std::vector<std::uint8_t> coupled(half);
+        parallel_for(half, [&](std::size_t q) {
+            coupled[q] = std::ranges::any_of(rows[set[q]], [&](std::uint32_t j) {
+                return owner[j] == id && second[j] != 0;
+            });
+        });
         std::vector<std::uint32_t> first, cut;
         const std::vector<std::uint32_t> rest(set.begin() + static_cast<std::ptrdiff_t>(half),
                                               set.end());
         for (std::size_t q = 0; q < half; ++q) {
-            const std::uint32_t i = set[q];
-            const bool coupled = std::ranges::any_of(
-                rows[i], [&](std::uint32_t j) { return owner[j] == id && second[j] != 0; });
-            (coupled ? cut : first).push_back(i);
+            (coupled[q] != 0 ? cut : first).push_back(set[q]);
         }
         const std::uint32_t a = sets++, b = sets++;
         for (std::uint32_t i : first) {
@@ -284,9 +288,11 @@ double Preconditioner::row_dot(std::size_t b, std::size_t e, const double* x) co
 void Preconditioner::apply(const double* r, double* z, int k) const {
     const auto kk = static_cast<std::size_t>(k);
     std::vector<double> xs(kk * n_);
-    parallel_for(kk, [&](std::size_t c) {
-        for (std::size_t i = 0; i < n_; ++i) {
-            xs[c * n_ + i] = r[c * n_ + order_[i]];
+    parallel_for_chunks(n_, 4096, [&](std::size_t first, std::size_t last) {
+        for (std::size_t c = 0; c < kk; ++c) {
+            for (std::size_t i = first; i < last; ++i) {
+                xs[c * n_ + i] = r[c * n_ + order_[i]];
+            }
         }
     });
     // Each row's term from the nearest solved row (the last of L's, the first of U's), most often
@@ -316,9 +322,11 @@ void Preconditioner::apply(const double* r, double* z, int k) const {
             }
         });
     }
-    parallel_for(kk, [&](std::size_t c) {
-        for (std::size_t i = 0; i < n_; ++i) {
-            z[c * n_ + order_[i]] = xs[c * n_ + i];
+    parallel_for_chunks(n_, 4096, [&](std::size_t first, std::size_t last) {
+        for (std::size_t c = 0; c < kk; ++c) {
+            for (std::size_t i = first; i < last; ++i) {
+                z[c * n_ + order_[i]] = xs[c * n_ + i];
+            }
         }
     });
 }
