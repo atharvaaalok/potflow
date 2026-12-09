@@ -13,7 +13,113 @@ namespace {
 
 pf::V3<double> v(const Vec3d& a) { return pf::make_v3(a.x, a.y, a.z); }
 
+// Levels of nested dissection for n rows: subdomains of at least 8192 rows, and at most 8 (from 74k
+// rows); smaller ones cost more in overhead than they gain. A function of n alone, so that the
+// preconditioner, and the iterates, do not depend on the number of threads.
+int dissection_levels(std::size_t n) {
+    int levels = 0;
+    while (levels < 3 && (n >> (levels + 1)) >= 8192) {
+        ++levels;
+    }
+    return levels;
+}
+
+// Nested dissection of rows in a spatial order, with a symmetric pattern: each set of rows is cut
+// in half, in that order, and the rows of the first half coupled to the second (the separator) go
+// after both halves, which are then uncoupled, and are cut in turn. ILU(0) loses no couplings: the
+// halves factor and solve independently, then their separator.
+struct Dissection {
+    explicit Dissection(const std::vector<std::vector<std::uint32_t>>& pattern) : rows(pattern) {}
+
+    const std::vector<std::vector<std::uint32_t>>& rows;
+    std::vector<std::uint32_t> perm;  // new row -> old row
+    // Ranges [first, second) of new rows by stage: a range depends only on earlier stages' rows
+    // (and, in U, on later stages').
+    std::vector<std::vector<std::pair<std::size_t, std::size_t>>> stages;
+    std::vector<std::uint32_t> owner;  // the set a row is in, while it is being cut
+    std::vector<std::uint8_t> second;  // in the second half of its set
+    std::uint32_t sets = 1;
+
+    void run(int levels) {
+        const std::size_t n = rows.size();
+        perm.reserve(n);
+        owner.assign(n, 0);
+        second.assign(n, 0);
+        std::vector<std::uint32_t> all(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            all[i] = i;
+        }
+        order(all, 0, levels);
+    }
+
+    // Appends the set (the rows owned by id) to perm, in order; returns its height.
+    int order(const std::vector<std::uint32_t>& set, std::uint32_t id, int levels) {
+        if (levels == 0 || set.size() < 2) {
+            append(set, 0);
+            return 0;
+        }
+        const std::size_t half = set.size() / 2;
+        for (std::size_t q = 0; q < set.size(); ++q) {
+            second[set[q]] = q >= half ? 1 : 0;
+        }
+        std::vector<std::uint32_t> first, cut;
+        const std::vector<std::uint32_t> rest(set.begin() + static_cast<std::ptrdiff_t>(half),
+                                              set.end());
+        for (std::size_t q = 0; q < half; ++q) {
+            const std::uint32_t i = set[q];
+            const bool coupled = std::ranges::any_of(
+                rows[i], [&](std::uint32_t j) { return owner[j] == id && second[j] != 0; });
+            (coupled ? cut : first).push_back(i);
+        }
+        const std::uint32_t a = sets++, b = sets++;
+        for (std::uint32_t i : first) {
+            owner[i] = a;
+        }
+        for (std::uint32_t i : rest) {
+            owner[i] = b;
+        }
+        const int height =
+            1 + std::max(order(first, a, levels - 1), order(rest, b, levels - 1));
+        append(cut, height);
+        return height;
+    }
+
+    void append(const std::vector<std::uint32_t>& part, int stage) {
+        const auto st = static_cast<std::size_t>(stage);
+        if (stages.size() <= st) {
+            stages.resize(st + 1);
+        }
+        if (!part.empty()) {
+            stages[st].push_back({perm.size(), perm.size() + part.size()});
+            perm.insert(perm.end(), part.begin(), part.end());
+        }
+    }
+};
+
 }  // namespace
+
+void Preconditioner::factor_row(std::size_t i, std::vector<std::size_t>& pos) {
+    for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
+        pos[col_[e]] = e;
+    }
+    for (std::size_t e = row_[i]; e < diag_[i]; ++e) {
+        const std::uint32_t k = col_[e];
+        const double f = val_[e] / val_[diag_[k]];
+        val_[e] = f;
+        for (std::size_t q = diag_[k] + 1; q < row_[k + 1]; ++q) {
+            const std::size_t p = pos[col_[q]];
+            if (p != SIZE_MAX) {
+                val_[p] -= f * val_[q];
+            }
+        }
+    }
+    for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
+        pos[col_[e]] = SIZE_MAX;
+    }
+    if (std::abs(val_[diag_[i]]) < 1e-12) {
+        val_[diag_[i]] = -2 * std::numbers::pi;  // keep the factors invertible
+    }
+}
 
 Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.count()) {
     const PanelSet& b = g.body;
@@ -45,6 +151,30 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
         std::ranges::sort(r);
         r.erase(std::unique(r.begin(), r.end()), r.end());
     });
+
+    // Nested dissection, renumbering the rows.
+    {
+        Dissection nd(rows);
+        nd.run(dissection_levels(n_));
+        stages_ = std::move(nd.stages);
+        std::vector<std::uint32_t> to_new(n_);
+        const std::vector<std::uint32_t> spatial = order_;
+        for (std::uint32_t p = 0; p < n_; ++p) {
+            to_new[nd.perm[p]] = p;
+            order_[p] = spatial[nd.perm[p]];
+            rank[order_[p]] = p;
+        }
+        std::vector<std::vector<std::uint32_t>> renumbered(n_);
+        parallel_for(n_, [&](std::size_t p) {
+            std::vector<std::uint32_t>& r = renumbered[p];
+            r = std::move(rows[nd.perm[p]]);
+            for (std::uint32_t& j : r) {
+                j = to_new[j];
+            }
+            std::ranges::sort(r);
+        });
+        rows = std::move(renumbered);
+    }
     row_.resize(n_ + 1, 0);
     for (std::size_t i = 0; i < n_; ++i) {
         row_[i + 1] = row_[i] + rows[i].size();
@@ -82,56 +212,81 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
         rows[i] = {};
     });
 
-    // ILU(0), row by row (IKJ).
-    std::vector<std::size_t> pos(n_, SIZE_MAX);
-    for (std::size_t i = 0; i < n_; ++i) {
-        for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
-            pos[col_[e]] = e;
-        }
-        for (std::size_t e = row_[i]; e < diag_[i]; ++e) {
-            const std::uint32_t k = col_[e];
-            const double f = val_[e] / val_[diag_[k]];
-            val_[e] = f;
-            for (std::size_t q = diag_[k] + 1; q < row_[k + 1]; ++q) {
-                const std::size_t p = pos[col_[q]];
-                if (p != SIZE_MAX) {
-                    val_[p] -= f * val_[q];
-                }
+    // ILU(0), row by row (IKJ), the ranges of a stage in parallel.
+    for (const auto& stage : stages_) {
+        parallel_for(stage.size(), [&](std::size_t t) {
+            std::vector<std::size_t> pos(n_, SIZE_MAX);
+            for (std::size_t i = stage[t].first; i < stage[t].second; ++i) {
+                factor_row(i, pos);
             }
-        }
-        for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
-            pos[col_[e]] = SIZE_MAX;
-        }
-        if (std::abs(val_[diag_[i]]) < 1e-12) {
-            val_[diag_[i]] = -2 * std::numbers::pi;  // keep the factors invertible
-        }
+        });
     }
+
+    // U's rows divided by their diagonals, which become the reciprocals: the backward solve then
+    // multiplies instead of dividing.
+    parallel_for(n_, [&](std::size_t i) {
+        const double inv = 1 / val_[diag_[i]];
+        val_[diag_[i]] = inv;
+        for (std::size_t e = diag_[i] + 1; e < row_[i + 1]; ++e) {
+            val_[e] *= inv;
+        }
+    });
+}
+
+// sum of val_[e] * x[col_[e]] for e in [b, e): four partial sums, so that the row's products do
+// not wait on one another (the solves are otherwise bound by the latency of one long chain).
+double Preconditioner::row_dot(std::size_t b, std::size_t e, const double* x) const {
+    double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (; b + 4 <= e; b += 4) {
+        s0 += val_[b] * x[col_[b]];
+        s1 += val_[b + 1] * x[col_[b + 1]];
+        s2 += val_[b + 2] * x[col_[b + 2]];
+        s3 += val_[b + 3] * x[col_[b + 3]];
+    }
+    for (; b < e; ++b) {
+        s0 += val_[b] * x[col_[b]];
+    }
+    return (s0 + s1) + (s2 + s3);
 }
 
 void Preconditioner::apply(const double* r, double* z, int k) const {
-    parallel_for(static_cast<std::size_t>(k), [&](std::size_t c) {
-        const double* rc = r + c * n_;
-        double* zc = z + c * n_;
-        std::vector<double> x(n_);
+    const auto kk = static_cast<std::size_t>(k);
+    std::vector<double> xs(kk * n_);
+    parallel_for(kk, [&](std::size_t c) {
         for (std::size_t i = 0; i < n_; ++i) {
-            x[i] = rc[order_[i]];
+            xs[c * n_ + i] = r[c * n_ + order_[i]];
         }
-        for (std::size_t i = 0; i < n_; ++i) {
-            double s = x[i];
-            for (std::size_t e = row_[i]; e < diag_[i]; ++e) {
-                s -= val_[e] * x[col_[e]];
+    });
+    // Each row's term from the nearest solved row (the last of L's, the first of U's), most often
+    // the row just solved, comes last: the other terms need not wait for it.
+    for (const auto& stage : stages_) {
+        parallel_for(kk * stage.size(), [&](std::size_t task) {
+            double* x = xs.data() + (task / stage.size()) * n_;
+            const auto [first, last] = stage[task % stage.size()];
+            for (std::size_t i = first; i < last; ++i) {
+                const std::size_t b = row_[i], e = diag_[i];
+                if (b < e) {
+                    const double s = x[i] - row_dot(b, e - 1, x);
+                    x[i] = s - val_[e - 1] * x[col_[e - 1]];
+                }
             }
-            x[i] = s;
-        }
-        for (std::size_t i = n_; i-- > 0;) {
-            double s = x[i];
-            for (std::size_t e = diag_[i] + 1; e < row_[i + 1]; ++e) {
-                s -= val_[e] * x[col_[e]];
+        });
+    }
+    for (auto st = stages_.rbegin(); st != stages_.rend(); ++st) {
+        const auto& stage = *st;
+        parallel_for(kk * stage.size(), [&](std::size_t task) {
+            double* x = xs.data() + (task / stage.size()) * n_;
+            const auto [first, last] = stage[task % stage.size()];
+            for (std::size_t i = last; i-- > first;) {
+                const std::size_t b = diag_[i] + 1, e = row_[i + 1];
+                const double s = x[i] * val_[diag_[i]];
+                x[i] = b < e ? s - row_dot(b + 1, e, x) - val_[b] * x[col_[b]] : s;
             }
-            x[i] = s / val_[diag_[i]];
-        }
+        });
+    }
+    parallel_for(kk, [&](std::size_t c) {
         for (std::size_t i = 0; i < n_; ++i) {
-            zc[order_[i]] = x[i];
+            z[c * n_ + order_[i]] = xs[c * n_ + i];
         }
     });
 }
