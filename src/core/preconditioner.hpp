@@ -30,7 +30,7 @@ public:
 
 private:
     // Factors row i in place, given the rows before it; pos is all SIZE_MAX, and left so.
-    void factor_row(std::size_t i, std::vector<std::size_t>& pos);
+    void factor_row(std::size_t i, double* w);
     [[nodiscard]] double row_dot(std::size_t b, std::size_t e, const double* x) const;
 
     std::size_t n_ = 0;

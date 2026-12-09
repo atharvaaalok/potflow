@@ -99,23 +99,24 @@ struct Dissection {
 
 }  // namespace
 
-void Preconditioner::factor_row(std::size_t i, std::vector<std::size_t>& pos) {
-    for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
-        pos[col_[e]] = e;
+// Row i of ILU(0) in a dense work row w: row k's U part is subtracted whole, fill-in included, and
+// only the pattern's entries are read back. Fill-in left in w is never read: a row overwrites every
+// entry of w it reads (its pattern) before it starts. No lookups or branches in the inner loop.
+void Preconditioner::factor_row(std::size_t i, double* w) {
+    const std::size_t first = row_[i], last = row_[i + 1];
+    for (std::size_t e = first; e < last; ++e) {
+        w[col_[e]] = val_[e];
     }
-    for (std::size_t e = row_[i]; e < diag_[i]; ++e) {
+    for (std::size_t e = first; e < diag_[i]; ++e) {
         const std::uint32_t k = col_[e];
-        const double f = val_[e] / val_[diag_[k]];
-        val_[e] = f;
+        const double f = w[k] / val_[diag_[k]];
+        w[k] = f;
         for (std::size_t q = diag_[k] + 1; q < row_[k + 1]; ++q) {
-            const std::size_t p = pos[col_[q]];
-            if (p != SIZE_MAX) {
-                val_[p] -= f * val_[q];
-            }
+            w[col_[q]] -= f * val_[q];
         }
     }
-    for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
-        pos[col_[e]] = SIZE_MAX;
+    for (std::size_t e = first; e < last; ++e) {
+        val_[e] = w[col_[e]];
     }
     if (std::abs(val_[diag_[i]]) < 1e-12) {
         val_[diag_[i]] = -2 * std::numbers::pi;  // keep the factors invertible
@@ -134,12 +135,28 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
 
     // Pattern: j near i when closer than radius times either panel's size, so the panels within
     // radius times i's size, and the transpose of that. Rows stay unsorted, with repeats, until
-    // they are renumbered.
+    // they are renumbered. A row keeps its 64 r^2 nearest panels at most: a large panel among small
+    // ones would otherwise couple to thousands (a wing tip's cap at a clustered leading edge, 8,600
+    // with r = 2), and the ILU's work grows with the square of the rows' lengths (328k-panel wing,
+    // r = 2: a third the set-up time, as many iterations).
+    const auto cap = std::max<std::size_t>(16, static_cast<std::size_t>(64 * radius * radius));
     std::vector<std::vector<std::uint32_t>> rows(n_);
     parallel_for(n_, [&](std::size_t i) {
         const std::uint32_t pi = order_[i];
-        tree.for_each_within(b.centroid[pi], radius * b.size[pi],
-                             [&](std::uint32_t pj) { rows[i].push_back(rank[pj]); });
+        const Vec3d c = b.centroid[pi];
+        std::vector<std::uint32_t>& r = rows[i];
+        tree.for_each_within(c, radius * b.size[pi], [&](std::uint32_t pj) { r.push_back(pj); });
+        if (r.size() > cap) {
+            auto closer = [&](std::uint32_t p, std::uint32_t q) {
+                const Vec3d dp = b.centroid[p] - c, dq = b.centroid[q] - c;
+                return dot(dp, dp) < dot(dq, dq);
+            };
+            std::ranges::nth_element(r, r.begin() + static_cast<std::ptrdiff_t>(cap), closer);
+            r.resize(cap);
+        }
+        for (std::uint32_t& j : r) {
+            j = rank[j];
+        }
     });
     {
         std::vector<std::atomic<std::uint32_t>> count(n_);
@@ -230,9 +247,9 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
     // ILU(0), row by row (IKJ), the ranges of a stage in parallel.
     for (const auto& stage : stages_) {
         parallel_for(stage.size(), [&](std::size_t t) {
-            std::vector<std::size_t> pos(n_, SIZE_MAX);
+            std::vector<double> row(n_);
             for (std::size_t i = stage[t].first; i < stage[t].second; ++i) {
-                factor_row(i, pos);
+                factor_row(i, row.data());
             }
         });
     }
