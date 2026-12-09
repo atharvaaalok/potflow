@@ -15,10 +15,19 @@
 namespace potflow::detail {
 namespace {
 
-// The kernel source: the shared headers and kernels.metal, embedded at build time.
-const char kSource[] =
+// The kernel source: the shared headers and kernels.metal, embedded at build time a file per
+// string.
+const char* const kSourceParts[] = {
 #include "metal_source.inc"
-    ;
+};
+
+std::string kernel_source() {
+    std::string s;
+    for (const char* part : kSourceParts) {
+        s += part;
+    }
+    return s;
+}
 
 constexpr int kMaxK = 6;
 constexpr std::size_t kGroup = 256; // threads per thread group, as in kernels.metal
@@ -67,7 +76,7 @@ struct Device {
 #pragma clang diagnostic pop
             }
             NSError* err = nil;
-            lib = [device newLibraryWithSource:@(kSource) options:opts error:&err];
+            lib = [device newLibraryWithSource:@(kernel_source().c_str()) options:opts error:&err];
             if (lib == nil) {
                 error = std::string("Metal kernels failed to compile: ") +
                         err.localizedDescription.UTF8String;
