@@ -40,9 +40,9 @@ struct SolverOptions {
     // (fast backends only). Larger is more accurate and slower.
     double far_field = 10.0;
 
-    // Treecode (CPU backend): clusters of panels smaller than this fraction of their distance act
-    // through expansions, which makes large problems O(n log n). Larger is faster and less
-    // accurate. Unset: 0.4 from 6000 panels; 0: every panel sums directly.
+    // Treecode: clusters of panels smaller than this fraction of their distance act through
+    // expansions, which makes large problems O(n log n). Larger is faster and less accurate.
+    // Unset: 0.4 where it pays off (CPUs from 6000 panels); 0: every panel sums directly.
     std::optional<double> tree_theta;
 
     // Preconditioning: incomplete LU of the operator restricted to panels closer than this many

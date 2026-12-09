@@ -20,10 +20,6 @@ constexpr double kInv4Pi = 0.25 / std::numbers::pi;
 }  // namespace
 
 constexpr std::size_t kGpuMinPanels = 5000;
-// The CPU treecode's default opening angle and the size from which it pays off (M4 Max, solves:
-// 2.2 times as fast at 6.4k panels, 3.9 at 37k, 9.3 at 129k; about even at 5k).
-constexpr double kTreeTheta = 0.4;
-constexpr std::size_t kTreeMinPanels = 6000;
 
 struct Solver::Impl {
     TriMesh mesh;
@@ -45,8 +41,7 @@ struct Solver::Impl {
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
         detail::BackendOptions bo;
         bo.far_field_ratio = options.far_field;
-        bo.tree_theta = options.tree_theta.value_or(
-            geo.body.count() >= kTreeMinPanels ? kTreeTheta : 0.0);
+        bo.tree_theta = options.tree_theta;
         backend.reset();
         switch (options.backend) {
         case Backend::Reference:

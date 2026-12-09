@@ -1,7 +1,9 @@
 // The interface every compute backend (reference, CPU SIMD, Metal, CUDA) implements.
 #pragma once
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/geometry.hpp"
@@ -33,8 +35,9 @@ struct BackendOptions {
     // Panels farther than this many panel radii from a target act as point doublets and sources.
     double far_field_ratio = 10.0;
     // Above 0, distant clusters of panels act through expansions (a treecode) when they are
-    // smaller than this times their distance; 0 sums every panel (dense).
-    double tree_theta = 0.0;
+    // smaller than this times their distance; 0 sums every panel (dense). Unset: the backend
+    // chooses by problem size (tree_theta_for).
+    std::optional<double> tree_theta;
 };
 
 // Dense double-precision matrices, assembled once: exact and simple, for validation and small
@@ -42,6 +45,13 @@ struct BackendOptions {
 std::unique_ptr<Backend> make_reference_backend(const Geometry& geometry);
 
 // Float SIMD kernels on all cores, evaluated on the fly (no matrix is stored).
+// The opening angle to use: the one asked for, else theta from min_panels panels on and 0 (dense)
+// below.
+inline double tree_theta_for(const BackendOptions& options, std::size_t panels,
+                             std::size_t min_panels, double theta = 0.4) {
+    return options.tree_theta.value_or(panels >= min_panels ? theta : 0.0);
+}
+
 std::unique_ptr<Backend> make_cpu_backend(const Geometry& geometry, const BackendOptions& options);
 
 // Float kernels on the Apple GPU, evaluated on the fly. Null when there is no usable GPU (the
