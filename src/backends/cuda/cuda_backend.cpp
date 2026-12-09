@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -47,7 +48,7 @@ static_assert((2 * kBlockCap - kPanelWidth) * kPanelWidth * sizeof(float) + 256 
 struct Params {
     std::uint32_t n, npad, strips, m;
     float dir[3];
-    std::uint64_t tlo, lo;  // device pointers: the targets' (float4) and panels' rounding errors
+    std::uint64_t tlo;  // device pointer: the targets' rounding errors (float4)
 };
 
 // The few driver API types and constants used here, as declared in cuda.h.
@@ -132,7 +133,8 @@ struct Device {
     CUfunction leaf_moments = nullptr, shift_moments = nullptr;
     CUfunction velocity = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
-    CUfunction to_float = nullptr, strip_strengths = nullptr;
+    CUfunction to_float = nullptr, strip_strengths = nullptr, pair_omega = nullptr,
+               correct = nullptr;
     CUfunction gm_residual = nullptr, gm_dots = nullptr, gm_subtract = nullptr, gm_sum = nullptr;
     CUfunction gm_scale = nullptr, gm_update = nullptr;
     std::string name;
@@ -208,6 +210,8 @@ struct Device {
             {&block_solve, "pf_block_solve"},
             {&to_float, "pf_to_float"},
             {&strip_strengths, "pf_strip_strengths"},
+            {&pair_omega, "pf_pair_omega"},
+            {&correct, "pf_correct"},
             {&gm_residual, "pf_gm_residual"},
             {&gm_dots, "pf_gm_dots"},
             {&gm_subtract, "pf_gm_subtract"},
@@ -352,9 +356,9 @@ public:
 
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), panels_(dev),
-          tx_(dev), ty_(dev), tz_(dev), tlo_(dev), lo_(dev), q_(dev), strips_(dev), s_(dev),
-          sw_(dev), sigma_(dev), points_(dev),
-          out_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
+          tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev),
+          sigma_(dev), points_(dev), out_(dev), fix_row_(dev), fix_offset_(dev), fix_col_(dev),
+          fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
           area_(dev), moments_(dev), basis_(dev), leaves_(dev), leaf_range_(dev), left_(dev),
           right_(dev), level_(dev), strip_upper_(dev), strip_lower_(dev), hs_(dev), hsw_(dev),
           hout_(dev) {
@@ -374,7 +378,6 @@ public:
             tl[4 * s + 2] = d_.lz[s];
         }
         params_.tlo = tlo_.upload(tl);
-        params_.lo = lo_.upload(d_.lo.data(), d_.lo.size() * sizeof(PanelLo));
         if (!d_.qx.empty()) {
             std::vector<float> q(4 * d_.npad, 0.0f);
             for (std::size_t s = 0; s < d_.npad; ++s) {
@@ -415,6 +418,7 @@ public:
             // 37k: 3.6 and 0.8).
             tree_splits_ = kTreeSplits;
         }
+        correct_precise();
     }
 
     [[nodiscard]] std::string name() const override {
@@ -517,6 +521,43 @@ private:
     }
     static std::size_t groups(std::size_t threads) { return (threads + kGroup - 1) / kGroup; }
 
+    // The doublet's precise path (near_doublet in kernels.cu): the pairs that may need it, and for
+    // each, the solid angle in double from the 48-bit positions less the float value the kernels
+    // use, which pf_pair_omega gives.
+    void correct_precise() {
+        const std::vector<std::array<std::uint32_t, 2>> pairs = precise_pairs(d_);
+        if (pairs.empty()) {
+            return;
+        }
+        auto count = static_cast<std::uint32_t>(pairs.size());
+        DeviceBuffer pair(dev_), omega(dev_);
+        CUdeviceptr dpair = pair.upload(pairs.data(), pairs.size() * sizeof(pairs[0]));
+        CUdeviceptr domega = omega.ensure(pairs.size() * sizeof(float));
+        CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
+        void* args[] = {&dp, &dx, &dy, &dz, &dpair, &count, &domega, &params_};
+        run(dev_.pair_omega, groups(count), 1, args);
+        std::vector<float> omegas(pairs.size());
+        dev_.check(dev_.api.cuMemcpyDtoH(omegas.data(), domega, omegas.size() * sizeof(float)),
+                   "download");
+        std::vector<std::uint32_t> row, offset, col(pairs.size());
+        std::vector<double> val(pairs.size());
+        for (std::size_t e = 0; e < pairs.size(); ++e) {
+            const auto [i, j] = pairs[e];
+            if (row.empty() || row.back() != i) {
+                row.push_back(i);
+                offset.push_back(static_cast<std::uint32_t>(e));
+            }
+            col[e] = j;
+            val[e] = precise_solid_angle(d_, i, j) - omegas[e];
+        }
+        offset.push_back(count);
+        fix_rows_ = row.size();
+        fix_row_.upload(row);
+        fix_offset_.upload(offset);
+        fix_col_.upload(col);
+        fix_val_.upload(val);
+    }
+
     // out_ (k x npad, sorted) = A s for the k strength vectors in s_ (k x n, float, sorted) and
     // the strips' strengths in sw_.
     void apply_sorted(int k) {
@@ -532,6 +573,13 @@ private:
         } else {
             void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_, &dq_};
             launch(ops_->apply[k], args, splits_);
+        }
+        if (fix_rows_ > 0) {
+            CUdeviceptr row = fix_row_.get(), off = fix_offset_.get(), col = fix_col_.get();
+            CUdeviceptr val = fix_val_.get();
+            auto rows = static_cast<std::uint32_t>(fix_rows_), n = params_.n, npad = params_.npad;
+            void* args[] = {&row, &off, &col, &val, &ds, &dout, &rows, &n, &npad};
+            run(dev_.correct, groups(fix_rows_), static_cast<std::size_t>(k), args);
         }
     }
 
@@ -667,7 +715,10 @@ private:
     PanelData d_;
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
-    DeviceBuffer panels_, tx_, ty_, tz_, tlo_, lo_, q_, strips_, s_, sw_, sigma_, points_, out_;
+    DeviceBuffer panels_, tx_, ty_, tz_, tlo_, q_, strips_, s_, sw_, sigma_, points_, out_;
+    // The precise path's corrections (correct_precise), by target.
+    DeviceBuffer fix_row_, fix_offset_, fix_col_, fix_val_;
+    std::size_t fix_rows_ = 0;
     CUdeviceptr dq_ = 0;  // the targets' Neumann vectors (float4), or null without thin sheets
     const Operators* ops_ = &dev_.plain;
     std::unique_ptr<TreeCode> tree_;

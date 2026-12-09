@@ -1,6 +1,7 @@
 // The float panel data every fast backend (CPU SIMD, Metal, CUDA) evaluates its kernels on.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -96,6 +97,14 @@ inline void vertices(const PanelRecord& p, Vec3d v[3]) {
 
 // Panels farther than far_field_ratio panel radii from a target use the point forms.
 PanelData make_panel_data(const Geometry& geometry, double far_field_ratio, std::size_t width);
+
+// For backends that defer the doublet's precise path (pf::solid_angle_r): the (target, panel)
+// pairs that may need it, sorted, and a pair's solid angle in double from the 48-bit positions.
+// A pair needs it only when its target is close to one of the panel's edges compared with the
+// edge (num^2 + den^2 small against (r0 r1 r2)^2); the pairs are found in double with a margin of
+// 100 over the kernels' float test, and leave out thin sheets' targets, which take derivatives.
+[[nodiscard]] std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d);
+[[nodiscard]] double precise_solid_angle(const PanelData& d, std::size_t i, std::size_t j);
 
 // out (k x n, sorted, float) <- x (k x n, original order).
 void gather_sorted(const PanelData& d, const double* x, int k, float* out);

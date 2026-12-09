@@ -1,6 +1,10 @@
 #include "backends/panel_data.hpp"
 
 #include <algorithm>
+#include <cmath>
+
+#include "core/parallel.hpp"
+#include "kernels/panel.hpp"
 
 namespace potflow::detail {
 namespace {
@@ -110,6 +114,133 @@ void strip_strengths(const PanelData& d, const float* s, int k, float* sw) {
                 sc[d.strip_upper[w]] - (lo != kNoPanel ? sc[lo] : 0.0f);
         }
     }
+}
+
+std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d) {
+    auto neumann = [&](std::size_t i) {
+        return !d.qx.empty() && (d.qx[i] != 0 || d.qy[i] != 0 || d.qz[i] != 0);
+    };
+    struct Box {
+        Vec3d lo, hi;
+        [[nodiscard]] bool meets(const Vec3d& a, const Vec3d& b) const {  // without branches
+            return static_cast<bool>(static_cast<int>(a.x <= hi.x) & static_cast<int>(b.x >= lo.x) &
+                                     static_cast<int>(a.y <= hi.y) & static_cast<int>(b.y >= lo.y) &
+                                     static_cast<int>(a.z <= hi.z) & static_cast<int>(b.z >= lo.z));
+        }
+    };
+    std::vector<Vec3d> targets(d.n);
+    parallel_for(d.n, [&](std::size_t i) {
+        targets[i] = {double(d.tx[i]) + d.lx[i], double(d.ty[i]) + d.ly[i],
+                      double(d.tz[i]) + d.lz[i]};
+    });
+    // Panels and targets share the tree's sorted order, so a leaf's panels search together: one
+    // walk for the leaf, then each panel against the targets of the leaves the walk found.
+    std::vector<std::uint32_t> leaves;
+    for (std::uint32_t a = 0; a < d.tree.size(); ++a) {
+        if (d.tree[a].left < 0) {
+            leaves.push_back(a);
+        }
+    }
+    std::vector<std::vector<std::array<std::uint32_t, 2>>> found(leaves.size());
+    parallel_for(leaves.size(), [&](std::size_t q) {
+        const KdTree::Node& leaf = d.tree[leaves[q]];
+        struct Panel {
+            Vec3d v0, v1, v2, area;
+            Box box;
+        };
+        std::vector<Panel> panels;
+        Box all{{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+        for (std::size_t j = leaf.begin; j < leaf.end; ++j) {
+            const PanelRecord& p = d.panels[j];
+            const PanelLo& lo = d.lo[j];
+            const Vec3d ref{p.c[0], p.c[1], p.c[2]};
+            auto vertex = [&](const float* o, const float* l) {
+                return ref + Vec3d{double(o[0]) + l[0], double(o[1]) + l[1], double(o[2]) + l[2]};
+            };
+            Panel pn;
+            pn.v0 = vertex(p.o0, lo.o0);
+            pn.v1 = vertex(p.o1, lo.o1);
+            pn.v2 = vertex(p.o2, lo.o2);
+            pn.area = cross(pn.v1 - pn.v0, pn.v2 - pn.v0) * 0.5;
+            // A point next to an edge, within 1e-3 of its length, lies in the panel's bounding
+            // box widened by 1% of its longest edge.
+            const double m = 0.01 * std::sqrt(std::max({dot(pn.v1 - pn.v0, pn.v1 - pn.v0),
+                                                        dot(pn.v2 - pn.v1, pn.v2 - pn.v1),
+                                                        dot(pn.v0 - pn.v2, pn.v0 - pn.v2)}));
+            pn.box.lo = {std::min({pn.v0.x, pn.v1.x, pn.v2.x}) - m,
+                         std::min({pn.v0.y, pn.v1.y, pn.v2.y}) - m,
+                         std::min({pn.v0.z, pn.v1.z, pn.v2.z}) - m};
+            pn.box.hi = {std::max({pn.v0.x, pn.v1.x, pn.v2.x}) + m,
+                         std::max({pn.v0.y, pn.v1.y, pn.v2.y}) + m,
+                         std::max({pn.v0.z, pn.v1.z, pn.v2.z}) + m};
+            all.lo = {std::min(all.lo.x, pn.box.lo.x), std::min(all.lo.y, pn.box.lo.y),
+                      std::min(all.lo.z, pn.box.lo.z)};
+            all.hi = {std::max(all.hi.x, pn.box.hi.x), std::max(all.hi.y, pn.box.hi.y),
+                      std::max(all.hi.z, pn.box.hi.z)};
+            panels.push_back(pn);
+        }
+        std::vector<std::uint32_t> near;  // the target leaves meeting the leaf's boxes
+        std::int32_t stack[128];
+        int top = 0;
+        stack[top++] = 0;
+        while (top > 0) {
+            const std::int32_t a = stack[--top];
+            const KdTree::Node& nd = d.tree[static_cast<std::size_t>(a)];
+            if (!all.meets(nd.lo, nd.hi)) {
+                continue;
+            }
+            if (nd.left >= 0) {
+                stack[top++] = nd.left;
+                stack[top++] = nd.right;
+            } else {
+                near.push_back(static_cast<std::uint32_t>(a));
+            }
+        }
+        for (std::size_t k = 0; k < panels.size(); ++k) {
+            const Panel& pn = panels[k];
+            const std::size_t j = leaf.begin + k;
+            for (const std::uint32_t a : near) {
+                const KdTree::Node& nd = d.tree[a];
+                if (!pn.box.meets(nd.lo, nd.hi)) {
+                    continue;
+                }
+                for (std::size_t i = nd.begin; i < nd.end; ++i) {
+                    const Vec3d& t = targets[i];
+                    if (!pn.box.meets(t, t) || i == j || neumann(i)) {
+                        continue;
+                    }
+                    const Vec3d d0 = pn.v0 - t, d1 = pn.v1 - t, d2 = pn.v2 - t;
+                    const double r0 = norm(d0), r1 = norm(d1), r2 = norm(d2);
+                    const double scale = r0 * r1 * r2;
+                    const double den =
+                        scale + dot(d0, d1) * r2 + dot(d0, d2) * r1 + dot(d1, d2) * r0;
+                    const double num = -2 * dot(pn.area, d0);
+                    if (num * num + den * den < 1e-6 * scale * scale) {
+                        found[q].push_back({static_cast<std::uint32_t>(i),
+                                            static_cast<std::uint32_t>(j)});
+                    }
+                }
+            }
+        }
+    });
+    std::vector<std::array<std::uint32_t, 2>> pairs;
+    for (const auto& f : found) {
+        pairs.insert(pairs.end(), f.begin(), f.end());
+    }
+    std::ranges::sort(pairs);
+    return pairs;
+}
+
+double precise_solid_angle(const PanelData& d, std::size_t i, std::size_t j) {
+    const PanelRecord& p = d.panels[j];
+    const PanelLo& lo = d.lo[j];
+    const pf::V3<double> dd = pf::make_v3((double(d.tx[i]) - p.c[0]) + d.lx[i],
+                                          (double(d.ty[i]) - p.c[1]) + d.ly[i],
+                                          (double(d.tz[i]) - p.c[2]) + d.lz[i]);
+    auto both = [](const float* hi, const float* l) {
+        return pf::make_v3(double(hi[0]) + l[0], double(hi[1]) + l[1], double(hi[2]) + l[2]);
+    };
+    return pf::solid_angle_precise(dd, both(p.o0, lo.o0), both(p.o1, lo.o1), both(p.o2, lo.o2));
 }
 
 }  // namespace potflow::detail

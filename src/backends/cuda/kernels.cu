@@ -25,10 +25,6 @@ struct PanelRecord {
     float area[3];
 };
 
-struct PanelLo {
-    float o0[3], o1[3], o2[3];
-};
-
 struct StripRecord {
     float a[3], a_lo[3], l[3], l_lo[3], inv_l2;
 };
@@ -40,7 +36,6 @@ struct Params {
     unsigned m;            // field points (velocity)
     float dir[3];          // wake direction
     const float4* tlo;     // the targets' rounding errors (npad)
-    const PanelLo* lo;     // the panels' offsets' rounding errors (n)
 };
 
 // The treecode's clusters and interaction lists (src/backends/treecode.hpp).
@@ -113,52 +108,43 @@ struct Corners {
     V3<float> d0, d1, d2;
 };
 
-__device__ __forceinline__ Corners corners(const PanelRecord& p, const Target& t) {
-    const V3<float> dd =
-        make_v3((t.x - p.c[0]) + t.xl, (t.y - p.c[1]) + t.yl, (t.z - p.c[2]) + t.zl);
+__device__ __forceinline__ Corners corners(const PanelRecord& p, float x, float y, float z,
+                                           float xl, float yl, float zl) {
+    const V3<float> dd = make_v3((x - p.c[0]) + xl, (y - p.c[1]) + yl, (z - p.c[2]) + zl);
     return {v3(p.o0) - dd, v3(p.o1) - dd, v3(p.o2) - dd};
 }
 
-// pf::solid_angle_r's precise path: the solid angle in double from the target's and the panel's
-// positions to about 48 bits. Rare (about 0.2 pairs per target on a wing).
-struct Precise {
-    const Target& t;
-    const PanelRecord& p;
-    const PanelLo& lo;
-    __device__ float operator()(float omega, bool lane) const {
-        if (!lane) {
-            return omega;
-        }
-        const V3<double> dd = make_v3((double(t.x) - p.c[0]) + t.xl, (double(t.y) - p.c[1]) + t.yl,
-                                      (double(t.z) - p.c[2]) + t.zl);
-        auto both = [](const float* hi, const float* l) {
-            return make_v3(double(hi[0]) + l[0], double(hi[1]) + l[1], double(hi[2]) + l[2]);
-        };
-        return static_cast<float>(pf::solid_angle_precise(dd, both(p.o0, lo.o0),
-                                                          both(p.o1, lo.o1), both(p.o2, lo.o2)));
-    }
-};
+__device__ __forceinline__ Corners corners(const PanelRecord& p, const Target& t) {
+    return corners(p, t.x, t.y, t.z, t.xl, t.yl, t.zl);
+}
 
 // The exact kernels, for the few pairs in the near field. Kept out of line so that the far-field
-// loop stays small and needs no registers for them.
+// loop stays small and needs no registers for them; the target comes by value, in registers.
+//
+// The doublet's has no precise path (pf::solid_angle_r): in place, its doubles took registers
+// from every thread of the operator's kernels and made them 20% slower, for fewer than 0.1 pairs
+// per target on a wing. The host corrects those pairs instead (pf_correct). near_doublet is one
+// function for every kernel, so pf_pair_omega gives each pair the float value the operator uses,
+// and the correction cancels it exactly.
 __device__ __noinline__ float near_doublet(const PanelRecord* __restrict__ panels, unsigned j,
-                                           unsigned i, const Target& t, const Params& prm) {
+                                           unsigned i, float x, float y, float z, float xl,
+                                           float yl, float zl) {
     if (j == i) {
         return -kTwoPi;
     }
     const PanelRecord& p = panels[j];
-    const Corners k = corners(p, t);
+    const Corners k = corners(p, x, y, z, xl, yl, zl);
     return pf::solid_angle_r(k.d0, k.d1, k.d2, sqrtf(pf::dot(k.d0, k.d0)),
-                             sqrtf(pf::dot(k.d1, k.d1)), sqrtf(pf::dot(k.d2, k.d2)), v3(p.area),
-                             Precise{t, p, prm.lo[j]});
+                             sqrtf(pf::dot(k.d1, k.d1)), sqrtf(pf::dot(k.d2, k.d2)), v3(p.area));
 }
 
 __device__ __noinline__ float near_source(const PanelRecord* __restrict__ panels, unsigned j,
-                                          const Target& t) {
+                                          float x, float y, float z, float xl, float yl,
+                                          float zl) {
     const PanelRecord& p = panels[j];
     const V3<float> area = v3(p.area);
     const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
-    const Corners k = corners(p, t);
+    const Corners k = corners(p, x, y, z, xl, yl, zl);
     return pf::source_doublet_d(k.d0, k.d1, k.d2, normal, area).source;
 }
 
@@ -212,14 +198,13 @@ __device__ __forceinline__ float point_source(const Target& t, float a, float rx
 // The exact kernels at a target.
 template <bool Sheets>
 __device__ __forceinline__ float near_doublet_at(const PanelRecord* __restrict__ panels,
-                                                 unsigned j, unsigned i, const Target& t,
-                                                 const Params& prm) {
+                                                 unsigned j, unsigned i, const Target& t) {
     if constexpr (Sheets) {
         if (t.neumann) {
             return near_doublet_q(panels, j, t);
         }
     }
-    return near_doublet(panels, j, i, t, prm);
+    return near_doublet(panels, j, i, t.x, t.y, t.z, t.xl, t.yl, t.zl);
 }
 
 template <bool Sheets>
@@ -230,7 +215,7 @@ __device__ __forceinline__ float near_source_at(const PanelRecord* __restrict__ 
             return near_source_q(panels, j, t);
         }
     }
-    return near_source(panels, j, t);
+    return near_source(panels, j, t.x, t.y, t.z, t.xl, t.yl, t.zl);
 }
 
 // A wake strip's kernel at a target.
@@ -399,7 +384,7 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
         [&](float r2, float rx, float ry, float rz, float4 a) {
             return dipole<Sheets>(t, a.x, a.y, a.z, rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t, prm); });
+        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t); });
     if (p == 0 && prm.strips > 0) {
         strip_sums<K, Sheets>(t, strips, sw, prm, acc);
     }
@@ -550,7 +535,7 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
             const PanelRecord& p = panels[j];
             return dipole<Sheets>(t, p.area[0], p.area[1], p.area[2], rx, ry, rz, rsqrt_far(r2));
         },
-        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t, prm); });
+        [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t); });
     if (blockIdx.y == 0 && prm.strips > 0) {
         strip_sums<K, Sheets>(t, strips, sw, prm, acc);
     }
@@ -818,7 +803,7 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             t.q = make_v3(qi.x, qi.y, qi.z);
             t.neumann = qi.x != 0.0f || qi.y != 0.0f || qi.z != 0.0f;
         }
-        float a = near_doublet_at<true>(panels, j, i, t, prm);
+        float a = near_doublet_at<true>(panels, j, i, t);
         for (unsigned w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
             const int id = strip_of[w];
             const float om = strip_at<true>(t, strips[abs(id) - 1], e);
@@ -1133,6 +1118,38 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     const unsigned i = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
     if (i < n) {
         s[c * n + i] = static_cast<float>(v.p[c][i]);
+    }
+}
+
+// The solid angle near_doublet gives each of count (target, panel) pairs: the operator's value,
+// which the precise path's corrections cancel.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_pair_omega(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
+                  const float* __restrict__ ty, const float* __restrict__ tz,
+                  const uint2* __restrict__ pairs, unsigned count, float* __restrict__ omega,
+                  Params prm) {
+    const unsigned e = blockIdx.x * kGroup + threadIdx.x;
+    if (e < count) {
+        const unsigned i = pairs[e].x, j = pairs[e].y;
+        const float4 lo = prm.tlo[i];
+        omega[e] = near_doublet(panels, j, i, tx[i], ty[i], tz[i], lo.x, lo.y, lo.z);
+    }
+}
+
+// y (k x npad) += C s for the k strength vectors s (k x n): the precise path's corrections (see
+// near_doublet), by target: target row[r]'s entries are [offset[r], offset[r + 1]).
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_correct(const unsigned* __restrict__ row, const unsigned* __restrict__ offset,
+               const unsigned* __restrict__ col, const double* __restrict__ val,
+               const float* __restrict__ s, double* __restrict__ y, unsigned rows, unsigned n,
+               unsigned npad) {
+    const unsigned r = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
+    if (r < rows) {
+        double acc = 0;
+        for (unsigned e = offset[r]; e < offset[r + 1]; ++e) {
+            acc = fma(val[e], static_cast<double>(s[c * n + col[e]]), acc);
+        }
+        y[c * npad + row[r]] += acc;
     }
 }
 
