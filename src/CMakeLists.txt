@@ -37,6 +37,17 @@ target_include_directories(potflow_core
     PUBLIC ${PROJECT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(potflow_core PUBLIC cxx_std_20)
+
+# std::from_chars for doubles: Apple's C++ library has it only from macOS 26, so builds for older
+# macOS read text meshes with strtod_l instead.
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles([[
+#include <charconv>
+int main() { double x; const char s[] = "1.5"; return std::from_chars(s, s + 3, x).ptr != s + 3; }
+]] POTFLOW_HAVE_FLOAT_FROM_CHARS)
+if(POTFLOW_HAVE_FLOAT_FROM_CHARS)
+    target_compile_definitions(potflow_core PRIVATE POTFLOW_HAVE_FLOAT_FROM_CHARS=1)
+endif()
 find_package(Threads REQUIRED)
 target_link_libraries(potflow_core PRIVATE potflow_warnings potflow_fast PUBLIC Threads::Threads)
 

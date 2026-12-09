@@ -3,13 +3,22 @@
 #include <bit>
 #include <cctype>
 #include <charconv>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string_view>
 
 #include "potflow/mesh.hpp"
+
+#if !defined(POTFLOW_HAVE_FLOAT_FROM_CHARS)
+#include <clocale>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
+#endif
 
 // STL, and the VTK files written here, store little-endian binary data, as every supported host does.
 static_assert(std::endian::native == std::endian::little, "potflow assumes a little-endian host");
@@ -84,9 +93,24 @@ private:
 };
 
 bool parse_double(std::string_view token, double& out) {
+#if defined(POTFLOW_HAVE_FLOAT_FROM_CHARS)
     const auto* end = token.data() + token.size();
     auto [ptr, ec] = std::from_chars(token.data(), end, out);
     return ec == std::errc() && ptr == end;
+#else
+    // strtod in the "C" locale, whatever the process's, on a terminated copy of the token.
+    static const locale_t c_locale = newlocale(LC_ALL_MASK, "C", nullptr);
+    char text[64];
+    if (token.empty() || token.size() >= sizeof text) {
+        return false;
+    }
+    std::memcpy(text, token.data(), token.size());
+    text[token.size()] = '\0';
+    char* end = nullptr;
+    errno = 0;
+    out = strtod_l(text, &end, c_locale);
+    return end == text + token.size() && errno != ERANGE;
+#endif
 }
 
 TriMesh read_stl_binary(const std::string& data) {
