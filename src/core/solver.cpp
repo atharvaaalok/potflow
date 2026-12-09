@@ -4,6 +4,7 @@
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
+#include <string>
 
 #include "core/backend.hpp"
 #include "core/geometry.hpp"
@@ -31,6 +32,7 @@ struct Solver::Impl {
     detail::Geometry geo;
     std::unique_ptr<detail::Backend> backend;
     std::unique_ptr<detail::Preconditioner> preconditioner;
+    double radius = 0;  // preconditioner radius for this backend
 
     void build(const Vec3d& dir) {
         detail::WakeOptions w;
@@ -87,10 +89,15 @@ struct Solver::Impl {
         default:
             throw std::runtime_error("potflow: this backend is not available in this build");
         }
+        // GPU iterations cost little next to a large preconditioner's set-up (L40S, 37k-panel
+        // wing: radius 1 takes 28 iterations instead of 21 but solves in 240 ms instead of 755).
+        const std::string name = backend->name();
+        const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
+        radius = options.preconditioner_radius.value_or(gpu ? 1.0 : 2.0);
         // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
         // other bodies get it only if they turn out to need it (see solve_mu).
         preconditioner.reset();
-        if (options.preconditioner_radius > 0 && geo.wake.count() > 0) {
+        if (radius > 0 && geo.wake.count() > 0) {
             make_preconditioner();
         }
         built = true;
@@ -122,8 +129,7 @@ struct Solver::Impl {
     // Solves A mu = S sigma for the given conditions' onset flows (all sharing the current
     // geometry), k = conditions.size() right-hand sides solved together.
     void make_preconditioner() {
-        preconditioner =
-            std::make_unique<detail::Preconditioner>(geo, options.preconditioner_radius);
+        preconditioner = std::make_unique<detail::Preconditioner>(geo, radius);
     }
 
     // Smooth closed bodies converge in a handful of iterations without preconditioning, faster than
@@ -156,7 +162,7 @@ struct Solver::Impl {
             stats = detail::gmres(n, k, apply, rhs.data(), mu.data(), go, precondition);
             return mu;
         }
-        const bool can_precondition = options.preconditioner_radius > 0;
+        const bool can_precondition = radius > 0;
         if (can_precondition) {
             go.max_iterations = std::min(go.max_iterations, kUnaidedIterations);
         }

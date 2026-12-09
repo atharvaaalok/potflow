@@ -42,7 +42,8 @@ struct SolverOptions {
 
     // Preconditioning: incomplete LU of the operator restricted to panels closer than this many
     // panel radii. Larger takes fewer iterations but more memory and set-up time; 0 turns it off.
-    double preconditioner_radius = 2.0;
+    // Unset: 1 on GPUs, whose iterations are cheap, and 2 on CPUs.
+    std::optional<double> preconditioner_radius;
 
     double tolerance = 1e-6;  // relative residual of the linear solve
     int max_iterations = 500;
