@@ -15,10 +15,10 @@ potflow.write_vtp("wing.vtp", solver.mesh, cell_data={"cp": result.cp})
 
 ## What it computes, and what it cannot
 
-potflow solves inviscid, incompressible, irrotational flow around closed surfaces with a low-order
-panel method (Morino's formulation: constant source and doublet triangles, the body's own mesh as
-the panels). Lifting bodies shed semi-infinite wakes from their sharp trailing edges, found
-automatically, with the Kutta condition built in.
+potflow solves inviscid, irrotational flow, incompressible or subsonic, around closed surfaces with
+a low-order panel method (Morino's formulation: constant source and doublet triangles, the body's
+own mesh as the panels). Lifting bodies shed semi-infinite wakes from their sharp trailing edges,
+found automatically, with the Kutta condition built in.
 
 Open surfaces are thin sheets: plates, sails, membranes, a wing modelled as its camber surface.
 They have zero thickness and flow on both sides. Each face has a pressure on each side
@@ -41,6 +41,20 @@ the wake meets the body along the line its plane cuts on it, back to the body's 
 pressure behind the root stays smooth. The join moves mesh vertices onto that line, so it needs
 cells there that are not much thinner across it than along it, as a mesher makes them: slivers
 (a CAD export's, say) can leave a local spike in Cp.
+
+Subsonic compressibility (`mach`, the freestream Mach number, below 1) follows linear theory: the
+flow at Mach M is incompressible flow about the body stretched by 1/beta along the freestream, beta
+= sqrt(1 - M^2) (Goethert's rule, the Prandtl-Glauert transformation in 3D, with zero normal mass
+flux on the body as in PAN AIR), solved by the same operators at the same cost, with pressures from
+the isentropic relation. On ellipsoids it matches the exact linearized solution as closely as
+incompressible flow on the same panels does; a 4%-thick wing's lift slope follows Helmbold's
+equation to within 1% up to Mach 0.7, and a flat plate's circulation follows Goethert's similarity
+rule to 1e-4. Linear theory takes thickness to first order, so compressibility's effect grows less
+on thick bodies: by Mach 0.5 a 12%-thick wing's lift slope rises 2.6% less than Helmbold's. It
+fails where the flow turns supersonic (on a sphere from about Mach 0.6, on a wing from its critical
+Mach number): results report the share of the surface where it does (`supersonic_fraction`), and
+the command line and MCP tools warn above 0.1%. With `wake_direction` set, the body is stretched
+along it for every freestream, so sweeps share one solve, approximately.
 
 [`examples/gallery`](examples/gallery) solves seven cases, from a sphere to an aircraft and a city
 block, draws them with PyVista and Matplotlib, and shows how to open the results in ParaView.
@@ -69,6 +83,7 @@ tilts it toward +z and beta toward +y.
 potflow info wing.stl                                    # size, repairs, holes, sheets, wakes
 potflow solve wing.stl --speed 30 --alpha 4 --area 6 --out wing.vtp
 potflow sweep wing.stl --alpha -4 0 4 8 --area 6         # a lift curve
+potflow solve wing.stl --speed 200 --mach 0.6 --alpha 2 --area 6   # subsonic compressible
 ```
 
 ## AI assistants (MCP)
