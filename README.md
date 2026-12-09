@@ -70,6 +70,17 @@ incidence above one is in ground effect. The flow must be symmetric about every
 plane, the freestream along it and any rotation about its normal; the solver refuses anything else.
 Results cover the faces given, and so do forces: take the half's reference area for a half model.
 
+Constant-strength panels must be small wherever the flow changes, and should grade smoothly. A CAD
+program's STL export is neither: it tessellates each face with as few triangles as the face's
+curvature allows, so flat faces become fans of needles, a fuselage strips its length and a trailing
+edge a few long segments. Solved as exported, the gallery's aircraft lifts at CL 0.26 or -3.3,
+depending on the export's settings, against 0.55 on a mesher's panels, and its cube's pressures are
+off by 1.6 RMS. Remesh such surfaces with a surface mesher (gmsh, as the gallery does). The share of
+the surface in panels longer than a fifth of their body or than 8 times the smallest panel they
+touch is `Stats.oversized_area`; the command line and MCP tools warn above 5%. CAD exports of the
+gallery's shapes measure 11-100%, meshers' meshes of them 0%. An evenly coarse mesh counts too, with
+smaller errors: a wing of aspect ratio 6 with 6 panels across its span lifts 5% high.
+
 [`examples/gallery`](examples/gallery) solves seven cases, from a sphere to an aircraft and a city
 block, draws them with PyVista and Matplotlib, and shows how to open the results in ParaView.
 
@@ -94,7 +105,7 @@ Everything prints JSON. Axes are the mesh's: at zero angles the freestream blows
 tilts it toward +z and beta toward +y.
 
 ```sh
-potflow info wing.stl                                    # size, repairs, holes, sheets, wakes
+potflow info wing.stl                                    # repairs, sheets, wakes, oversized panels
 potflow solve wing.stl --speed 30 --alpha 4 --area 6 --out wing.vtp
 potflow sweep wing.stl --alpha -4 0 4 8 --area 6         # a lift curve
 potflow solve wing.stl --speed 200 --mach 0.6 --alpha 2 --area 6   # subsonic compressible
