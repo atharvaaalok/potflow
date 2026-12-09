@@ -103,7 +103,7 @@ theta = 0.4 by default; panels in no such cluster are summed directly, exactly o
 above. The truncation error is O(theta^(p + 1)) relative to the cluster's influence.
 
 On a NACA 0012 wing of 128,636 panels, against exact integrals for every pair, the lift coefficient
-is within 2.3e-4 (direct sums with point forms from 10 radii: 1.0e-3) and Cp within 7.7e-4 RMS
+is within 2.8e-4 (direct sums with point forms from 10 radii: 1.0e-3) and Cp within 7.4e-4 RMS
 (9.2e-4) away from the tips and trailing edge. Order 5 gains little.
 
 ## Accumulation

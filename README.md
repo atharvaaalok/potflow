@@ -112,8 +112,8 @@ operators agree with the double-precision reference to 2e-5 or better. Solved Cp
 reference by about 2e-4 RMS on a wing, and by up to 6e-3 on the last panel before a sharp trailing
 edge. The far-field approximation (10 panel radii by default) changes sphere Cp by at most 7e-4.
 The treecode costs no accuracy against these: on the wing above at 128,636 panels, against exact
-integrals for every pair, the lift coefficient is within 2.3e-4 with the treecode and 1.0e-3 with
-direct sums, and Cp within 7.7e-4 and 9.2e-4 RMS away from the tips and trailing edge.
+integrals for every pair, the lift coefficient is within 2.8e-4 with the treecode and 1.0e-3 with
+direct sums, and Cp within 7.4e-4 and 9.2e-4 RMS away from the tips and trailing edge.
 `tree_theta=0` turns the treecode off. The kernels, their float forms and the expansions are
 described in [`docs/kernels.md`](docs/kernels.md).
 

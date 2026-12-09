@@ -24,8 +24,10 @@ struct StripRecord {
     float a[3], b[3];
 };
 
-// Panels per k-d tree leaf at most: the smallest clusters the treecode considers.
-constexpr std::size_t kLeafSize = 16;
+// Panels per k-d tree leaf at most: the smallest clusters the treecode considers. Small leaves keep
+// the near lists short (129k-panel wing: 8 instead of 16 makes the operator 7% faster on an M4 Max
+// GPU and 10% on its CPU, as accurate).
+constexpr std::size_t kLeafSize = 8;
 
 // Panels in the order of a k-d tree over their centroids, so that consecutive targets are close
 // together and a batch of them (SIMD lanes, a GPU SIMD-group) tends to be uniformly near or far
