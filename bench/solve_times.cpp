@@ -1,6 +1,7 @@
 // Whole-solve times for reference shapes: the first solve (wake detection, backend setup and the
 // preconditioner included) and a second one in the same direction (the solve alone). Best of 3.
-// Usage: solve_times [auto|cpu|metal|cuda] [max_panels] [preconditioner_radius]
+// Usage: solve_times [auto|cpu|metal|cuda] [max_panels] [preconditioner_radius] [tree_theta]
+// (a radius or theta below 0: the default)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -24,8 +25,11 @@ int main(int argc, char** argv) {
                 : which == "cuda"  ? Backend::Cuda
                                    : Backend::Auto;
     const std::size_t max_panels = argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 400000;
-    if (argc > 3) {
+    if (argc > 3 && std::atof(argv[3]) >= 0) {
         o.preconditioner_radius = std::atof(argv[3]);
+    }
+    if (argc > 4 && std::atof(argv[4]) >= 0) {
+        o.tree_theta = std::atof(argv[4]);
     }
     const double a = 4 * std::numbers::pi / 180;
     const Vec3d wing_v{std::cos(a), 0, std::sin(a)};
