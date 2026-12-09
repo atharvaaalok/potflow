@@ -191,8 +191,32 @@ PF_FN Batch<W> pf_atan2(Batch<W> y, Batch<W> x) {
     return poly_atan2(y, x);
 }
 
+// Whether any lane is set: one test instruction where the target has one (compilers do not find
+// it themselves: GCC reduced 16 lanes one by one, costing more than the kernel's arithmetic).
 template <int W>
 PF_FN bool pf_any(Mask<W> m) {
+#if defined(__AVX512F__)
+    if constexpr (W == 16) {
+        const __m512i x = __builtin_bit_cast(__m512i, m.v);
+        return _mm512_test_epi32_mask(x, x) != 0;
+    }
+#endif
+#if defined(__AVX__)
+    if constexpr (W == 8) {
+        const __m256i x = __builtin_bit_cast(__m256i, m.v);
+        return _mm256_testz_si256(x, x) == 0;
+    }
+#endif
+#if defined(__SSE2__)
+    if constexpr (W == 4) {
+        return _mm_movemask_ps(__builtin_bit_cast(__m128, m.v)) != 0;
+    }
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if constexpr (W == 4) {
+        return vmaxvq_u32(__builtin_bit_cast(uint32x4_t, m.v)) != 0;
+    }
+#endif
     std::int32_t lanes[W];
     std::memcpy(lanes, &m.v, sizeof lanes);
     std::int32_t r = 0;
