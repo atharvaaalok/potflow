@@ -2,6 +2,7 @@
 // identities.
 #include <doctest/doctest.h>
 
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <random>
@@ -280,5 +281,43 @@ TEST_CASE("treecode expansion: Taylor series of 1/|r - h| in the treecode's term
         const pf::V3<double> d = r - h;
         const double exact = 1.0 / std::sqrt(pf::dot(d, d));
         CHECK(std::abs(sum - exact) < 2 * std::pow(s, detail::kTreeOrder + 1) * exact);
+    }
+}
+
+TEST_CASE("treecode expansion: moment shifts and doublet layers") {
+    // Point weights q_j at y_j: moments about c1, shifted to c2, equal the moments about c2.
+    const std::vector<std::array<double, 4>> pts = {
+        {0.3, -0.2, 0.5, 1.5}, {-0.4, 0.1, 0.2, -0.7}, {0.1, 0.6, -0.3, 2.0}};
+    auto moments = [&](pf::V3<double> c) {
+        pf::Moments<double> m{};
+        for (const auto& p : pts) {
+            for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+                const auto& k = detail::kTerms.k[i];
+                m.m[i] += p[3] * std::pow(p[0] - c.x, k[0]) * std::pow(p[1] - c.y, k[1]) *
+                          std::pow(p[2] - c.z, k[2]);
+            }
+        }
+        return m;
+    };
+    const pf::V3<double> c1 = pf::make_v3(0.1, 0.2, -0.1), c2 = pf::make_v3(-0.3, 0.5, 0.4);
+    const pf::Moments<double> shifted = pf::shift_moments(c1 - c2, moments(c1));
+    const pf::Moments<double> direct = moments(c2);
+    for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+        CHECK(shifted.m[i] == doctest::Approx(direct.m[i]).epsilon(1e-12));
+    }
+    // A doublet layer's moments are n . grad_h(h^k) integrated: sum_i n_i k_i b_{k - e_i}.
+    const pf::V3<double> n = pf::make_v3(0.6, 0.0, 0.8);
+    const pf::Moments<double> b = moments(c1);
+    const pf::Moments<double> d = pf::doublet_moments(n, b);
+    for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+        double want = 0;
+        const double nv[3] = {n.x, n.y, n.z};
+        for (std::size_t x = 0; x < 3; ++x) {
+            const int lower = detail::kTerms.minus1[i][x];
+            if (lower < detail::kTreeTerms) {
+                want += nv[x] * detail::kTerms.k[i][x] * b.m[lower];
+            }
+        }
+        CHECK(d.m[i] == doctest::Approx(want).epsilon(1e-12));
     }
 }

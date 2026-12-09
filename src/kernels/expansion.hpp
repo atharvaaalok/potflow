@@ -63,4 +63,139 @@ PF_FN Taylor<T> taylor(V3<T> r, T inv_r) {
     return t;
 }
 
+// A cluster's moments (one vector), for the GPUs' upward pass.
+template <class T>
+struct Moments {
+    T m[kExpansionTerms];
+};
+
+// The moments of a doublet layer of unit strength on a flat panel with unit normal n, from its
+// integrals b_k of h^k: sum_i n_i k_i b_{k - e_i}.
+template <class T>
+PF_FN Moments<T> doublet_moments(V3<T> n, Moments<T> b) {
+    Moments<T> d;
+    d.m[0] = T(0.0f);
+    d.m[1] = n.x * b.m[0];
+    d.m[2] = n.y * b.m[0];
+    d.m[3] = n.z * b.m[0];
+    d.m[4] = T(2.0f) * n.x * b.m[1];
+    d.m[5] = n.x * b.m[2] + n.y * b.m[1];
+    d.m[6] = n.x * b.m[3] + n.z * b.m[1];
+    d.m[7] = T(2.0f) * n.y * b.m[2];
+    d.m[8] = n.y * b.m[3] + n.z * b.m[2];
+    d.m[9] = T(2.0f) * n.z * b.m[3];
+    d.m[10] = T(3.0f) * n.x * b.m[4];
+    d.m[11] = T(2.0f) * n.x * b.m[5] + n.y * b.m[4];
+    d.m[12] = T(2.0f) * n.x * b.m[6] + n.z * b.m[4];
+    d.m[13] = n.x * b.m[7] + T(2.0f) * n.y * b.m[5];
+    d.m[14] = n.x * b.m[8] + n.y * b.m[6] + n.z * b.m[5];
+    d.m[15] = n.x * b.m[9] + T(2.0f) * n.z * b.m[6];
+    d.m[16] = T(3.0f) * n.y * b.m[7];
+    d.m[17] = T(2.0f) * n.y * b.m[8] + n.z * b.m[7];
+    d.m[18] = n.y * b.m[9] + T(2.0f) * n.z * b.m[8];
+    d.m[19] = T(3.0f) * n.z * b.m[9];
+    d.m[20] = T(4.0f) * n.x * b.m[10];
+    d.m[21] = T(3.0f) * n.x * b.m[11] + n.y * b.m[10];
+    d.m[22] = T(3.0f) * n.x * b.m[12] + n.z * b.m[10];
+    d.m[23] = T(2.0f) * n.x * b.m[13] + T(2.0f) * n.y * b.m[11];
+    d.m[24] = T(2.0f) * n.x * b.m[14] + n.y * b.m[12] + n.z * b.m[11];
+    d.m[25] = T(2.0f) * n.x * b.m[15] + T(2.0f) * n.z * b.m[12];
+    d.m[26] = n.x * b.m[16] + T(3.0f) * n.y * b.m[13];
+    d.m[27] = n.x * b.m[17] + T(2.0f) * n.y * b.m[14] + n.z * b.m[13];
+    d.m[28] = n.x * b.m[18] + n.y * b.m[15] + T(2.0f) * n.z * b.m[14];
+    d.m[29] = n.x * b.m[19] + T(3.0f) * n.z * b.m[15];
+    d.m[30] = T(4.0f) * n.y * b.m[16];
+    d.m[31] = T(3.0f) * n.y * b.m[17] + n.z * b.m[16];
+    d.m[32] = T(2.0f) * n.y * b.m[18] + T(2.0f) * n.z * b.m[17];
+    d.m[33] = n.y * b.m[19] + T(3.0f) * n.z * b.m[18];
+    d.m[34] = T(4.0f) * n.z * b.m[19];
+    return d;
+}
+
+// Moments m about a centre shifted to a centre at -d from it (d: the old centre relative to the
+// new): sum_{l <= k} C(k, l) d^(k - l) m_l.
+template <class T>
+PF_FN Moments<T> shift_moments(V3<T> d, Moments<T> m) {
+    const T x2 = d.x * d.x;
+    const T x3 = x2 * d.x;
+    const T x4 = x3 * d.x;
+    const T y2 = d.y * d.y;
+    const T y3 = y2 * d.y;
+    const T y4 = y3 * d.y;
+    const T z2 = d.z * d.z;
+    const T z3 = z2 * d.z;
+    const T z4 = z3 * d.z;
+    Moments<T> r;
+    r.m[0] = m.m[0];
+    r.m[1] = d.x * m.m[0] + m.m[1];
+    r.m[2] = d.y * m.m[0] + m.m[2];
+    r.m[3] = d.z * m.m[0] + m.m[3];
+    r.m[4] = x2 * m.m[0] + T(2.0f) * d.x * m.m[1] + m.m[4];
+    r.m[5] = d.x * d.y * m.m[0] + d.y * m.m[1] + d.x * m.m[2] + m.m[5];
+    r.m[6] = d.x * d.z * m.m[0] + d.z * m.m[1] + d.x * m.m[3] + m.m[6];
+    r.m[7] = y2 * m.m[0] + T(2.0f) * d.y * m.m[2] + m.m[7];
+    r.m[8] = d.y * d.z * m.m[0] + d.z * m.m[2] + d.y * m.m[3] + m.m[8];
+    r.m[9] = z2 * m.m[0] + T(2.0f) * d.z * m.m[3] + m.m[9];
+    r.m[10] = x3 * m.m[0] + T(3.0f) * x2 * m.m[1] + T(3.0f) * d.x * m.m[4] + m.m[10];
+    r.m[11] = x2 * d.y * m.m[0] + T(2.0f) * d.x * d.y * m.m[1] + x2 * m.m[2] + d.y * m.m[4]
+             + T(2.0f) * d.x * m.m[5] + m.m[11];
+    r.m[12] = x2 * d.z * m.m[0] + T(2.0f) * d.x * d.z * m.m[1] + x2 * m.m[3] + d.z * m.m[4]
+             + T(2.0f) * d.x * m.m[6] + m.m[12];
+    r.m[13] = d.x * y2 * m.m[0] + y2 * m.m[1] + T(2.0f) * d.x * d.y * m.m[2]
+             + T(2.0f) * d.y * m.m[5] + d.x * m.m[7] + m.m[13];
+    r.m[14] = d.x * d.y * d.z * m.m[0] + d.y * d.z * m.m[1] + d.x * d.z * m.m[2]
+             + d.x * d.y * m.m[3] + d.z * m.m[5] + d.y * m.m[6] + d.x * m.m[8] + m.m[14];
+    r.m[15] = d.x * z2 * m.m[0] + z2 * m.m[1] + T(2.0f) * d.x * d.z * m.m[3]
+             + T(2.0f) * d.z * m.m[6] + d.x * m.m[9] + m.m[15];
+    r.m[16] = y3 * m.m[0] + T(3.0f) * y2 * m.m[2] + T(3.0f) * d.y * m.m[7] + m.m[16];
+    r.m[17] = y2 * d.z * m.m[0] + T(2.0f) * d.y * d.z * m.m[2] + y2 * m.m[3] + d.z * m.m[7]
+             + T(2.0f) * d.y * m.m[8] + m.m[17];
+    r.m[18] = d.y * z2 * m.m[0] + z2 * m.m[2] + T(2.0f) * d.y * d.z * m.m[3]
+             + T(2.0f) * d.z * m.m[8] + d.y * m.m[9] + m.m[18];
+    r.m[19] = z3 * m.m[0] + T(3.0f) * z2 * m.m[3] + T(3.0f) * d.z * m.m[9] + m.m[19];
+    r.m[20] = x4 * m.m[0] + T(4.0f) * x3 * m.m[1] + T(6.0f) * x2 * m.m[4] + T(4.0f) * d.x * m.m[10]
+             + m.m[20];
+    r.m[21] = x3 * d.y * m.m[0] + T(3.0f) * x2 * d.y * m.m[1] + x3 * m.m[2]
+             + T(3.0f) * d.x * d.y * m.m[4] + T(3.0f) * x2 * m.m[5] + d.y * m.m[10]
+             + T(3.0f) * d.x * m.m[11] + m.m[21];
+    r.m[22] = x3 * d.z * m.m[0] + T(3.0f) * x2 * d.z * m.m[1] + x3 * m.m[3]
+             + T(3.0f) * d.x * d.z * m.m[4] + T(3.0f) * x2 * m.m[6] + d.z * m.m[10]
+             + T(3.0f) * d.x * m.m[12] + m.m[22];
+    r.m[23] = x2 * y2 * m.m[0] + T(2.0f) * d.x * y2 * m.m[1] + T(2.0f) * x2 * d.y * m.m[2]
+             + y2 * m.m[4] + T(4.0f) * d.x * d.y * m.m[5] + x2 * m.m[7] + T(2.0f) * d.y * m.m[11]
+             + T(2.0f) * d.x * m.m[13] + m.m[23];
+    r.m[24] = x2 * d.y * d.z * m.m[0] + T(2.0f) * d.x * d.y * d.z * m.m[1] + x2 * d.z * m.m[2]
+             + x2 * d.y * m.m[3] + d.y * d.z * m.m[4] + T(2.0f) * d.x * d.z * m.m[5]
+             + T(2.0f) * d.x * d.y * m.m[6] + x2 * m.m[8] + d.z * m.m[11] + d.y * m.m[12]
+             + T(2.0f) * d.x * m.m[14] + m.m[24];
+    r.m[25] = x2 * z2 * m.m[0] + T(2.0f) * d.x * z2 * m.m[1] + T(2.0f) * x2 * d.z * m.m[3]
+             + z2 * m.m[4] + T(4.0f) * d.x * d.z * m.m[6] + x2 * m.m[9] + T(2.0f) * d.z * m.m[12]
+             + T(2.0f) * d.x * m.m[15] + m.m[25];
+    r.m[26] = d.x * y3 * m.m[0] + y3 * m.m[1] + T(3.0f) * d.x * y2 * m.m[2] + T(3.0f) * y2 * m.m[5]
+             + T(3.0f) * d.x * d.y * m.m[7] + T(3.0f) * d.y * m.m[13] + d.x * m.m[16] + m.m[26];
+    r.m[27] = d.x * y2 * d.z * m.m[0] + y2 * d.z * m.m[1] + T(2.0f) * d.x * d.y * d.z * m.m[2]
+             + d.x * y2 * m.m[3] + T(2.0f) * d.y * d.z * m.m[5] + y2 * m.m[6] + d.x * d.z * m.m[7]
+             + T(2.0f) * d.x * d.y * m.m[8] + d.z * m.m[13] + T(2.0f) * d.y * m.m[14]
+             + d.x * m.m[17] + m.m[27];
+    r.m[28] = d.x * d.y * z2 * m.m[0] + d.y * z2 * m.m[1] + d.x * z2 * m.m[2]
+             + T(2.0f) * d.x * d.y * d.z * m.m[3] + z2 * m.m[5] + T(2.0f) * d.y * d.z * m.m[6]
+             + T(2.0f) * d.x * d.z * m.m[8] + d.x * d.y * m.m[9] + T(2.0f) * d.z * m.m[14]
+             + d.y * m.m[15] + d.x * m.m[18] + m.m[28];
+    r.m[29] = d.x * z3 * m.m[0] + z3 * m.m[1] + T(3.0f) * d.x * z2 * m.m[3] + T(3.0f) * z2 * m.m[6]
+             + T(3.0f) * d.x * d.z * m.m[9] + T(3.0f) * d.z * m.m[15] + d.x * m.m[19] + m.m[29];
+    r.m[30] = y4 * m.m[0] + T(4.0f) * y3 * m.m[2] + T(6.0f) * y2 * m.m[7] + T(4.0f) * d.y * m.m[16]
+             + m.m[30];
+    r.m[31] = y3 * d.z * m.m[0] + T(3.0f) * y2 * d.z * m.m[2] + y3 * m.m[3]
+             + T(3.0f) * d.y * d.z * m.m[7] + T(3.0f) * y2 * m.m[8] + d.z * m.m[16]
+             + T(3.0f) * d.y * m.m[17] + m.m[31];
+    r.m[32] = y2 * z2 * m.m[0] + T(2.0f) * d.y * z2 * m.m[2] + T(2.0f) * y2 * d.z * m.m[3]
+             + z2 * m.m[7] + T(4.0f) * d.y * d.z * m.m[8] + y2 * m.m[9] + T(2.0f) * d.z * m.m[17]
+             + T(2.0f) * d.y * m.m[18] + m.m[32];
+    r.m[33] = d.y * z3 * m.m[0] + z3 * m.m[2] + T(3.0f) * d.y * z2 * m.m[3] + T(3.0f) * z2 * m.m[8]
+             + T(3.0f) * d.y * d.z * m.m[9] + T(3.0f) * d.z * m.m[18] + d.y * m.m[19] + m.m[33];
+    r.m[34] = z4 * m.m[0] + T(4.0f) * z3 * m.m[3] + T(6.0f) * z2 * m.m[9] + T(4.0f) * d.z * m.m[19]
+             + m.m[34];
+    return r;
+}
+
 }  // namespace pf

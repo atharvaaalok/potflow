@@ -87,6 +87,75 @@ PF_FN Taylor<T> taylor(V3<T> r, T inv_r) {{
     out.append("""    return t;
 }
 
+// A cluster's moments (one vector), for the GPUs' upward pass.
+template <class T>
+struct Moments {
+    T m[kExpansionTerms];
+};
+
+// The moments of a doublet layer of unit strength on a flat panel with unit normal n, from its
+// integrals b_k of h^k: sum_i n_i k_i b_{k - e_i}.
+template <class T>
+PF_FN Moments<T> doublet_moments(V3<T> n, Moments<T> b) {
+    Moments<T> d;""")
+    for i, k in enumerate(ks):
+        parts = []
+        for ax in range(3):
+            if k[ax] > 0:
+                k1 = list(k)
+                k1[ax] -= 1
+                coef = f"T({k[ax]}.0f) * " if k[ax] > 1 else ""
+                parts.append(f"{coef}n.{axes[ax]} * b.m[{index[tuple(k1)]}]")
+        out.append(f"    d.m[{i}] = {' + '.join(parts) if parts else 'T(0.0f)'};")
+    out.append("""    return d;
+}
+
+// Moments m about a centre shifted to a centre at -d from it (d: the old centre relative to the
+// new): sum_{l <= k} C(k, l) d^(k - l) m_l.
+template <class T>
+PF_FN Moments<T> shift_moments(V3<T> d, Moments<T> m) {""")
+    # powers of d needed
+    for ax in range(3):
+        prev = None
+        for e in range(2, p + 1):
+            src = f"d.{axes[ax]}" if e == 2 else f"{axes[ax]}{e - 1}"
+            out.append(f"    const T {axes[ax]}{e} = {src} * d.{axes[ax]};")
+    out.append("    Moments<T> r;")
+
+    def power(ax, e):
+        return "" if e == 0 else (f"d.{axes[ax]}" if e == 1 else f"{axes[ax]}{e}")
+
+    from math import comb
+    for i, k in enumerate(ks):
+        parts = []
+        for l, kl in enumerate(ks):
+            if any(kl[a] > k[a] for a in range(3)):
+                continue
+            b = comb(k[0], kl[0]) * comb(k[1], kl[1]) * comb(k[2], kl[2])
+            factors = [power(a, k[a] - kl[a]) for a in range(3)]
+            factors = [f for f in factors if f]
+            if b != 1:
+                factors.insert(0, f"T({b}.0f)")
+            factors.append(f"m.m[{l}]")
+            parts.append(" * ".join(factors))
+        expr = " + ".join(parts)
+        line = f"    r.m[{i}] = {expr};"
+        # wrap long lines at the + signs
+        if len(line) > 100:
+            pieces = parts
+            lines = [f"    r.m[{i}] = {pieces[0]}"]
+            for piece in pieces[1:]:
+                if len(lines[-1]) + len(piece) + 3 > 99:
+                    lines.append(f"             + {piece}")
+                else:
+                    lines[-1] += f" + {piece}"
+            lines[-1] += ";"
+            out.extend(lines)
+        else:
+            out.append(line)
+    out.append("""    return r;
+}
+
 }  // namespace pf
 """)
     sys.stdout.write("\n".join(out))
