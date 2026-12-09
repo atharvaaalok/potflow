@@ -1,4 +1,5 @@
 add_library(potflow_core STATIC
+    backends/blocks.cpp
     backends/cpu/cpu_backend.cpp
     backends/panel_data.cpp
     backends/treecode.cpp

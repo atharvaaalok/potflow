@@ -41,6 +41,7 @@ struct PanelData {
     std::vector<KdTree::Node> tree;    // node k holds the sorted panels [begin, end); 0 is the root
     std::vector<PanelRecord> panels;   // sorted
     std::vector<float> area;           // |area vector| of each panel, sorted
+    std::vector<float> size;           // centroid-to-farthest-vertex distance, sorted
     std::vector<float> tx, ty, tz;     // collocation points (centroids), sorted, padded to npad
     std::vector<StripRecord> strips;
     std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions
