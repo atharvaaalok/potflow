@@ -177,10 +177,6 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
         const auto& v = mesh.faces[f];
         return cross(pos[v[1]] - pos[v[0]], pos[v[2]] - pos[v[0]]);
     };
-    auto centroid = [&](std::uint32_t f) {
-        const auto& v = mesh.faces[f];
-        return (pos[v[0]] + pos[v[1]] + pos[v[2]]) / 3.0;
-    };
     auto mark = [&](std::uint32_t a, std::uint32_t b) {
         for (std::uint32_t f : inc.of(a)) {
             for (std::uint32_t k = 0; k < 3; ++k) {
@@ -362,12 +358,16 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
                 continue;  // not the end of a run of trailing edges
             }
             const Vec3d pj = pos[J];
+            // A tip has nothing behind it. By vertices, not centroids: a wall's first ring of
+            // cells about a root can be thin enough that every centroid at J lies upstream of it.
             bool downstream = false;
             for (std::uint32_t f : inc.of(J)) {
-                downstream = downstream || (!te_face[f] && dot(centroid(f) - pj, d) > 0);
+                for (std::uint32_t w : mesh.faces[f]) {
+                    downstream = downstream || (!te_face[f] && dot(pos[w] - pj, d) > 0);
+                }
             }
             if (!downstream) {
-                continue;  // a tip: nothing lies behind it
+                continue;
             }
             const Vec3d np = normalized(cross(g.wake.b[s] - g.wake.a[s], d));
             auto side = [&](std::uint32_t v) { return dot(pos[v] - pj, np); };

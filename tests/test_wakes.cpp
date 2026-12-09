@@ -222,3 +222,30 @@ TEST_CASE("wakes join the walls a wing spans between: the walls' Cp stays smooth
         CHECK(std::abs(r.cp[right] - r.cp[left]) < 1e-3);
     }
 }
+
+TEST_CASE("wakes join walls whose first cells about the root are thin") {
+    // Thirty rings on each wall's inner face, the first 0.6% of the way out: every face at the
+    // trailing edge's root vertex has its centroid upstream of it. The join found no wall behind
+    // the root there and left the wake's edge free along the wall: Cp -71 beside it.
+    const TriMesh mesh = wing_between_walls(24, 16, 30);
+    const double a = 4 * std::numbers::pi / 180;
+    Conditions c;
+    c.velocity = {std::cos(a), 0, std::sin(a)};
+    SolverOptions o;
+    o.backend = potflow::Backend::Cpu;
+    Solver solver(mesh, o);
+    const Result r = solver.solve(c);
+    const TriMesh& sm = solver.mesh();
+    double worst = 0;
+    for (std::size_t f = 0; f < sm.num_faces(); ++f) {
+        const auto& v = sm.faces[f];
+        const Vec3d ct = (sm.vertices[v[0]] + sm.vertices[v[1]] + sm.vertices[v[2]]) / 3.0;
+        if (std::abs(ct.y) > 0.999 && ct.x > 1 && ct.x < 3.9 && std::abs(ct.z) < 0.5) {
+            worst = std::min(worst, r.cp[f]);
+        }
+    }
+    CHECK(worst > -0.6);
+    const double cl = r.force.z / (r.dynamic_pressure * 2);
+    CHECK(cl > 0.35);
+    CHECK(cl < 0.45);
+}
