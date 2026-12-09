@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <numbers>
+#include <span>
 
 #include "core/kdtree.hpp"
 #include "core/parallel.hpp"
@@ -26,14 +27,48 @@ int dissection_levels(std::size_t n) {
     return levels;
 }
 
+// Rows of column indices, stored one after another.
+struct Csr {
+    std::vector<std::size_t> offset{0};
+    std::vector<std::uint32_t> col;
+
+    [[nodiscard]] std::size_t rows() const { return offset.size() - 1; }
+    [[nodiscard]] std::span<const std::uint32_t> row(std::size_t i) const {
+        return {col.data() + offset[i], col.data() + offset[i + 1]};
+    }
+};
+
+// The transpose of a pattern of n columns.
+Csr transpose(const Csr& a, std::size_t n) {
+    std::vector<std::atomic<std::uint32_t>> count(n);
+    parallel_for(a.rows(), [&](std::size_t i) {
+        for (std::uint32_t j : a.row(i)) {
+            count[j].fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    Csr t;
+    t.offset.resize(n + 1, 0);
+    for (std::size_t j = 0; j < n; ++j) {
+        t.offset[j + 1] = t.offset[j] + count[j].exchange(0, std::memory_order_relaxed);
+    }
+    t.col.resize(t.offset[n]);
+    parallel_for(a.rows(), [&](std::size_t i) {
+        for (std::uint32_t j : a.row(i)) {
+            t.col[t.offset[j] + count[j].fetch_add(1, std::memory_order_relaxed)] =
+                static_cast<std::uint32_t>(i);
+        }
+    });
+    return t;
+}
+
 // Nested dissection of rows in a spatial order, with a symmetric pattern: each set of rows is cut
 // in half, in that order, and the rows of the first half coupled to the second (the separator) go
 // after both halves, which are then uncoupled, and are cut in turn. ILU(0) loses no couplings: the
 // halves factor and solve independently, then their separator.
 struct Dissection {
-    explicit Dissection(const std::vector<std::vector<std::uint32_t>>& pattern) : rows(pattern) {}
+    Dissection(const Csr& n, const Csr& f) : near(n), far(f) {}
 
-    const std::vector<std::vector<std::uint32_t>>& rows;
+    const Csr &near, &far;  // row i's neighbours: those of near's row i and far's
     std::vector<std::uint32_t> perm;  // new row -> old row
     // Ranges [first, second) of new rows by stage: a range depends only on earlier stages' rows
     // (and, in U, on later stages').
@@ -43,7 +78,7 @@ struct Dissection {
     std::uint32_t sets = 1;
 
     void run(int levels) {
-        const std::size_t n = rows.size();
+        const std::size_t n = near.rows();
         perm.reserve(n);
         owner.assign(n, 0);
         second.assign(n, 0);
@@ -66,9 +101,9 @@ struct Dissection {
         }
         std::vector<std::uint8_t> coupled(half);
         parallel_for(half, [&](std::size_t q) {
-            coupled[q] = std::ranges::any_of(rows[set[q]], [&](std::uint32_t j) {
-                return owner[j] == id && second[j] != 0;
-            });
+            const auto across = [&](std::uint32_t j) { return owner[j] == id && second[j] != 0; };
+            coupled[q] = std::ranges::any_of(near.row(set[q]), across) ||
+                         std::ranges::any_of(far.row(set[q]), across);
         });
         std::vector<std::uint32_t> first, cut;
         const std::vector<std::uint32_t> rest(set.begin() + static_cast<std::ptrdiff_t>(half),
@@ -144,52 +179,52 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
     // with r = 2), and the ILU's work grows with the square of the rows' lengths (328k-panel wing,
     // r = 2: a third the set-up time, as many iterations).
     const auto cap = std::max<std::size_t>(16, static_cast<std::size_t>(64 * radius * radius));
-    std::vector<std::vector<std::uint32_t>> rows(n_);
-    parallel_for(n_, [&](std::size_t i) {
-        const std::uint32_t pi = order_[i];
-        const Vec3d c = b.centroid[pi];
-        std::vector<std::uint32_t>& r = rows[i];
-        tree.for_each_within(c, radius * b.size[pi], [&](std::uint32_t pj) { r.push_back(pj); });
-        if (r.size() > cap) {
-            auto closer = [&](std::uint32_t p, std::uint32_t q) {
-                const Vec3d dp = b.centroid[p] - c, dq = b.centroid[q] - c;
-                return dot(dp, dp) < dot(dq, dq);
-            };
-            std::ranges::nth_element(r, r.begin() + static_cast<std::ptrdiff_t>(cap), closer);
-            r.resize(cap);
-        }
-        for (std::uint32_t& j : r) {
-            j = rank[j];
-        }
-    });
+    Csr near;  // the rows' queries, in chunks of rows, each into its own buffer, then into one
     {
-        std::vector<std::atomic<std::uint32_t>> count(n_);
-        parallel_for(n_, [&](std::size_t i) {
-            for (std::uint32_t j : rows[i]) {
-                count[j].fetch_add(1, std::memory_order_relaxed);
+        constexpr std::size_t kRows = 1024;
+        const std::size_t chunks = (n_ + kRows - 1) / kRows;
+        std::vector<std::vector<std::uint32_t>> found(chunks);
+        near.offset.resize(n_ + 1, 0);
+        parallel_for(chunks, [&](std::size_t c) {
+            std::vector<std::uint32_t> r;
+            for (std::size_t i = c * kRows; i < std::min(n_, (c + 1) * kRows); ++i) {
+                const std::uint32_t pi = order_[i];
+                const Vec3d x = b.centroid[pi];
+                r.clear();
+                tree.for_each_within(x, radius * b.size[pi], [&](std::uint32_t pj) {
+                    r.push_back(pj);
+                });
+                if (r.size() > cap) {
+                    auto closer = [&](std::uint32_t p, std::uint32_t q) {
+                        const Vec3d dp = b.centroid[p] - x, dq = b.centroid[q] - x;
+                        return dot(dp, dp) < dot(dq, dq);
+                    };
+                    std::ranges::nth_element(r, r.begin() + static_cast<std::ptrdiff_t>(cap),
+                                             closer);
+                    r.resize(cap);
+                }
+                for (std::uint32_t pj : r) {
+                    found[c].push_back(rank[pj]);
+                }
+                near.offset[i + 1] = r.size();
             }
         });
-        std::vector<std::size_t> offset(n_ + 1, 0);
-        for (std::size_t j = 0; j < n_; ++j) {
-            offset[j + 1] = offset[j] + count[j].exchange(0, std::memory_order_relaxed);
+        for (std::size_t i = 0; i < n_; ++i) {
+            near.offset[i + 1] += near.offset[i];
         }
-        std::vector<std::uint32_t> transpose(offset[n_]);
-        parallel_for(n_, [&](std::size_t i) {
-            for (std::uint32_t j : rows[i]) {
-                transpose[offset[j] + count[j].fetch_add(1, std::memory_order_relaxed)] =
-                    static_cast<std::uint32_t>(i);
-            }
-        });
-        parallel_for(n_, [&](std::size_t i) {
-            const auto t = transpose.begin();
-            rows[i].insert(rows[i].end(), t + static_cast<std::ptrdiff_t>(offset[i]),
-                           t + static_cast<std::ptrdiff_t>(offset[i + 1]));
+        near.col.resize(near.offset[n_]);
+        parallel_for(chunks, [&](std::size_t c) {
+            std::ranges::copy(found[c], near.col.begin() + static_cast<std::ptrdiff_t>(
+                                                              near.offset[c * kRows]));
+            found[c] = {};
         });
     }
+    const Csr far = transpose(near, n_);
 
-    // Nested dissection, renumbering the rows.
+    // Nested dissection, renumbering the rows: a row's queries and transpose, sorted, without
+    // repeats.
     {
-        Dissection nd(rows);
+        Dissection nd(near, far);
         nd.run(dissection_levels(n_));
         stages_ = std::move(nd.stages);
         std::vector<std::uint32_t> to_new(n_);
@@ -199,23 +234,36 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
             order_[p] = spatial[nd.perm[p]];
             rank[order_[p]] = p;
         }
-        std::vector<std::vector<std::uint32_t>> renumbered(n_);
+        std::vector<std::size_t> bound(n_ + 1, 0);
+        for (std::size_t p = 0; p < n_; ++p) {
+            const std::uint32_t o = nd.perm[p];
+            bound[p + 1] = bound[p] + near.row(o).size() + far.row(o).size();
+        }
+        std::vector<std::uint32_t> merged(bound[n_]);
+        row_.resize(n_ + 1, 0);
         parallel_for(n_, [&](std::size_t p) {
-            std::vector<std::uint32_t>& r = renumbered[p];
-            r = std::move(rows[nd.perm[p]]);
-            for (std::uint32_t& j : r) {
-                j = to_new[j];
+            const std::uint32_t o = nd.perm[p];
+            const auto first = merged.begin() + static_cast<std::ptrdiff_t>(bound[p]);
+            auto last = first;
+            for (std::uint32_t j : near.row(o)) {
+                *last++ = to_new[j];
             }
-            std::ranges::sort(r);
-            r.erase(std::unique(r.begin(), r.end()), r.end());
+            for (std::uint32_t j : far.row(o)) {
+                *last++ = to_new[j];
+            }
+            std::sort(first, last);
+            row_[p + 1] = static_cast<std::size_t>(std::unique(first, last) - first);
         });
-        rows = std::move(renumbered);
+        for (std::size_t p = 0; p < n_; ++p) {
+            row_[p + 1] += row_[p];
+        }
+        col_.resize(row_[n_]);
+        parallel_for(n_, [&](std::size_t p) {
+            const auto first = merged.begin() + static_cast<std::ptrdiff_t>(bound[p]);
+            std::copy(first, first + static_cast<std::ptrdiff_t>(row_[p + 1] - row_[p]),
+                      col_.begin() + static_cast<std::ptrdiff_t>(row_[p]));
+        });
     }
-    row_.resize(n_ + 1, 0);
-    for (std::size_t i = 0; i < n_; ++i) {
-        row_[i + 1] = row_[i] + rows[i].size();
-    }
-    col_.resize(row_[n_]);
     val_.resize(row_[n_]);
     diag_.resize(n_);
 
@@ -229,8 +277,8 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
     parallel_for(n_, [&](std::size_t i) {
         const std::uint32_t pi = order_[i];
         const pf::V3<double> x = v(b.centroid[pi]);
-        std::size_t e = row_[i];
-        for (std::uint32_t j : rows[i]) {
+        for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
+            const std::uint32_t j = col_[e];
             const std::uint32_t pj = order_[j];
             double a =
                 j == i ? -2 * std::numbers::pi
@@ -238,14 +286,11 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.body.cou
             for (const auto& [s, sign] : strips_of[j]) {
                 a += sign * pf::solid_angle_strip(x, v(w.a[s]), v(w.b[s]), v(w.direction));
             }
-            col_[e] = j;
             val_[e] = a;
             if (j == i) {
                 diag_[i] = e;
             }
-            ++e;
         }
-        rows[i] = {};
     });
 
     // ILU(0), row by row (IKJ), the ranges of a stage in parallel.
