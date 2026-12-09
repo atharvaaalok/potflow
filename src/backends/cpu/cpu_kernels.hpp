@@ -4,6 +4,7 @@
 #include <cstddef>
 
 #include "backends/panel_data.hpp"
+#include "backends/treecode.hpp"
 
 namespace potflow::detail::cpu {
 
@@ -16,6 +17,12 @@ struct Kernels {
     void (*apply)(const Data&, const float* s, const float* sw, double* y, int k);
     // b (k x npad, sorted) = S sigma, sigma (k x n, sorted).
     void (*source)(const Data&, const float* sigma, double* b, int k);
+    // The same with the treecode: clusters in each group's far list act through their moments
+    // (vector, node, term; see tree_moments); npad is a multiple of kTreeGroup.
+    void (*apply_tree)(const Data&, const TreeCode&, const float* moments, const float* s,
+                       const float* sw, double* y, int k);
+    void (*source_tree)(const Data&, const TreeCode&, const float* moments, const float* sigma,
+                        double* b, int k);
     // Gradient of the potential (times 4 pi) at m points (xyz interleaved), for one solution.
     void (*velocity)(const Data&, const float* points, std::size_t m, const float* mu,
                      const float* sw, const float* sigma, double* grad);

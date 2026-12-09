@@ -32,6 +32,9 @@ public:
 struct BackendOptions {
     // Panels farther than this many panel radii from a target act as point doublets and sources.
     double far_field_ratio = 10.0;
+    // Above 0, distant clusters of panels act through expansions (a treecode) when they are
+    // smaller than this times their distance; 0 sums every panel (dense).
+    double tree_theta = 0.0;
 };
 
 // Dense double-precision matrices, assembled once: exact and simple, for validation and small

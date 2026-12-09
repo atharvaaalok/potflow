@@ -1,4 +1,5 @@
-// The CPU backend: float SIMD kernels on Morton-sorted panels, threaded over target batches.
+// The CPU backend: float SIMD kernels on k-d-sorted panels, threaded over target batches; dense, or
+// with a treecode for the far field.
 #include <cstdlib>
 #include <string>
 
@@ -36,23 +37,41 @@ class CpuBackend final : public Backend {
 public:
     CpuBackend(const Geometry& g, const BackendOptions& options)
         : k_(cpu::best_kernels()),
-          d_(make_panel_data(g, options.far_field_ratio, static_cast<std::size_t>(k_.width))) {}
+          d_(make_panel_data(g, options.far_field_ratio,
+                             options.tree_theta > 0 ? kTreeGroup
+                                                    : static_cast<std::size_t>(k_.width))) {
+        if (options.tree_theta > 0) {
+            tree_ = std::make_unique<TreeCode>(make_treecode(d_, options.tree_theta));
+        }
+    }
 
-    [[nodiscard]] std::string name() const override { return std::string("cpu-") + k_.isa; }
+    [[nodiscard]] std::string name() const override {
+        return std::string("cpu-") + k_.isa + (tree_ ? "-tree" : "");
+    }
 
     void apply(const double* mu, double* y, int k) override {
         to_sorted(mu, k);
         sw_.resize(static_cast<std::size_t>(k) * d_.strips.size() + 1);
         strip_strengths(d_, s_.data(), k, sw_.data());
         out_.resize(static_cast<std::size_t>(k) * d_.npad);
-        k_.apply(d_, s_.data(), sw_.data(), out_.data(), k);
+        if (tree_) {
+            tree_moments(d_, *tree_, s_.data(), k, true, moments_);
+            k_.apply_tree(d_, *tree_, moments_.data(), s_.data(), sw_.data(), out_.data(), k);
+        } else {
+            k_.apply(d_, s_.data(), sw_.data(), out_.data(), k);
+        }
         from_sorted(y, k);
     }
 
     void source(const double* sigma, double* b, int k) override {
         to_sorted(sigma, k);
         out_.resize(static_cast<std::size_t>(k) * d_.npad);
-        k_.source(d_, s_.data(), out_.data(), k);
+        if (tree_) {
+            tree_moments(d_, *tree_, s_.data(), k, false, moments_);
+            k_.source_tree(d_, *tree_, moments_.data(), s_.data(), out_.data(), k);
+        } else {
+            k_.source(d_, s_.data(), out_.data(), k);
+        }
         from_sorted(b, k);
     }
 
@@ -94,7 +113,8 @@ private:
     }
     const cpu::Kernels& k_;
     PanelData d_;
-    std::vector<float> s_, sw_;
+    std::unique_ptr<TreeCode> tree_;
+    std::vector<float> s_, sw_, moments_;
     std::vector<double> out_;
 };
 

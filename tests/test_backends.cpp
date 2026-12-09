@@ -105,6 +105,19 @@ TEST_CASE("cpu backend matches the reference operators") {
         auto cpu = detail::make_cpu_backend(g, {});
         compare(g, *ref, *cpu, 2e-3);
     }
+    SUBCASE("treecode, exact kernels near") {
+        detail::BackendOptions o;
+        o.far_field_ratio = 1e9;
+        o.tree_theta = 0.4;
+        auto cpu = detail::make_cpu_backend(g, o);
+        CHECK(cpu->name().ends_with("-tree"));
+        compare(g, *ref, *cpu, 3e-4);
+    }
+    SUBCASE("treecode, default far field") {
+        detail::BackendOptions o;
+        o.tree_theta = 0.5;
+        compare(g, *ref, *detail::make_cpu_backend(g, o), 2e-3);
+    }
 }
 
 #if defined(POTFLOW_HAVE_METAL)
