@@ -12,16 +12,33 @@ namespace {
 // Vector kernels, parallel for long vectors. Reductions sum fixed chunks in a fixed order, so
 // results do not depend on the thread count.
 constexpr std::size_t kChunk = 8192;
+// Chunks are swept in blocks small enough that a block of all the Krylov vectors stays in cache
+// between two sweeps over it.
+constexpr std::size_t kBlock = 256;
+
+// Sum of a[i] b[i] over [0, len), in eight interleaved partial sums: a fixed order, unlike a
+// vectorizing compiler's, and no chain of dependent additions.
+double dot_block(const double* a, const double* b, std::size_t len) {
+    double s[8] = {};
+    std::size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        for (std::size_t l = 0; l < 8; ++l) {
+            s[l] += a[i + l] * b[i + l];
+        }
+    }
+    for (; i < len; ++i) {
+        s[0] += a[i] * b[i];
+    }
+    return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+}
+
+std::size_t chunks_of(std::size_t n) { return (n + kChunk - 1) / kChunk; }
 
 double dot(std::size_t n, const double* a, const double* b) {
-    const std::size_t chunks = (n + kChunk - 1) / kChunk;
-    std::vector<double> part(chunks);
-    parallel_for(chunks, [&](std::size_t c) {
-        double s = 0;
-        for (std::size_t i = c * kChunk, e = std::min(n, i + kChunk); i < e; ++i) {
-            s += a[i] * b[i];
-        }
-        part[c] = s;
+    std::vector<double> part(chunks_of(n));
+    parallel_for(part.size(), [&](std::size_t c) {
+        const std::size_t bgn = c * kChunk;
+        part[c] = dot_block(a + bgn, b + bgn, std::min(n, bgn + kChunk) - bgn);
     });
     double s = 0;
     for (double p : part) {
@@ -30,36 +47,65 @@ double dot(std::size_t n, const double* a, const double* b) {
     return s;
 }
 
-// h[i] = <V_i, w> for i < m, then w -= sum_i h[i] V_i (one classical Gram-Schmidt pass).
-void project_out(std::size_t n, std::size_t m, const double* V, double* w, double* h) {
-    const std::size_t chunks = (n + kChunk - 1) / kChunk;
-    std::vector<double> part(chunks * m);
-    parallel_for(chunks, [&](std::size_t c) {
-        const std::size_t b = c * kChunk, e = std::min(n, b + kChunk);
-        for (std::size_t j = 0; j < m; ++j) {
-            const double* v = V + j * n;
-            double s = 0;
-            for (std::size_t i = b; i < e; ++i) {
-                s += v[i] * w[i];
+// Orthogonalizes w against the m vectors V (length n, one after another) by classical
+// Gram-Schmidt twice, as stable as modified Gram-Schmidt and parallel-friendly; h <- the sums of
+// the two passes' coefficients; returns the norm of w. Three sweeps over V, not four: the first
+// pass's update and the second pass's dot products go block by block, in cache.
+double orthogonalize(std::size_t n, std::size_t m, const double* V, double* w, double* h) {
+    const std::size_t chunks = chunks_of(n);
+    std::vector<double> part(chunks * (m + 1)), h1(m, 0.0), h2(m, 0.0);
+    auto sum_parts = [&](std::size_t width, double* out) {
+        for (std::size_t j = 0; j < width; ++j) {
+            out[j] = 0;
+            for (std::size_t c = 0; c < chunks; ++c) {
+                out[j] += part[c * (m + 1) + j];
             }
-            part[c * m + j] = s;
+        }
+    };
+    // Each chunk's partial sums are over its blocks, in order.
+    auto sweep = [&](auto&& block) {
+        parallel_for(chunks, [&](std::size_t c) {
+            double* p = part.data() + c * (m + 1);
+            std::fill_n(p, m + 1, 0.0);
+            for (std::size_t b = c * kChunk, e = std::min(n, b + kChunk); b < e; b += kBlock) {
+                block(b, std::min(e, b + kBlock) - b, p);
+            }
+        });
+    };
+    auto subtract = [&](const double* coef, std::size_t b, std::size_t len) {
+        for (std::size_t j = 0; j < m; ++j) {
+            const double* v = V + j * n + b;
+            const double cj = coef[j];
+            for (std::size_t i = 0; i < len; ++i) {
+                w[b + i] -= cj * v[i];
+            }
+        }
+    };
+    sweep([&](std::size_t b, std::size_t len, double* p) {
+        for (std::size_t j = 0; j < m; ++j) {
+            p[j] += dot_block(V + j * n + b, w + b, len);
         }
     });
-    for (std::size_t j = 0; j < m; ++j) {
-        h[j] = 0;
-        for (std::size_t c = 0; c < chunks; ++c) {
-            h[j] += part[c * m + j];
+    sum_parts(m, h1.data());
+    sweep([&](std::size_t b, std::size_t len, double* p) {
+        subtract(h1.data(), b, len);
+        for (std::size_t j = 0; j < m; ++j) {
+            p[j] += dot_block(V + j * n + b, w + b, len);
         }
+    });
+    sum_parts(m, h2.data());
+    sweep([&](std::size_t b, std::size_t len, double* p) {
+        subtract(h2.data(), b, len);
+        p[m] += dot_block(w + b, w + b, len);
+    });
+    double norm2 = 0;
+    for (std::size_t c = 0; c < chunks; ++c) {
+        norm2 += part[c * (m + 1) + m];
     }
-    parallel_for(chunks, [&](std::size_t c) {
-        const std::size_t b = c * kChunk, e = std::min(n, b + kChunk);
-        for (std::size_t j = 0; j < m; ++j) {
-            const double* v = V + j * n;
-            for (std::size_t i = b; i < e; ++i) {
-                w[i] -= h[j] * v[i];
-            }
-        }
-    });
+    for (std::size_t j = 0; j < m; ++j) {
+        h[j] = h1[j] + h2[j];
+    }
+    return std::sqrt(norm2);
 }
 
 struct System {
@@ -160,15 +206,7 @@ GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double*
                 double* w = s.V.data() + (j + 1) * n;
                 std::copy_n(out.data() + a * n, n, w);
                 double* h = s.H.data() + j * (mm + 1);
-                // Two classical Gram-Schmidt passes: as stable as modified Gram-Schmidt and
-                // parallel-friendly.
-                std::vector<double> h2(j + 1);
-                project_out(n, j + 1, s.V.data(), w, h);
-                project_out(n, j + 1, s.V.data(), w, h2.data());
-                for (std::size_t i = 0; i <= j; ++i) {
-                    h[i] += h2[i];
-                }
-                const double hn = std::sqrt(dot(n, w, w));
+                const double hn = orthogonalize(n, j + 1, s.V.data(), w, h);
                 h[j + 1] = hn;
                 if (hn > 0) {
                     for (std::size_t i = 0; i < n; ++i) {
@@ -215,7 +253,7 @@ GmresStats gmres(std::size_t n, int k, const BlockOperator& apply, const double*
             }
             // x += M^-1 V y.
             std::vector<double> u(n, 0.0);
-            parallel_for((n + kChunk - 1) / kChunk, [&](std::size_t c) {
+            parallel_for(chunks_of(n), [&](std::size_t c) {
                 const std::size_t bgn = c * kChunk, e = std::min(n, bgn + kChunk);
                 for (std::size_t l = 0; l < js; ++l) {
                     const double* v = s.V.data() + l * n;
