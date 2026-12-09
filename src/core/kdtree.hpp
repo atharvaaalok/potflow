@@ -18,8 +18,10 @@ public:
         std::int32_t left = -1, right = -1;  // children; -1 for leaves
     };
 
-    // Splits at the median of the longest side until nodes have at most `leaf_size` points.
-    KdTree(const std::vector<Vec3d>& points, std::size_t leaf_size = 16);
+    // Splits at the median of the longest side until nodes have at most `leaf_size` points. Points
+    // i with apart[i] set (if apart is not empty), unless all are, form the root's right subtree.
+    KdTree(const std::vector<Vec3d>& points, std::size_t leaf_size = 16,
+           const std::vector<bool>& apart = {});
 
     // Calls f(i) for every point i within `radius` of `center`.
     template <class F>
@@ -40,6 +42,7 @@ private:
     const std::vector<Vec3d>& points_;
     std::vector<std::uint32_t> order_;
     std::vector<Node> nodes_;
+    bool root_apart_ = false;  // the root's children are the points apart and the others
 };
 
 template <class F>

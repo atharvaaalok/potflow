@@ -7,6 +7,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "backends/panel_data.hpp"
 #include "backends/treecode.hpp"
@@ -82,43 +83,52 @@ struct Device {
                         err.localizedDescription.UTF8String;
                 return;
             }
-            plain = pipelines(false);
+            plain = pipelines(false, false);
             velocity = pipeline(@"pf_velocity", 1);
             leaf_moments = pipeline(@"pf_leaf_moments", 1);
             shift_moments = pipeline(@"pf_shift_moments", 1);
         }
     }
 
-    Pipelines pipelines(bool sheets) {
+    // The pipelines with Neumann rows compiled in (sheets), or over listed target groups (listed:
+    // the tree kernels only).
+    Pipelines pipelines(bool sheets, bool listed) {
         Pipelines p;
         for (int k = 1; k <= kMaxK; ++k) {
             const auto kk = static_cast<std::uint32_t>(k);
-            p.apply[k] = pipeline(@"pf_apply", kk, sheets);
-            p.source[k] = pipeline(@"pf_source", kk, sheets);
-            p.apply_tree[k] = pipeline(@"pf_apply_tree", kk, sheets);
-            p.source_tree[k] = pipeline(@"pf_source_tree", kk, sheets);
+            if (!listed) {
+                p.apply[k] = pipeline(@"pf_apply", kk, sheets);
+                p.source[k] = pipeline(@"pf_source", kk, sheets);
+            }
+            p.apply_tree[k] = pipeline(@"pf_apply_tree", kk, sheets, listed);
+            p.source_tree[k] = pipeline(@"pf_source_tree", kk, sheets, listed);
         }
         return p;
     }
 
-    // The pipelines with Neumann rows compiled in, built on first use.
-    const Pipelines& sheet_pipelines() {
-        std::call_once(sheets_once_, [this] {
+    // The other pipelines, built on first use.
+    const Pipelines& variant(bool sheets, bool listed) {
+        const int v = int(sheets) + 2 * int(listed) - 1;
+        std::call_once(variants_once_[v], [&] {
             @autoreleasepool {
-                sheets_ = pipelines(true);
+                variants_[v] = pipelines(sheets, listed);
             }
         });
         if (!ok()) {
             throw std::runtime_error("potflow: Metal kernels failed to compile: " + error);
         }
-        return sheets_;
+        return variants_[v];
     }
 
-    id<MTLComputePipelineState> pipeline(NSString* name, std::uint32_t k, bool sheets = false) {
+    id<MTLComputePipelineState> pipeline(NSString* name, std::uint32_t k, bool sheets = false,
+                                         bool listed = false) {
         MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
         [cv setConstantValue:&k type:MTLDataTypeUInt atIndex:0];
         if (sheets) {
             [cv setConstantValue:&sheets type:MTLDataTypeBool atIndex:1];
+        }
+        if (listed) {
+            [cv setConstantValue:&listed type:MTLDataTypeBool atIndex:2];
         }
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:cv error:&err];
@@ -141,8 +151,8 @@ struct Device {
     }
 
 private:
-    std::once_flag sheets_once_;
-    Pipelines sheets_;
+    std::once_flag variants_once_[3];
+    Pipelines variants_[3];
 };
 
 class MetalBackend final : public Backend {
@@ -157,8 +167,7 @@ public:
     static constexpr std::size_t kTreeMinPanels = 5000;
 
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
-        : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)),
-          pipes_(d_.qx.empty() ? dev.plain : dev.sheet_pipelines()) {
+        : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), pipes_(&dev.plain) {
         if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
             tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
             const TreeCode& t = *tree_;
@@ -177,6 +186,9 @@ public:
             level_ = buffer(t.level.data(), t.level.size() * sizeof(std::uint32_t));
             params_.nodes = static_cast<std::uint32_t>(t.nodes);
             tree_splits_ = kTreeSplits;
+        }
+        if (!d_.qx.empty()) {
+            list_neumann_groups();
         }
         // Small problems split each target's panel sum over several thread groups, so that the
         // GPU has enough threads in flight.
@@ -233,14 +245,15 @@ public:
                 ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
                                  sizeof(float));
                 ensure_moments(kk);
-                run_tree(pipes_.apply_tree[kk], kk, true,
+                run_tree(pipes_->apply_tree[kk], neumann_ ? neumann_->apply_tree[kk] : nil, kk,
+                         true,
                          {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
                           far_, near_offset_, near_, moments_});
                 scatter(kk, y + off, tree_splits_);
                 continue;
             }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-            run(pipes_.apply[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
+            run(pipes_->apply[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
             scatter(kk, y + off, splits_);
         }
     }
@@ -255,14 +268,15 @@ public:
                 ensure(out_, tree_splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 *
                                  sizeof(float));
                 ensure_moments(kk);
-                run_tree(pipes_.source_tree[kk], kk, false,
+                run_tree(pipes_->source_tree[kk], neumann_ ? neumann_->source_tree[kk] : nil, kk,
+                         false,
                          {panels_, tx_, ty_, tz_, s_, area_, nil, out_, nil, centre_, far_offset_,
                           far_, near_offset_, near_, moments_});
                 scatter(kk, b + off, tree_splits_);
                 continue;
             }
             ensure(out_, splits_ * static_cast<std::size_t>(kk) * d_.npad * 2 * sizeof(float));
-            run(pipes_.source[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
+            run(pipes_->source[kk], d_.npad, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
             scatter(kk, b + off, splits_);
         }
     }
@@ -355,13 +369,14 @@ private:
 
     // Encodes in one command buffer the treecode's upward pass for the k strength vectors in s_
     // (the leaves' moments, then the other nodes a level at a time from the deepest) and then the
-    // tree kernel ps over all targets, with the buffers at their indices in the list; and waits.
+    // tree kernel ps over all targets, or, with neumann_ps, ps over the plain groups and neumann_ps
+    // over the others, with the buffers at their indices in the list; and waits.
     // The moments buffer must be large enough already (ensure_moments): the list holds it.
     void ensure_moments(int k) {
         ensure(moments_, static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms * sizeof(float));
     }
-    void run_tree(id<MTLComputePipelineState> ps, int k, bool doublet,
-                  std::initializer_list<id<MTLBuffer>> buffers) {
+    void run_tree(id<MTLComputePipelineState> ps, id<MTLComputePipelineState> neumann_ps, int k,
+                  bool doublet, std::initializer_list<id<MTLBuffer>> buffers) {
         const TreeCode& t = *tree_;
         struct MomentParams {
             std::uint32_t count, n, nodes, k, doublet;
@@ -370,7 +385,8 @@ private:
              static_cast<std::uint32_t>(doublet)};
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];  // serial dispatches
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             [enc setComputePipelineState:dev_.leaf_moments];
             NSUInteger index = 0;
             for (id<MTLBuffer> b : {leaves_, leaf_range_, basis_, panels_, area_, s_, moments_}) {
@@ -379,6 +395,7 @@ private:
             [enc setBytes:&mp length:sizeof(mp) atIndex:7];
             [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             [enc setComputePipelineState:dev_.shift_moments];
             index = 0;
             for (id<MTLBuffer> b : {level_, left_, right_, centre_, moments_}) {
@@ -390,6 +407,7 @@ private:
                 [enc setBytes:&mp length:sizeof(mp) atIndex:5];
                 [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             [enc setComputePipelineState:ps];
             index = 0;
@@ -401,8 +419,20 @@ private:
             }
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
             bind_targets(enc);
-            [enc dispatchThreads:MTLSizeMake(d_.npad, tree_splits_, 1)
-                threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+            if (neumann_ps == nil) {
+                [enc dispatchThreads:MTLSizeMake(d_.npad, tree_splits_, 1)
+                    threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+            } else {
+                const auto listed = [&](id<MTLComputePipelineState> p, id<MTLBuffer> list,
+                                        std::size_t groups) {
+                    [enc setComputePipelineState:p];
+                    [enc setBuffer:list offset:0 atIndex:18];
+                    [enc dispatchThreads:MTLSizeMake(groups * kTreeGroup, tree_splits_, 1)
+                        threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+                };
+                listed(neumann_ps, neumann_groups_, neumann_count_);
+                listed(ps, plain_groups_, plain_count_);
+            }
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -411,6 +441,33 @@ private:
                                          cb.error.localizedDescription.UTF8String);
             }
         }
+    }
+
+    // Neumann rows' kernels cost every target registers and, where a SIMD group holds both kinds of
+    // row, both paths. With the treecode, the target groups with Neumann rows (few: they have a
+    // subtree of their own) take them and the others the plain kernels, each over a list of groups,
+    // concurrently (M4 Max, 129k-panel wing with 1.9% of its rows Neumann: operators 2% slower
+    // than with none, where all targets taking them are 8-11% slower). Without the treecode, or
+    // with Neumann rows in every group, all targets take them.
+    void list_neumann_groups() {
+        std::vector<std::uint32_t> plain, neumann;
+        for (std::size_t g = 0; tree_ != nullptr && g * kTreeGroup < d_.n; ++g) {
+            bool any = false;
+            for (std::size_t s = g * kTreeGroup; s < std::min(d_.n, (g + 1) * kTreeGroup); ++s) {
+                any = any || d_.qx[s] != 0.0f || d_.qy[s] != 0.0f || d_.qz[s] != 0.0f;
+            }
+            (any ? neumann : plain).push_back(static_cast<std::uint32_t>(g));
+        }
+        if (plain.empty()) {
+            pipes_ = &dev_.variant(true, false);
+            return;
+        }
+        pipes_ = &dev_.variant(false, true);
+        neumann_ = &dev_.variant(true, true);
+        plain_groups_ = buffer(plain.data(), plain.size() * sizeof(std::uint32_t));
+        neumann_groups_ = buffer(neumann.data(), neumann.size() * sizeof(std::uint32_t));
+        plain_count_ = plain.size();
+        neumann_count_ = neumann.size();
     }
 
     // y (k x n, original order) <- the sums over splits of the float-float results
@@ -433,7 +490,10 @@ private:
 
     Device& dev_;
     PanelData d_;
-    const Pipelines& pipes_;
+    const Pipelines* pipes_;              // all targets', or with neumann_ the plain groups'
+    const Pipelines* neumann_ = nullptr;  // the target groups with Neumann rows
+    id<MTLBuffer> plain_groups_ = nil, neumann_groups_ = nil;
+    std::size_t plain_count_ = 0, neumann_count_ = 0;
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
     id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, q_ = nil, strips_ = nil;

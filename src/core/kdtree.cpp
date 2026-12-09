@@ -7,19 +7,34 @@
 
 namespace potflow::detail {
 
-KdTree::KdTree(const std::vector<Vec3d>& points, std::size_t leaf_size) : points_(points) {
+KdTree::KdTree(const std::vector<Vec3d>& points, std::size_t leaf_size,
+               const std::vector<bool>& apart)
+    : points_(points) {
     order_.resize(points.size());
     std::iota(order_.begin(), order_.end(), 0u);
     if (points.empty()) {
         return;
     }
     leaf_size = std::max<std::size_t>(1, leaf_size);
-    nodes_.reserve(2 * points.size() / leaf_size + 1);
+    nodes_.reserve(2 * points.size() / leaf_size + 3);
     // The tree's shape depends only on the number of points: lay it out (in pre-order), then
     // split its nodes a level at a time, each level's in parallel. A node's points are in its
     // range once its parent is split.
     std::vector<std::vector<std::int32_t>> levels;
-    shape(0, static_cast<std::uint32_t>(points.size()), leaf_size, 0, levels);
+    const auto n = static_cast<std::uint32_t>(points.size());
+    const auto rest = static_cast<std::uint32_t>(
+        std::stable_partition(order_.begin(), order_.end(),
+                              [&](std::uint32_t i) { return apart.empty() || !apart[i]; }) -
+        order_.begin());
+    if (rest > 0 && rest < n) {
+        root_apart_ = true;
+        nodes_.push_back(Node{{}, {}, 0, n});
+        levels.push_back({0});
+        nodes_[0].left = shape(0, rest, leaf_size, 1, levels);
+        nodes_[0].right = shape(rest, n, leaf_size, 1, levels);
+    } else {
+        shape(0, n, leaf_size, 0, levels);
+    }
     for (const std::vector<std::int32_t>& level : levels) {
         parallel_for(level.size(), [&](std::size_t i) {
             split(nodes_[static_cast<std::size_t>(level[i])]);
@@ -52,7 +67,7 @@ void KdTree::split(Node& nd) {
         nd.lo = {std::min(nd.lo.x, q.x), std::min(nd.lo.y, q.y), std::min(nd.lo.z, q.z)};
         nd.hi = {std::max(nd.hi.x, q.x), std::max(nd.hi.y, q.y), std::max(nd.hi.z, q.z)};
     }
-    if (nd.left < 0) {
+    if (nd.left < 0 || (root_apart_ && &nd == nodes_.data())) {
         return;
     }
     // At the median of the longest side.

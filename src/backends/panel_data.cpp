@@ -25,7 +25,16 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     d.n = b.count();
     d.npad = (d.n + width - 1) / width * width;
     {
-        const KdTree kd(b.centroid, kLeafSize);
+        // Neumann rows in a subtree of their own: kernels taking targets in groups (SIMD lanes, GPU
+        // SIMD groups) then rarely see both kinds in one group.
+        std::vector<bool> neumann;
+        if (g.neumann_rows > 0) {
+            neumann.resize(d.n);
+            for (std::size_t i = 0; i < d.n; ++i) {
+                neumann[i] = g.is_neumann(i);
+            }
+        }
+        const KdTree kd(b.centroid, kLeafSize, neumann);
         d.order = kd.order();
         d.tree = kd.nodes();
     }
