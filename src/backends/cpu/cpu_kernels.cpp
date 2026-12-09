@@ -42,6 +42,63 @@ IB lane_index(std::size_t i0) {
     return idx;
 }
 
+// The exact kernels for one source panel and a batch of targets. Needed only when some lane is in
+// the panel's near field, so kept out of line: the far-field loop keeps its registers.
+[[gnu::noinline]] B near_doublet(const V& t, const PanelRecord& p, std::size_t i0, std::size_t j) {
+    const B om =
+        pf::solid_angle(t, broadcast(p.v0), broadcast(p.v1), broadcast(p.v2), broadcast(p.area));
+    return pf::pf_select(lane_index(i0) == IB(static_cast<std::int32_t>(j)),
+                         B(-2.0f * std::numbers::pi_v<float>), om);
+}
+
+[[gnu::noinline]] B near_source(const V& t, const PanelRecord& p, float inv_a) {
+    const V normal = pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a), B(p.area[2] * inv_a));
+    return pf::source_doublet(t, broadcast(p.v0), broadcast(p.v1), broadcast(p.v2), normal,
+                              broadcast(p.area))
+        .source;
+}
+
+// Sums over the source panels of a kernel times K strengths for one batch of targets, added into
+// acc. far(j, k) sets k to the point form for panel j and returns false, or returns true when some
+// lane is in the panel's near field; such panels are listed and, after each tile, take the exact
+// kernel near(j) for all lanes. Keeping the exact kernels out of the far-field loop leaves it its
+// registers.
+template <int K, class Far, class Near>
+void panel_sums(const Data& d, const float* s, double (&acc)[K][W], Far&& far, Near&& near) {
+    const std::size_t n = d.n;
+    B part[K];
+    std::uint32_t listed[kTile];
+    for (std::size_t j0 = 0; j0 < n; j0 += kTile) {
+        for (int c = 0; c < K; ++c) {
+            part[c] = B(0.0f);
+        }
+        std::size_t m = 0;
+        const std::size_t j1 = std::min(n, j0 + kTile);
+        for (std::size_t j = j0; j < j1; ++j) {
+            B k;
+            if (far(j, k)) {
+                listed[m++] = static_cast<std::uint32_t>(j);
+                continue;
+            }
+            for (int c = 0; c < K; ++c) {
+                part[c] = part[c] + k * B(s[static_cast<std::size_t>(c) * n + j]);
+            }
+        }
+        for (std::size_t q = 0; q < m; ++q) {
+            const std::size_t j = listed[q];
+            const B k = near(j);
+            for (int c = 0; c < K; ++c) {
+                part[c] = part[c] + k * B(s[static_cast<std::size_t>(c) * n + j]);
+            }
+        }
+        for (int c = 0; c < K; ++c) {
+            for (int l = 0; l < W; ++l) {
+                acc[c][l] += part[c][l];
+            }
+        }
+    }
+}
+
 // Splits the target batches over threads in chunks of a few batches.
 template <class F>
 void for_batches(std::size_t npad, F&& f) {
@@ -57,42 +114,25 @@ void for_batches(std::size_t npad, F&& f) {
 
 template <int K>
 void apply_k(const Data& d, const float* s, const float* sw, double* y) {
-    const std::size_t n = d.n, ns = d.strips.size();
-    const B minus_two_pi(-2.0f * std::numbers::pi_v<float>);
+    const std::size_t ns = d.strips.size();
     for_batches(d.npad, [&](std::size_t i0) {
         const V t = targets(d, i0);
-        const IB idx = lane_index(i0);
         double acc[K][W] = {};
-        B part[K];
-        for (std::size_t j0 = 0; j0 < n; j0 += kTile) {
-            for (int c = 0; c < K; ++c) {
-                part[c] = B(0.0f);
-            }
-            const std::size_t j1 = std::min(n, j0 + kTile);
-            for (std::size_t j = j0; j < j1; ++j) {
+        panel_sums<K>(
+            d, s, acc,
+            [&](std::size_t j, B& k) {
                 const PanelRecord& p = d.panels[j];
-                const V area = broadcast(p.area);
                 const V r = t - broadcast(p.c);
                 const B r2 = pf::dot(r, r);
-                B om;
                 if (pf::pf_any(r2 <= B(p.far2))) {
-                    om =
-                        pf::solid_angle(t, broadcast(p.v0), broadcast(p.v1), broadcast(p.v2), area);
-                    om = pf::pf_select(idx == IB(static_cast<std::int32_t>(j)), minus_two_pi, om);
-                } else {
-                    const B inv = pf::pf_rsqrt(r2);
-                    om = pf::dot(area, r) * (inv * inv * inv);
+                    return true;
                 }
-                for (int c = 0; c < K; ++c) {
-                    part[c] = part[c] + om * B(s[static_cast<std::size_t>(c) * n + j]);
-                }
-            }
-            for (int c = 0; c < K; ++c) {
-                for (int l = 0; l < W; ++l) {
-                    acc[c][l] += part[c][l];
-                }
-            }
-        }
+                const B inv = pf::pf_rsqrt(r2);  // point dipole
+                k = pf::dot(broadcast(p.area), r) * (inv * inv * inv);
+                return false;
+            },
+            [&](std::size_t j) { return near_doublet(t, d.panels[j], i0, j); });
+        B part[K];
         if (ns > 0) {
             const V e = broadcast(d.dir);
             for (int c = 0; c < K; ++c) {
@@ -122,42 +162,22 @@ void apply_k(const Data& d, const float* s, const float* sw, double* y) {
 
 template <int K>
 void source_k(const Data& d, const float* sigma, double* out) {
-    const std::size_t n = d.n;
     for_batches(d.npad, [&](std::size_t i0) {
         const V t = targets(d, i0);
         double acc[K][W] = {};
-        B part[K];
-        for (std::size_t j0 = 0; j0 < n; j0 += kTile) {
-            for (int c = 0; c < K; ++c) {
-                part[c] = B(0.0f);
-            }
-            for (std::size_t j = j0, j1 = std::min(n, j0 + kTile); j < j1; ++j) {
+        panel_sums<K>(
+            d, sigma, acc,
+            [&](std::size_t j, B& k) {
                 const PanelRecord& p = d.panels[j];
-                const float a = std::sqrt(p.area[0] * p.area[0] + p.area[1] * p.area[1] +
-                                          p.area[2] * p.area[2]);
                 const V r = t - broadcast(p.c);
                 const B r2 = pf::dot(r, r);
-                B h;
                 if (pf::pf_any(r2 <= B(p.far2))) {
-                    const float inv_a = 1.0f / a;
-                    const V normal = pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a),
-                                                 B(p.area[2] * inv_a));
-                    h = pf::source_doublet(t, broadcast(p.v0), broadcast(p.v1), broadcast(p.v2),
-                                           normal, broadcast(p.area))
-                            .source;
-                } else {
-                    h = B(a) * pf::pf_rsqrt(r2);
+                    return true;
                 }
-                for (int c = 0; c < K; ++c) {
-                    part[c] = part[c] + h * B(sigma[static_cast<std::size_t>(c) * n + j]);
-                }
-            }
-            for (int c = 0; c < K; ++c) {
-                for (int l = 0; l < W; ++l) {
-                    acc[c][l] += part[c][l];
-                }
-            }
-        }
+                k = B(d.area[j]) * pf::pf_rsqrt(r2);  // point source
+                return false;
+            },
+            [&](std::size_t j) { return near_source(t, d.panels[j], 1.0f / d.area[j]); });
         for (int c = 0; c < K; ++c) {
             for (int l = 0; l < W; ++l) {
                 out[static_cast<std::size_t>(c) * d.npad + i0 + static_cast<std::size_t>(l)] =

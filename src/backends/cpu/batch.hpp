@@ -78,7 +78,8 @@ struct Batch {
     typedef typename VectorTypes<W>::f vec;
     vec v;
     Batch() = default;
-    PF_FN Batch(float s) : v(vec{} + s) {}
+    // s - 0 is s for every float (0 + s is not, for s = -0), so this folds to a broadcast.
+    PF_FN Batch(float s) : v(s - vec{}) {}
     PF_FN explicit Batch(vec x) : v(x) {}
     PF_FN explicit Batch(IBatch<W> i) : v(__builtin_convertvector(i.v, vec)) {}
 

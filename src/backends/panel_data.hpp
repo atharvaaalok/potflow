@@ -32,6 +32,7 @@ struct PanelData {
     std::vector<std::uint32_t> order;  // sorted position -> original panel
     std::vector<std::uint32_t> rank;   // original panel -> sorted position
     std::vector<PanelRecord> panels;   // sorted
+    std::vector<float> area;           // |area vector| of each panel, sorted
     std::vector<float> tx, ty, tz;     // collocation points (centroids), sorted, padded to npad
     std::vector<StripRecord> strips;
     std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions

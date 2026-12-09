@@ -59,6 +59,7 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
         d.rank[d.order[s]] = s;
     }
     d.panels.resize(d.n);
+    d.area.resize(d.n);
     d.tx.resize(d.npad);
     d.ty.resize(d.npad);
     d.tz.resize(d.npad);
@@ -77,6 +78,7 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
         put(p.v1, b.v1[i]);
         put(p.v2, b.v2[i]);
         put(p.area, b.area[i]);
+        d.area[s] = static_cast<float>(norm(b.area[i]));
         put(p.c, b.centroid[i]);
         const double r = far_field_ratio * b.size[i];
         p.far2 = static_cast<float>(r * r);
