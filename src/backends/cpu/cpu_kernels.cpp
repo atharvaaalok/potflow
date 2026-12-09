@@ -6,7 +6,6 @@
 // source panel when every lane is far from it, and the exact kernels otherwise.
 #include <cmath>
 #include <numbers>
-#include <utility>
 
 #include "backends/cpu/batch.hpp"
 #include "backends/cpu/cpu_kernels.hpp"
@@ -142,57 +141,6 @@ void add_panels(Sums<K>& sums, const float* s, std::size_t n, std::size_t b, std
     }
 }
 
-// The first axis from `from` on whose lower term idx[axis] exists, or 3.
-constexpr std::size_t next_axis(const std::array<int, 3>& idx, std::size_t from) {
-    for (std::size_t x = from; x < 3; ++x) {
-        if (idx[x] < kTreeTerms) {
-            return x;
-        }
-    }
-    return 3;
-}
-
-// The recurrence's first sum (D = 1: r_x a_{k - e_x}) or second (D = 2: a_{k - 2 e_x}) for term I,
-// over the axes from X on, X being one whose lower term exists.
-template <std::size_t I, int D, std::size_t X>
-B lower_sum(const B* a, const V& r) {
-    constexpr auto idx = D == 1 ? kTerms.minus1[I] : kTerms.minus2[I];
-    constexpr auto j = static_cast<std::size_t>(idx[X]);
-    B v;
-    if constexpr (D == 2) {
-        v = a[j];
-    } else if constexpr (X == 0) {
-        v = r.x * a[j];
-    } else if constexpr (X == 1) {
-        v = r.y * a[j];
-    } else {
-        v = r.z * a[j];
-    }
-    constexpr std::size_t next = next_axis(idx, X + 1);
-    if constexpr (next < 3) {
-        v = v + lower_sum<I, D, next>(a, r);
-    }
-    return v;
-}
-
-// The Taylor coefficients a_k(r) of 1/|r - h| for the expansion's terms (see treecode.hpp), from
-// a_0 = 1/|r|: a_k = (c1 sum_i r_i a_{k - e_i} - c2 sum_i a_{k - 2 e_i}) / |r|^2, unrolled at
-// compile time so that the coefficients stay in registers.
-template <std::size_t I>
-B taylor_term(const B* a, const V& r, B inv_r2) {
-    B v = B(kTerms.c1[I]) * lower_sum<I, 1, next_axis(kTerms.minus1[I], 0)>(a, r);
-    constexpr std::size_t x2 = next_axis(kTerms.minus2[I], 0);
-    if constexpr (x2 < 3) {
-        v = v - B(kTerms.c2[I]) * lower_sum<I, 2, x2>(a, r);
-    }
-    return v * inv_r2;
-}
-
-template <std::size_t... I>
-void taylor(B* a, const V& r, B inv_r2, std::index_sequence<I...>) {
-    ((a[I + 1] = taylor_term<I + 1>(a, r, inv_r2)), ...);
-}
-
 // Adds the expansions of the clusters far[f0, f1) with moments (vector, node, term).
 template <int K>
 void add_clusters(Sums<K>& sums, const TreeCode& tc, const float* moments, std::uint32_t f0,
@@ -200,14 +148,12 @@ void add_clusters(Sums<K>& sums, const TreeCode& tc, const float* moments, std::
     for (std::uint32_t f = f0; f < f1; ++f) {
         const std::size_t a = tc.far[f];
         const V r = t - broadcast(&tc.center[4 * a]);
-        B ak[kTreeTerms];
-        ak[0] = pf::pf_rsqrt(pf::dot(r, r));
-        taylor(ak, r, ak[0] * ak[0], std::make_index_sequence<kTreeTerms - 1>{});
+        const pf::Taylor<B> ak = pf::taylor(r, pf::pf_rsqrt(pf::dot(r, r)));
         for (int c = 0; c < K; ++c) {
             const float* mc = moments + (static_cast<std::size_t>(c) * tc.nodes + a) * kTreeTerms;
-            B v = ak[0] * B(mc[0]);
+            B v = ak.a[0] * B(mc[0]);
             for (std::size_t i = 1; i < kTreeTerms; ++i) {
-                v = v + ak[i] * B(mc[i]);
+                v = v + ak.a[i] * B(mc[i]);
             }
             sums.part[c] = sums.part[c] + v;
         }

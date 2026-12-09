@@ -46,6 +46,7 @@ if(POTFLOW_METAL)
     set(metal_inputs
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/prelude.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/vec.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/expansion.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/fastmath.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/panel.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/kernels.metal)

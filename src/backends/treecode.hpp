@@ -26,10 +26,12 @@
 #include <vector>
 
 #include "backends/panel_data.hpp"
+#include "kernels/expansion.hpp"
 
 namespace potflow::detail {
 
-constexpr int kTreeOrder = 4;  // expansion order p
+// The expansion order p: set by the kernels' generated code (tools/gen_expansion.py).
+constexpr int kTreeOrder = pf::kExpansionOrder;
 constexpr int kTreeTerms = (kTreeOrder + 1) * (kTreeOrder + 2) * (kTreeOrder + 3) / 6;
 constexpr std::size_t kTreeGroup = 32;  // targets per group (a GPU warp or SIMD-group)
 
@@ -76,6 +78,7 @@ constexpr TreeTerms make_tree_terms() {
     return t;
 }
 inline constexpr TreeTerms kTerms = make_tree_terms();
+static_assert(kTreeTerms == pf::kExpansionTerms);
 
 struct TreeCode {
     std::size_t nodes = 0;

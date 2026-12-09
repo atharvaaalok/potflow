@@ -7,6 +7,7 @@
 #include <random>
 #include <vector>
 
+#include "backends/treecode.hpp"
 #include "kernels/panel.hpp"
 #include "potflow/shapes.hpp"
 
@@ -260,4 +261,24 @@ TEST_CASE("solid angle stays accurate in float near a sliver's long edge") {
         worst = std::max(worst, std::abs(got - exact));
     }
     CHECK(worst < 2e-5);
+}
+
+using namespace potflow;
+
+TEST_CASE("treecode expansion: Taylor series of 1/|r - h| in the treecode's term order") {
+    // sum_k a_k(r) h^k against 1/|r - h|: the error is O((|h| / |r|)^(p + 1)).
+    const pf::V3<double> r = pf::make_v3(0.9, -1.3, 2.1);
+    const double rn = std::sqrt(pf::dot(r, r));
+    const pf::Taylor<double> t = pf::taylor(r, 1.0 / rn);
+    for (const double s : {0.05, 0.1, 0.2}) {
+        const pf::V3<double> h = pf::make_v3(0.6 * s * rn, 0.48 * s * rn, -0.64 * s * rn);
+        double sum = 0;
+        for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+            const auto& k = detail::kTerms.k[i];
+            sum += t.a[i] * std::pow(h.x, k[0]) * std::pow(h.y, k[1]) * std::pow(h.z, k[2]);
+        }
+        const pf::V3<double> d = r - h;
+        const double exact = 1.0 / std::sqrt(pf::dot(d, d));
+        CHECK(std::abs(sum - exact) < 2 * std::pow(s, detail::kTreeOrder + 1) * exact);
+    }
 }
