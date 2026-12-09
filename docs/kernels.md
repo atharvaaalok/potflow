@@ -111,17 +111,20 @@ all backends (`tools/gen_expansion.py`, which writes `src/kernels/expansion.hpp`
 Order p = 4 (35 terms). Targets are taken in groups of 32 consecutive panels in the tree's order (a
 GPU warp or SIMD-group), sharing one list of clusters: a cluster of radius rho acts on a group of
 radius R by its expansion when rho <= theta (d - R), d the distance between their centres, with
-theta = 0.4 by default; panels in no such cluster are summed directly, exactly or as points as
-above. The truncation error is O(theta^(p + 1)) relative to the cluster's influence.
+theta = 0.4 by default, or when that holds for the ball about each of the tree's leaves' targets
+in the group (a group that straddles two distant subtrees, such as the last plain rows and the
+first Neumann rows, would otherwise sum most of the mesh directly); panels in no such cluster are
+summed directly, exactly or as points as above. The truncation error is O(theta^(p + 1)) relative
+to the cluster's influence.
 
-On a NACA 0012 wing of 128,636 panels, against exact integrals for every pair, the lift coefficient
-is within 2.8e-4 (direct sums with point forms from 10 radii: 1.0e-3) and Cp within 7.4e-4 RMS
-(9.2e-4) away from the tips and trailing edge. Fine meshes of thin wings feel it more: on a NACA
-0004 wing of 16,600 panels the circulation is 0.33% below the double reference's at theta 0.4,
-0.14% at 0.3, and 0.09% with direct sums. Order 5 (56 terms) cuts the treecode's error about
+On a NACA 0012 wing of 128,636 panels at 4 degrees, against exact integrals for every pair (M4 Max
+GPU), the lift coefficient is within 1.5e-4 (direct sums with point forms from 10 radii: 9.2e-4)
+and Cp within 1.6e-3 RMS (1.7e-3) away from the tips and trailing edge. Fine meshes of thin wings
+feel it more: on a NACA 0004 wing of 16,600 panels the circulation is 0.42% below the double
+reference's at theta 0.4, 0.20% at 0.3, and within 0.12% with direct sums. Order 5 (56 terms) cuts the treecode's error about
 threefold for 39% more time per operator on CPUs and 22% on Apple GPUs; order 4 stays the default.
 
-## Thin sheets
+## Neumann rows: thin sheets and trailing edges
 
 A thin sheet's panel has flow on both sides, so its condition is zero normal velocity at its
 centroid (Neumann) rather than zero potential inside (Dirichlet). Its row takes the derivative of
@@ -141,8 +144,24 @@ the same generator). Each approximation loses an order by the derivative, and th
 20,480-panel flat plate, point forms from 10 radii cost 0.22% of the lift slope and the treecode at
 theta 0.4 0.54%. Sheets' targets therefore take exact kernels out to twice the far-field radius and
 clusters 0.6 times as small (`kSheetFar2`, `kSheetTheta` in `src/backends/panel_data.hpp`): 0.02%
-and 0.05%. Closed bodies' rows are unchanged; on the CPUs a SIMD batch with both kinds of targets
-evaluates both.
+and 0.05%.
+
+Closed bodies' panels near a thin trailing edge take Neumann rows too, with the normal velocity
+from inside. There the two surfaces are closer than a panel's size and their Dirichlet rows nearly
+the same equation, the mean of the two sides' mu, so the jump that carries the lift rests on their
+small differences, and on how the two surfaces' triangles line up: a NACA 2412 wing's lift
+differed by 10-20% between three ways of splitting its quads. The panels within three vertex steps
+of a shedding edge whose normal is within 60 degrees of the direction across it (the difference of
+its two faces' normals, carried along with the steps) take them; a wing tip's cap does not, as the
+trailing vortex leaving the edge's end would drive the velocity at its centroids. Their own
+source's normal velocity is its inner limit, 2 pi sigma q.n. The lifts then differ by 3.1% at
+1,628 panels and 0.8% at 154,876.
+
+Neumann rows' targets come last in the k-d tree's order (the root's right subtree), so SIMD
+batches and GPU groups rarely mix the two kinds. The GPUs run each operator's kernels without the
+derivatives over the other targets and with them over the Neumann rows' in a launch of their own,
+split further over the source panels as it has few targets: on an L40S this made the 128,636-panel
+wing's operators 22-35% faster than with every target taking the derivatives.
 
 The pressures on the two sides follow from the jump mu: the tangential velocity there is the mean of
 the two sides' (the velocity of all the singularities at the centroid, plus the onset flow) plus or
@@ -210,7 +229,9 @@ column, k (m + 2) doubles. Orthogonalization is classical Gram-Schmidt applied t
 and norms are summed in a fixed order, in chunks of 2,048 elements, so a solve repeats bit for bit.
 
 The preconditioner's dense blocks (src/backends/blocks.hpp) are assembled from the float kernels,
-factored with partial pivoting and solved in float. GMRES is flexible: it keeps each preconditioned
+factored with partial pivoting and solved in float. Their cores are the leaves of a k-d tree of the
+panels alone, not the operators' tree, which keeps the Neumann rows apart and would cut each
+trailing edge's panels from their neighbours (33 iterations on the 128,636-panel wing against 20). GMRES is flexible: it keeps each preconditioned
 basis vector and updates the solution from them, so the float factors limit how fast it converges,
 not the residual it reaches. On the 129k-panel wing a block solve reads its 300 MB of factors in
-0.49 ms on an L40S, near the memory bandwidth, against 2.0 ms for an operator application.
+0.49 ms on an L40S, near the memory bandwidth, against 1.8 ms for an operator application.

@@ -50,10 +50,10 @@ the isentropic relation. On ellipsoids it matches the exact linearized solution 
 incompressible flow on the same panels does; a cambered wing's potential is that of Goethert's
 equivalent wing to 1e-8, and a flat plate's circulation follows his similarity rule to 1e-4. A
 4%-thick wing's lift slope, from its circulation, rises with Mach number as Helmbold's equation
-(itself approximate) has it to within 0.8% at Mach 0.5 and 1.6% at Mach 0.7. Linear theory takes
+(itself approximate) has it to within 0.5% at Mach 0.5 and 0.8% at Mach 0.7. Linear theory takes
 thickness to first order, so compressibility's effect grows less on thick bodies: at Mach 0.5 a
-12%-thick wing's lift slope is 1.084 times its incompressible one, where Helmbold has 1.100. Its
-pressures lose a little more lift (1.065) at the leading edge's suction peak, where linear theory is
+12%-thick wing's lift slope is 1.090 times its incompressible one, where Helmbold has 1.100. Its
+pressures lose a little more lift (1.071) at the leading edge's suction peak, where linear theory is
 weakest. It fails where the flow turns supersonic (on a sphere from about Mach 0.6, on a wing from
 its critical Mach number): results report the share of the surface where it does
 (`supersonic_fraction`), and the command line and MCP tools warn above 0.1%. With `wake_direction`
@@ -129,12 +129,12 @@ whose iterations cost too little to pay for a wider one.
 | Case | Panels | Iterations, M4 Max CPU / c7i CPU / M4 Max GPU / L40S | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|---:|
 | Sphere | 5,120 | 3 / 3 / 4 / 3 | 10 / 9 | 4 / 2 | 10 / 5 | 6 / 1 |
-| Sphere | 20,480 | 3 / 3 / 3 / 3 | 31 / 26 | 10 / 4 | 29 / 17 | 17 / 4 |
-| Sphere | 81,920 | 3 / 3 / 3 / 3 | 135 / 116 | 35 / 12 | 135 / 83 | 87 / 8 |
-| Wing | 12,476 | 16 / 15 / 23 / 13 | 95 / 75 | 26 / 18 | 103 / 58 | 22 / 9 |
-| Wing | 37,244 | 20 / 18 / 25 / 17 | 425 / 364 | 70 / 49 | 375 / 229 | 67 / 18 |
-| Wing | 128,636 | 25 / 24 / 28 / 20 | 2,058 / 1,909 | 261 / 198 | 1,407 / 1,051 | 245 / 70 |
-| Wing | 328,700 | 28 / 26 / 33 / 26 | 6,542 / 6,141 | 751 / 590 | 3,850 / 2,915 | 678 / 209 |
+| Sphere | 20,480 | 3 / 3 / 3 / 3 | 29 / 24 | 9 / 3 | 29 / 17 | 17 / 4 |
+| Sphere | 81,920 | 3 / 3 / 3 / 3 | 126 / 103 | 34 / 10 | 139 / 84 | 92 / 8 |
+| Wing | 12,476 | 16 / 15 / 23 / 14 | 89 / 67 | 24 / 15 | 108 / 67 | 24 / 10 |
+| Wing | 37,244 | 20 / 18 / 25 / 16 | 384 / 324 | 66 / 45 | 393 / 238 | 71 / 15 |
+| Wing | 128,636 | 24 / 24 / 28 / 20 | 1,749 / 1,617 | 237 / 172 | 1,348 / 994 | 242 / 54 |
+| Wing | 328,700 | 28 / 26 / 34 / 25 | 5,681 / 5,297 | 683 / 518 | 3,727 / 2,800 | 707 / 160 |
 
 The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
 c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs only do the setup
@@ -144,9 +144,9 @@ GPU. Most of a first solve there is that setup.
 Panels near a target are integrated exactly, and from 10 panel radii on act as points. Distant
 clusters act through a treecode (Cartesian Taylor expansions of order 4, opening angle 0.4) from
 6,000 panels on CPUs, 5,000 on Apple GPUs and 30,000 on NVIDIA GPUs, so an operator application
-grows as n log n instead of n². At 128,636 panels one takes 5.1 ms on the M4 Max GPU (55 ms with
-direct sums), 2.5 ms on the L40S (16.1 ms) and 30 ms on the c7i; at 801,596 panels, 16 ms on the
-L40S (481 ms). A preconditioner keeps GMRES short: the 128,636-panel wing takes 193 iterations
+grows as n log n instead of n². At 128,636 panels one takes 4.4 ms on the M4 Max GPU (59 ms with
+direct sums), 1.8 ms on the L40S (16.9 ms) and 36 ms on the c7i; at 801,596 panels, 12 ms on the
+L40S (481 ms). A preconditioner keeps GMRES short: the 128,636-panel wing takes 116 iterations
 without it. On CPUs and Apple GPUs it is a near-field incomplete LU (panels within 2 panel radii on
 CPUs, 1 on GPUs), factored and applied on all cores in nested-dissection order. On NVIDIA GPUs it is
 restricted additive Schwarz: clusters of up to 256 panels, each with the panels within one panel
@@ -161,24 +161,25 @@ Sphere against the exact solution: Cp RMS error 0.0067, 0.0029 and 0.0014 at 1,2
 20,480 panels, first order in panel size as expected of constant panels. A NACA 0012 wing of aspect
 ratio 6 (4,220 panels) has a lift slope of 4.48 per radian; Helmbold's equation gives 4.53.
 
-Near a thin, sharp trailing edge the solver is sensitive to how the two surfaces' triangles meet.
-Where a structured mesh's quads are split with crossing diagonals, one way on the upper surface and
-the other on the lower as seen from above, the panels there cannot settle the jump in potential
-between the surfaces, and the solver finds a spurious circulation that refining the mesh does not
-remove: about 6% of the lift of a NACA 2412 wing, and lift that differs between the halves of a
-symmetric one. Split quads the same way on both surfaces, as `shapes.naca_wing` does.
+Near a thin, sharp trailing edge the two surfaces are closer than a panel's size, and zero potential
+inside (the Dirichlet condition) gives both surfaces' panels nearly the same equation. The jump in
+potential between them, which carries the lift, would then depend on how their triangles line up: a
+NACA 2412 wing's lift differed by 10-20% between three ways of splitting its quads (along the same
+diagonal on both surfaces, along crossing ones, at random). Panels within three vertex steps of a
+trailing edge, along its surfaces, take zero normal velocity instead, as a vortex lattice's do,
+which sets the jump directly. The lifts then differ by 3.1% at 1,628 panels, 1.5% at 19,516 and
+0.8% at 154,876.
 
 The CPU and GPU backends evaluate kernels in float and accumulate in double (or float-float). They
 hold each panel's vertices relative to its centroid and each point as two floats, so their accuracy
 does not depend on where the mesh is, and recompute in double the rare pairs that float cannot
 resolve. Their operators agree with the double-precision reference to 2e-5 or better. Solved Cp
-differs from the reference by about 2e-4 RMS on a wing, and by up to 2e-3 on the last panel before a
-sharp trailing edge. On NACA 0004, 0012 and 2412 wings of 16,600 panels, whose surfaces come within
-1e-5 chord of each other at the trailing edge, the lift is within 0.09% of the reference's with
-direct sums. The treecode at its default `tree_theta=0.4` adds to that on fine meshes of thin
-wings: the 0004 wing's lift is about 0.3% low, and the 0012's and 2412's, swept 30 degrees or not,
-within 0.16%. `tree_theta=0.3` halves that and takes about a third longer; `tree_theta=0` turns the
-treecode off. The far-field approximation (10 panel radii by default) changes sphere Cp by at most
+differs from the reference by 4e-5 RMS and at most 3e-4 on a 2,396-panel wing. On NACA 0004, 0012
+and 2412 wings of 16,600 panels, whose surfaces come within 1e-5 chord of each other at the trailing
+edge, the lift is within 0.12% of the reference's with direct sums. The treecode at its default
+`tree_theta=0.4` adds to that on fine meshes of thin wings: the 0004 wing's lift is about 0.4% low,
+and the 0012's and 2412's, swept 30 degrees or not, within 0.17%. `tree_theta=0.3` halves that and
+takes about 40% longer; `tree_theta=0` turns the treecode off. The far-field approximation (10 panel radii by default) changes sphere Cp by at most
 7e-4. A thin sheet's condition takes the kernels' derivatives,
 whose approximations are less accurate, and its operator amplifies smooth errors such as lift's, so
 sheets get exact kernels out to twice the far-field radius and a treecode 0.6 times as coarse: a

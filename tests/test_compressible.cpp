@@ -231,8 +231,8 @@ TEST_CASE("cambered wing: the compressible potential is Goethert's") {
 TEST_CASE("thin wing: compressible lift slope follows Helmbold's equation") {
     // By the circulation: the pressures lose some lift where the leading edge's suction peak turns
     // supersonic, more the finer the panels resolve it, where linear theory fails anyway.
-    // Helmbold's equation is itself approximate: it puts this wing's incompressible lift slope 5%
-    // above the panels', and its Mach 0.7 ratio 1% above Goethert's rule with the panels' (1.224 at
+    // Helmbold's equation is itself approximate: it puts this wing's incompressible lift slope 6%
+    // above the panels', and its Mach 0.7 ratio 1% above Goethert's rule with the panels' (1.225 at
     // 48 x 48).
     Solver s(shapes::naca_wing("0004", 1.0, 6.0, 24, 24), with(Backend::Reference));
     const double da = 1.0;
