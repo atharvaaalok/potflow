@@ -1,5 +1,6 @@
 #include "potflow/shapes.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <numbers>

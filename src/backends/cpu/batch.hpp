@@ -20,12 +20,32 @@
 
 namespace pf {
 
+// The vector types of each width. GCC ignores vector_size when the size depends on a template
+// parameter, so every width is spelled out.
+template <int W>
+struct VectorTypes;
+template <>
+struct VectorTypes<4> {
+    typedef float f __attribute__((vector_size(16)));
+    typedef std::int32_t i __attribute__((vector_size(16)));
+};
+template <>
+struct VectorTypes<8> {
+    typedef float f __attribute__((vector_size(32)));
+    typedef std::int32_t i __attribute__((vector_size(32)));
+};
+template <>
+struct VectorTypes<16> {
+    typedef float f __attribute__((vector_size(64)));
+    typedef std::int32_t i __attribute__((vector_size(64)));
+};
+
 template <int W>
 struct Batch;
 
 template <int W>
 struct IBatch {
-    typedef std::int32_t vec __attribute__((vector_size(W * 4)));
+    typedef typename VectorTypes<W>::i vec;
     vec v;
     IBatch() = default;
     PF_FN IBatch(std::int32_t s) : v(vec{} + s) {}
@@ -55,7 +75,7 @@ struct Mask {
 
 template <int W>
 struct Batch {
-    typedef float vec __attribute__((vector_size(W * 4)));
+    typedef typename VectorTypes<W>::f vec;
     vec v;
     Batch() = default;
     PF_FN Batch(float s) : v(vec{} + s) {}
