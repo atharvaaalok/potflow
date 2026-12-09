@@ -5,6 +5,7 @@
 #include <cmath>
 #include <numbers>
 
+#include "exact.hpp"
 #include "potflow/shapes.hpp"
 #include "potflow/solver.hpp"
 
@@ -14,31 +15,10 @@ namespace {
 
 constexpr double kPi = std::numbers::pi;
 
-// Carlson's symmetric elliptic integral R_D(x, y, z), by duplication.
-double carlson_rd(double x, double y, double z) {
-    double sum = 0, fac = 1;
-    for (int i = 0; i < 40; ++i) {
-        const double sx = std::sqrt(x), sy = std::sqrt(y), sz = std::sqrt(z);
-        const double lam = sx * sy + sx * sz + sy * sz;
-        sum += fac / (sz * (z + lam));
-        fac *= 0.25;
-        x = 0.25 * (x + lam), y = 0.25 * (y + lam), z = 0.25 * (z + lam);
-    }
-    return 3 * sum + fac * std::pow((x + y + 3 * z) / 5, -1.5);
-}
-
-// Exact surface Cp on the ellipsoid x^2/a^2 + y^2/b^2 + z^2/c^2 = 1 in a unit stream U (Lamb):
-// the surface velocity is the tangential part of (ka Ux, kb Uy, kc Uz) with k = 2 / (2 - alpha0).
+// Exact surface Cp on the ellipsoid x^2/a^2 + y^2/b^2 + z^2/c^2 = 1 in a stream u.
 double ellipsoid_cp(double a, double b, double c, Vec3d p, Vec3d u) {
-    const double ka = 2 / (2 - 2.0 / 3 * a * b * c * carlson_rd(b * b, c * c, a * a));
-    const double kb = 2 / (2 - 2.0 / 3 * a * b * c * carlson_rd(c * c, a * a, b * b));
-    const double kc = 2 / (2 - 2.0 / 3 * a * b * c * carlson_rd(a * a, b * b, c * c));
-    const double s = 1 / std::sqrt(p.x * p.x / (a * a) + p.y * p.y / (b * b) + p.z * p.z / (c * c));
-    p *= s;  // onto the surface
-    const Vec3d n = normalized(Vec3d{p.x / (a * a), p.y / (b * b), p.z / (c * c)});
-    const Vec3d w{ka * u.x, kb * u.y, kc * u.z};
-    const Vec3d vt = w - n * dot(w, n);
-    return 1 - dot(vt, vt) / dot(u, u);
+    const Vec3d v = exact::ellipsoid_velocity(a, b, c, p, u);
+    return 1 - dot(v, v) / dot(u, u);
 }
 
 struct Errors {
