@@ -326,14 +326,19 @@ NB_MODULE(_core, m) {
         .def_ro("conditions", &Result::conditions, "The condition solved for.");
 
     nb::class_<Stats>(m, "Stats",
-                      "Facts about a solver's problem: all but panels and repair once it has "
-                      "solved or prepared.")
+                      "Facts about a solver's problem: all but panels, repair and oversized_area "
+                      "once it has solved or prepared.")
         .def_ro("panels", &Stats::panels)
         .def_ro("wake_strips", &Stats::wake_strips)
         .def_ro("trailing_edges", &Stats::trailing_edges)
         .def_ro("sheet_panels", &Stats::sheet_panels, "Faces of thin sheets (open surfaces).")
         .def_ro("hole_edges", &Stats::hole_edges,
                 "Open edges of pieces solved as closed bodies with holes.")
+        .def_ro("oversized_area", &Stats::oversized_area,
+                "Share of the surface's area in panels too large for the flow about them: longer "
+                "than a fifth of their piece across, or than eight times the shortest panel they "
+                "touch. A CAD export's tessellation is mostly such panels and gives wrong results: "
+                "remesh it with a surface mesher.")
         .def_ro("backend", &Stats::backend)
         .def_ro("repair", &Stats::repair)
         .def("__repr__", [](const Stats& s) {
@@ -341,7 +346,8 @@ NB_MODULE(_core, m) {
                    ", wake_strips=" + std::to_string(s.wake_strips) +
                    ", trailing_edges=" + std::to_string(s.trailing_edges) +
                    ", sheet_panels=" + std::to_string(s.sheet_panels) +
-                   ", hole_edges=" + std::to_string(s.hole_edges) + ", backend='" +
+                   ", hole_edges=" + std::to_string(s.hole_edges) +
+                   ", oversized_area=" + std::to_string(s.oversized_area) + ", backend='" +
                    s.backend + "')";
         });
 

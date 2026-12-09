@@ -67,7 +67,7 @@ def test_compressible(tmp_path, capsys):
 
 
 def test_building_on_the_ground(tmp_path, capsys):
-    box = potflow.shapes.box(2.0, 2.0, 2.0, 4)
+    box = potflow.shapes.box(2.0, 2.0, 2.0, 8)
     v, f = box.vertices, box.faces
     path = tmp_path / "building.stl"
     write_stl(path, potflow.Mesh(v, f[v[f].mean(axis=1)[:, 2] > 0]))  # no floor
@@ -89,10 +89,15 @@ def test_sweep_fixed_wake(wing, capsys):
     assert cl[2] - cl[1] == pytest.approx(cl[1] - cl[0], rel=0.05)  # linear in alpha
 
 
-def test_info_and_errors(wing, capsys):
+def test_info_and_errors(wing, tmp_path, capsys):
     out = run(capsys, "info", wing)
     assert out["faces"] > 0 and out["repair"]["boundary_edges"] == 0
     assert out["trailing_edges"] == 10 and out["sheet_panels"] == 0
+    assert out["oversized_area"] == 0 and out["warnings"] == []
+    path = tmp_path / "cad_box.stl"  # two triangles a side, as CAD exports a box
+    write_stl(path, potflow.shapes.box(1.0, 1.0, 1.0, 1))
+    out = run(capsys, "info", path)
+    assert out["oversized_area"] == 1 and any("too large" in w for w in out["warnings"])
     assert cli.main(["solve", "nowhere.stl"]) == 1
     assert "error" in json.loads(capsys.readouterr().err)
 

@@ -48,9 +48,21 @@ def _repair_dict(r) -> dict:
     return {k: getattr(r, k) for k in keys}
 
 
+# More of the surface than this in oversized panels (Stats.oversized_area): warn. Meshers' meshes
+# have none; a few at a coarse wing's tips stay below it.
+_OVERSIZED_WARNING = 0.05
+
+
 def _warnings(solver: Solver, lifting_expected: bool) -> list:
     st = solver.stats
     w = []
+    if st.oversized_area > _OVERSIZED_WARNING:
+        w.append(f"{100 * st.oversized_area:.0f}% of the surface is in panels too large for the "
+                 "flow about them (longer than a fifth of their body, or than 8 times the "
+                 "smallest panel they touch). Results will be off: by several percent on an "
+                 "evenly coarse mesh, grossly on a CAD export's tessellation (a wing's lift by a "
+                 "factor of two or more). Remesh the surface with a mesher (gmsh, say) into "
+                 "panels that grade smoothly, fine where the shape changes quickly.")
     if st.hole_edges:
         w.append(f"The mesh has {st.hole_edges} open edges on pieces solved as closed bodies with "
                  "holes (too little of them is open to be thin sheets): pressures near the holes "
@@ -101,6 +113,7 @@ def info(mesh: MeshLike, trailing_edge_angle: float = 135.0, speed: float = 1.0,
         "trailing_edges": st.trailing_edges,
         "sheet_panels": st.sheet_panels,
         "hole_edges": st.hole_edges,
+        "oversized_area": st.oversized_area,
         "repair": _repair_dict(st.repair),
         "warnings": _warnings(solver, lifting_expected=False),
     }
