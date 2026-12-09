@@ -145,3 +145,45 @@ TEST_CASE("flat plate: lift matches lifting-surface theory and the Kutta-Joukows
         CHECK(std::abs(r.velocity_back[i].z) < 1e-9);
     }
 }
+
+TEST_CASE("thin sheets: the fast backends solve like the reference") {
+    // A closed wing with a plate canard below and ahead of it, far from the origin.
+    TriMesh m = merge(shapes::naca_wing("2412", 1, 5, 16, 12), shapes::plate(0.5, 2, 8, 12),
+                      {-1.5, 0, -0.4});
+    for (Vec3d& v : m.vertices) {
+        v = v + Vec3d{1000, -500, 200};
+    }
+    const double alpha = 4 * std::numbers::pi / 180;
+    Conditions c;
+    c.velocity = {std::cos(alpha), 0, std::sin(alpha)};
+    SolverOptions o;
+    o.backend = Backend::Reference;
+    Solver ref(m, o);
+    const Result rr = ref.solve(c);
+    REQUIRE(ref.stats().sheet_panels == 8 * 12 * 2);
+    REQUIRE(ref.stats().trailing_edges > 12);
+
+    auto check = [&](Backend b, std::optional<double> theta, double tol) {
+        SolverOptions fo;
+        fo.backend = b;
+        fo.tree_theta = theta;
+        std::optional<Solver> fast;
+        try {
+            fast.emplace(m, fo);
+        } catch (const std::exception& e) {
+            MESSAGE("skipped: ", e.what());  // no such GPU here
+            return;
+        }
+        const Result rf = fast->solve(c);
+        MESSAGE(fast->stats().backend);
+        CHECK(norm(rf.force - rr.force) < tol * norm(rr.force));
+        double err = 0, scale = 0;
+        for (std::size_t i = 0; i < rr.cp.size(); ++i) {
+            err = std::max({err, std::abs(rf.cp[i] - rr.cp[i]), std::abs(rf.cp_back[i] - rr.cp_back[i])});
+            scale = std::max(scale, std::abs(rr.cp[i]));
+        }
+        CHECK(err < 10 * tol * scale);
+    };
+    check(Backend::Cpu, 0.0, 1e-3);
+    check(Backend::Cpu, 0.4, 2e-3);
+}

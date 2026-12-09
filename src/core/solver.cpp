@@ -48,9 +48,10 @@ struct Solver::Impl {
         bo.far_field_ratio = options.far_field;
         bo.tree_theta = options.tree_theta;
         backend.reset();
-        // Thin sheets' rows are on the reference backend only, so far.
-        if (geo.sheet_panels > 0 && options.backend != Backend::Reference) {
-            throw std::runtime_error("potflow: thin sheets need the reference backend so far");
+        // Thin sheets' rows are on the reference and CPU backends only, so far.
+        if (geo.sheet_panels > 0 &&
+            (options.backend == Backend::Metal || options.backend == Backend::Cuda)) {
+            throw std::runtime_error("potflow: thin sheets need the reference or CPU backend so far");
         }
         switch (options.backend) {
         case Backend::Reference:

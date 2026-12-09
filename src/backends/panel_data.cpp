@@ -35,6 +35,11 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     d.tx.resize(d.npad);
     d.ty.resize(d.npad);
     d.tz.resize(d.npad);
+    if (g.sheet_panels > 0) {
+        d.qx.assign(d.npad, 0.0f);
+        d.qy.assign(d.npad, 0.0f);
+        d.qz.assign(d.npad, 0.0f);
+    }
     for (std::size_t s = 0; s < d.npad; ++s) {
         const std::uint32_t i = d.order[std::min(s, d.n - 1)];
         float c[3];
@@ -44,6 +49,12 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
         d.tz[s] = c[2];
         if (s >= d.n) {
             continue;
+        }
+        if (g.is_sheet(i)) {
+            put(c, g.sheet[i]);
+            d.qx[s] = c[0];
+            d.qy[s] = c[1];
+            d.qz[s] = c[2];
         }
         PanelRecord& p = d.panels[s];
         put(p.v0, b.v0[i]);
@@ -64,7 +75,7 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
         put(rec.b, wk.b[s]);
         d.strips.push_back(rec);
         d.strip_upper.push_back(d.rank[wk.upper[s]]);
-        d.strip_lower.push_back(d.rank[wk.lower[s]]);
+        d.strip_lower.push_back(wk.lower[s] != kNoPanel ? d.rank[wk.lower[s]] : kNoPanel);
     }
     return d;
 }
@@ -83,7 +94,9 @@ void strip_strengths(const PanelData& d, const float* s, int k, float* sw) {
     for (int c = 0; c < k; ++c) {
         const float* sc = s + static_cast<std::size_t>(c) * d.n;
         for (std::size_t w = 0; w < ns; ++w) {
-            sw[static_cast<std::size_t>(c) * ns + w] = sc[d.strip_upper[w]] - sc[d.strip_lower[w]];
+            const std::uint32_t lo = d.strip_lower[w];
+            sw[static_cast<std::size_t>(c) * ns + w] =
+                sc[d.strip_upper[w]] - (lo != kNoPanel ? sc[lo] : 0.0f);
         }
     }
 }

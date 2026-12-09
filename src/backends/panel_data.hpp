@@ -10,6 +10,15 @@
 
 namespace potflow::detail {
 
+// Thin sheets' rows take the kernels' derivatives, one order more singular, and their operator
+// magnifies smooth errors such as lift's: the far-field approximations that suit closed bodies
+// would cost them 0.2-0.5% of CLa at 20k panels. Their targets therefore take the exact kernels
+// out to twice the far-field radius (far2 times this) and, in the treecode, clusters at most this
+// fraction of theta (a flat plate of 20k panels: CLa within 0.06% of exact panel integrals,
+// against 0.54% at theta 0.4 and far_field 10).
+inline constexpr float kSheetFar2 = 4.0f;
+inline constexpr double kSheetTheta = 0.6;
+
 // One source panel in one 64-byte cache line: what every target reads for it. The GPU kernels
 // declare the same layout.
 struct alignas(64) PanelRecord {
@@ -43,8 +52,11 @@ struct PanelData {
     std::vector<float> area;           // |area vector| of each panel, sorted
     std::vector<float> size;           // centroid-to-farthest-vertex distance, sorted
     std::vector<float> tx, ty, tz;     // collocation points (centroids), sorted, padded to npad
+    // Thin sheets' targets (Neumann rows) take every kernel's derivative along their scaled normal
+    // (Geometry::sheet), zero at other targets; sorted, padded to npad, and empty without sheets.
+    std::vector<float> qx, qy, qz;
     std::vector<StripRecord> strips;
-    std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions
+    std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions; lower may be kNoPanel
     float dir[3] = {1, 0, 0};                             // wake direction
 };
 
@@ -54,7 +66,8 @@ PanelData make_panel_data(const Geometry& geometry, double far_field_ratio, std:
 // out (k x n, sorted, float) <- x (k x n, original order).
 void gather_sorted(const PanelData& d, const double* x, int k, float* out);
 
-// sw (k x strips) <- mu[upper] - mu[lower] of each strip, from s (k x n, sorted).
+// sw (k x strips) <- mu[upper] - mu[lower] of each strip (mu[upper] without a lower panel), from s
+// (k x n, sorted).
 void strip_strengths(const PanelData& d, const float* s, int k, float* sw);
 
 }  // namespace potflow::detail

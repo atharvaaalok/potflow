@@ -252,6 +252,11 @@ TreeCode make_treecode(const PanelData& d, double theta) {
             h = {std::max(h.x, p.x), std::max(h.y, p.y), std::max(h.z, p.z)};
         }
         const Vec3d cg = (l + h) * 0.5;
+        bool sheet = false;  // the group holds a thin sheet's target (kSheetTheta)
+        for (std::size_t s = g * kTreeGroup; !d.qx.empty() && s < (g + 1) * kTreeGroup; ++s) {
+            sheet = sheet || d.qx[s] != 0.0f || d.qy[s] != 0.0f || d.qz[s] != 0.0f;
+        }
+        const double th = sheet ? theta * kSheetTheta : theta;
         double rg = 0;
         for (std::size_t s = g * kTreeGroup; s < (g + 1) * kTreeGroup; ++s) {
             rg = std::max(rg, norm(Vec3d{d.tx[s], d.ty[s], d.tz[s]} - cg));
@@ -263,7 +268,7 @@ TreeCode make_treecode(const PanelData& d, double theta) {
             const auto a = static_cast<std::size_t>(stack[--top]);
             const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
             const double gap = norm(c - cg) - rg;  // distance from the nearest target to c
-            if (radius[a] <= theta * gap) {
+            if (radius[a] <= th * gap) {
                 far[g].push_back(static_cast<std::uint32_t>(a));
             } else if (t.left[a] < 0) {
                 auto& nr = near[g];

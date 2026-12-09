@@ -121,7 +121,9 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
     const std::size_t strips = d.strip_upper.size();
     for (std::size_t s = 0; s < strips; ++s) {
         ++L.strip_offset[d.strip_upper[s] + 1];
-        ++L.strip_offset[d.strip_lower[s] + 1];
+        if (d.strip_lower[s] != kNoPanel) {
+            ++L.strip_offset[d.strip_lower[s] + 1];
+        }
     }
     for (std::size_t p = 0; p < n; ++p) {
         L.strip_offset[p + 1] += L.strip_offset[p];
@@ -131,7 +133,9 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
     for (std::size_t s = 0; s < strips; ++s) {
         const auto id = static_cast<std::int32_t>(s + 1);
         L.strip_of[fill[d.strip_upper[s]]++] = id;
-        L.strip_of[fill[d.strip_lower[s]]++] = -id;
+        if (d.strip_lower[s] != kNoPanel) {
+            L.strip_of[fill[d.strip_lower[s]]++] = -id;
+        }
     }
     return L;
 }

@@ -55,6 +55,29 @@ detail::Geometry wing_geometry() {
     return detail::build_geometry(m, true, wo);
 }
 
+// The wing with a thin plate below and ahead of it: Dirichlet and Neumann rows (thin sheets), in
+// separate and mixed SIMD batches and treecode groups, and wake strips with and without a lower
+// panel.
+detail::Geometry wing_and_sheet_geometry() {
+    TriMesh m = shapes::naca_wing("2412", 1, 5, 16, 12);
+    const TriMesh p = shapes::plate(0.5, 2, 8, 12);
+    const auto base = static_cast<std::uint32_t>(m.vertices.size());
+    for (const Vec3d& v : p.vertices) {
+        m.vertices.push_back(v + Vec3d{-1.5, 0, -0.4});
+    }
+    for (auto f : p.faces) {
+        m.faces.push_back({f[0] + base, f[1] + base, f[2] + base});
+    }
+    for (Vec3d& v : m.vertices) {
+        v = v + Vec3d{1000, -500, 200};
+    }
+    detail::WakeOptions wo;
+    wo.direction = normalized(Vec3d{1, 0, 0.05});
+    detail::Geometry g = detail::build_geometry(m, true, wo);
+    REQUIRE(g.sheet_panels == p.num_faces());
+    return g;
+}
+
 void compare(const detail::Geometry& g, detail::Backend& ref, detail::Backend& fast, double tol) {
     const std::size_t n = g.body.count();
     const int k = 7;  // more right-hand sides than one kernel pass takes
@@ -63,8 +86,14 @@ void compare(const detail::Geometry& g, detail::Backend& ref, detail::Backend& f
     ref.apply(x.data(), yr.data(), k);
     fast.apply(x.data(), yf.data(), k);
     CHECK(relative_error(yr, yf) < tol);
-    ref.source(x.data(), yr.data(), k);
-    fast.source(x.data(), yf.data(), k);
+    std::vector<double> sources = x;  // zero on thin sheets, as the solver's (Backend::source)
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (g.is_sheet(i % n)) {
+            sources[i] = 0;
+        }
+    }
+    ref.source(sources.data(), yr.data(), k);
+    fast.source(sources.data(), yf.data(), k);
     CHECK(relative_error(yr, yf) < tol);
 
     // Field points (in the body frame) around the body, some close to it.
@@ -241,4 +270,26 @@ TEST_CASE("cpu backend solves like the reference") {
     }
     CHECK(worst < 3e-3);
     CHECK(rc.iterations == rr.iterations);
+}
+
+TEST_CASE("fast backends match the reference on thin sheets' rows") {
+    const detail::Geometry g = wing_and_sheet_geometry();
+    auto ref = detail::make_reference_backend(g);
+    detail::BackendOptions exact, exact_tree, tree;
+    exact.far_field_ratio = 1e9;
+    exact_tree.far_field_ratio = 1e9;
+    exact_tree.tree_theta = 0.4;
+    tree.tree_theta = 0.5;
+    auto all = [&](auto make) {
+        auto fast = make(exact);
+        if (!fast) {
+            return;  // no such GPU here (the other test cases tell why)
+        }
+        MESSAGE(fast->name());
+        compare(g, *ref, *fast, 2e-5);
+        compare(g, *ref, *make(detail::BackendOptions{}), 2e-3);
+        compare(g, *ref, *make(exact_tree), 3e-4);
+        compare(g, *ref, *make(tree), 2e-3);
+    };
+    all([&](const detail::BackendOptions& o) { return detail::make_cpu_backend(g, o); });
 }
