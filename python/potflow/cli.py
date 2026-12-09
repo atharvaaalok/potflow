@@ -35,6 +35,9 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help="trailing edge: min angle between face normals, degrees (default 135)")
     p.add_argument("--no-sheets", action="store_true",
                    help="take open surfaces as closed bodies with holes, not thin sheets")
+    p.add_argument("--accuracy", default="standard", choices=list(tasks.ACCURACY),
+                   help="high: the far field's approximation about 9 times as accurate (a thin "
+                   "wing's lift within 0.04%%, from 0.36%%) for about 50%% more time")
     _symmetry(p)
     p.add_argument("--pretty", action="store_true", help="indent the JSON")
 
@@ -96,14 +99,15 @@ def main(argv=None) -> int:
                               reference_area=args.area, reference_length=args.length,
                               backend=args.backend, wakes=not args.no_wakes,
                               trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
-                              symmetry=args.symmetry, output=args.out)
+                              symmetry=args.symmetry, output=args.out, accuracy=args.accuracy)
         elif args.command == "sweep":
             out = tasks.sweep(args.mesh, args.alpha, args.beta, speed=args.speed,
                               density=args.density, mach=args.mach, reference_area=args.area,
                               reference_length=args.length, reference_point=args.ref,
                               backend=args.backend, wakes=not args.no_wakes,
                               trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
-                              symmetry=args.symmetry, fixed_wake=args.fixed_wake)
+                              symmetry=args.symmetry, fixed_wake=args.fixed_wake,
+                              accuracy=args.accuracy)
         else:
             out = tasks.info(args.mesh, trailing_edge_angle=args.te_angle, alpha_deg=args.alpha,
                              beta_deg=args.beta, thin_sheets=not args.no_sheets,

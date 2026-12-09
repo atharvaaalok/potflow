@@ -38,6 +38,18 @@ def plane(spec: str) -> Plane:
     return Plane(point=tuple(point), normal=tuple(normal))
 
 
+# Accuracy presets: the treecode's theta for each (None: the solver's default, 0.4 where the
+# treecode pays off). "high" makes its error about nine times smaller (a thin wing's lift within
+# 0.04% of exact panel integrals, from 0.36%) for about 40-55% more time.
+ACCURACY = {"standard": None, "high": 0.25}
+
+
+def _tree_theta(accuracy: str) -> Optional[float]:
+    if accuracy not in ACCURACY:
+        raise ValueError(f"accuracy {accuracy!r}: expected one of {', '.join(ACCURACY)}")
+    return ACCURACY[accuracy]
+
+
 def _load(mesh: MeshLike) -> Mesh:
     return mesh if isinstance(mesh, Mesh) else read_mesh(Path(mesh).expanduser())
 
@@ -144,16 +156,18 @@ def solve(mesh: MeshLike, speed: float = 1.0, alpha_deg: float = 0.0, beta_deg: 
           reference_area: Optional[float] = None, reference_length: float = 1.0,
           backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
           thin_sheets: bool = True, symmetry: Sequence[str] = (),
-          output: Optional[Union[str, Path]] = None) -> dict:
+          output: Optional[Union[str, Path]] = None, accuracy: str = "standard") -> dict:
     """Solves one condition and summarises it; optionally writes the surface fields to .vtp
     (on thin sheets also cp_back and velocity_back, their other side's). mach > 0 corrects for
     subsonic compressibility; symmetry planes (see plane()) mirror the flow, as for a half model
-    or the ground."""
+    or the ground; accuracy is a key of ACCURACY."""
+    theta = _tree_theta(accuracy)
     t0 = time.perf_counter()
     m = _load(mesh)
     t1 = time.perf_counter()
     solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
-                    thin_sheets=thin_sheets, symmetry_planes=[plane(s) for s in symmetry])
+                    thin_sheets=thin_sheets, symmetry_planes=[plane(s) for s in symmetry],
+                    tree_theta=theta)
     v = tuple(velocity) if velocity is not None else freestream(speed, alpha_deg, beta_deg)
     result = solver.solve(velocity=v, rotation=tuple(rotation),
                           reference_point=tuple(reference_point), density=density, mach=mach)
@@ -183,18 +197,20 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
           reference_area: Optional[float] = None, reference_length: float = 1.0,
           reference_point: Vec = (0.0, 0.0, 0.0), backend: str = "auto", wakes: bool = True,
           trailing_edge_angle: float = 135.0, thin_sheets: bool = True,
-          symmetry: Sequence[str] = (), fixed_wake: bool = False) -> dict:
+          symmetry: Sequence[str] = (), fixed_wake: bool = False,
+          accuracy: str = "standard") -> dict:
     """Solves every (alpha, beta) pair.
 
     With fixed_wake the wakes stream along +x for every condition (and the compressibility
     correction stretches along it), so the whole sweep costs at most three solves; otherwise each
     direction is solved with wakes along its own freestream.
     """
+    theta = _tree_theta(accuracy)
     t0 = time.perf_counter()
     m = _load(mesh)
     solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
                     thin_sheets=thin_sheets, symmetry_planes=[plane(s) for s in symmetry],
-                    wake_direction=(1.0, 0.0, 0.0) if fixed_wake else None)
+                    wake_direction=(1.0, 0.0, 0.0) if fixed_wake else None, tree_theta=theta)
     pairs = [(a, b) for b in betas_deg for a in alphas_deg]
     conds = [Conditions(velocity=freestream(speed, a, b), reference_point=tuple(reference_point),
                         density=density, mach=mach) for a, b in pairs]

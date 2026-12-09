@@ -41,6 +41,11 @@ def test_solve(wing, tmp_path, capsys):
     assert 0.3 < out["coefficients"]["CL"] < 0.8
     assert out["dynamic_pressure"] == pytest.approx(0.5 * 1.225 * 400)
     assert (tmp_path / "w.vtp").exists()
+    high = run(capsys, "solve", wing, "--speed", 20, "--alpha", 5, "--area", 5,
+               "--accuracy", "high")
+    assert high["coefficients"]["CL"] == pytest.approx(out["coefficients"]["CL"], rel=0.01)
+    with pytest.raises(ValueError, match="accuracy"):
+        potflow.tasks.solve(wing, accuracy="max")
 
 
 def test_thin_sheet(tmp_path, capsys):

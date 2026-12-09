@@ -80,18 +80,19 @@ def build():
                    mach: float = 0.0, reference_area: Optional[float] = None,
                    reference_length: float = 1.0, wakes: bool = True,
                    symmetry_planes: Optional[List[str]] = None,
-                   output_vtp: Optional[str] = None) -> dict:
+                   output_vtp: Optional[str] = None, accuracy: str = "standard") -> dict:
         """Solves the flow around a mesh for one freestream (speed, alpha, beta, and Mach number
         for subsonic compressibility) and optional body rotation (rad per unit time about
         reference_point). Returns forces, moments, the pressure-coefficient range, coefficients
         (CF, CM, CL, CD) if reference_area is given, and timings. output_vtp writes the surface
-        fields for ParaView."""
+        fields for ParaView. accuracy "high" makes the far field's approximation about 9 times as
+        accurate (a thin wing's lift within 0.04% of exact, from 0.36%) for about 50% more time."""
         return tasks.solve(mesh_path, speed=speed, alpha_deg=alpha_deg, beta_deg=beta_deg,
                            rotation=tuple(rotation or (0.0, 0.0, 0.0)),
                            reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
                            density=density, mach=mach, reference_area=reference_area,
                            reference_length=reference_length, wakes=wakes,
-                           symmetry=symmetry_planes or (), output=output_vtp)
+                           symmetry=symmetry_planes or (), output=output_vtp, accuracy=accuracy)
 
     @mcp.tool()
     def sweep_angles(mesh_path: str, alphas_deg: List[float],
@@ -101,16 +102,17 @@ def build():
                      reference_length: float = 1.0,
                      reference_point: Optional[List[float]] = None,
                      symmetry_planes: Optional[List[str]] = None,
-                     fixed_wake: bool = False) -> dict:
+                     fixed_wake: bool = False, accuracy: str = "standard") -> dict:
         """Solves every combination of angles of attack and sideslip angles; returns one row of
         forces and coefficients per combination (a lift curve, say). fixed_wake streams the wakes
         along +x for all angles, which makes the sweep nearly free but is less accurate far from
-        zero angles."""
+        zero angles. accuracy is as for solve_flow."""
         return tasks.sweep(mesh_path, alphas_deg, betas_deg or [0.0], speed=speed,
                            density=density, mach=mach, reference_area=reference_area,
                            reference_length=reference_length,
                            reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
-                           symmetry=symmetry_planes or (), fixed_wake=fixed_wake)
+                           symmetry=symmetry_planes or (), fixed_wake=fixed_wake,
+                           accuracy=accuracy)
 
     return mcp
 
