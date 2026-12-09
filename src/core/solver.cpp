@@ -90,13 +90,13 @@ struct Solver::Impl {
         default:
             throw std::runtime_error("potflow: this backend is not available in this build");
         }
-        // GPU and treecode iterations cost little next to a large preconditioner's set-up (L40S,
-        // 37k-panel wing: radius 1 takes 28 iterations instead of 21 but solves in 240 ms instead
-        // of 755; M4 Max treecode: 488 ms instead of 627).
+        // GPU iterations cost little next to a wider preconditioner's set-up (M4 Max, 37k-panel
+        // wing: radius 1 takes 28 iterations instead of 21, and the first solve 117 ms instead of
+        // 189). CPU iterations cost more (129k-panel wing: radius 2 takes 27 iterations instead of
+        // 32; 2.16 s for the first solve and 1.88 for the next instead of 2.38 and 2.33).
         const std::string name = backend->name();
-        const bool cheap = name.starts_with("cuda") || name.starts_with("metal") ||
-                           name.ends_with("-tree");
-        radius = options.preconditioner_radius.value_or(cheap ? 1.0 : 2.0);
+        const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
+        radius = options.preconditioner_radius.value_or(gpu ? 1.0 : 2.0);
         // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
         // other bodies get it only if they turn out to need it (see solve_mu).
         preconditioner.reset();
