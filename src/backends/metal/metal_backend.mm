@@ -78,6 +78,10 @@ struct Device {
             }
             queue = [device newCommandQueue];
             MTLCompileOptions* opts = [MTLCompileOptions new];
+            // Metal 3 (macOS 13), the oldest the package supports: left unset, the language is
+            // the one the host program was built for (the Python interpreter's, an older one
+            // than the library's), so the kernels would compile here but not there.
+            opts.languageVersion = MTLLanguageVersion3_0;
             // The kernels' accuracy depends on IEEE float semantics (float-float sums,
             // cancellation-free rewrites).
             if (@available(macOS 15.0, *)) {

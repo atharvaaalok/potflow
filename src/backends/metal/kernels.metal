@@ -834,6 +834,29 @@ inline void add_part(thread float2* acc, thread V3<float>& part, thread uint& co
     }
 }
 
+// The exact kernels of the first n (at most 32) (panel, lane) pairs queued, one pair to a lane;
+// each lane then adds its own, in the queue's order. (A function: Metal 3 has no lambdas.)
+inline void flush_queue(uint n, threadgroup const uint* queue, threadgroup float3* result,
+                        uint lane, device const PanelRecord* panels, device const float* area,
+                        device const float* mu, device const float* sigma, float3 th, float3 tl,
+                        thread float2* acc, thread V3<float>& part, thread uint& count) {
+    const uint e = queue[metal::min(lane, n - 1)], owner = e & 31u, j = e >> 5;
+    const float3 oh = metal::simd_shuffle(th, owner), ol = metal::simd_shuffle(tl, owner);
+    if (lane < n) {
+        const V3<float> v = exact_velocity(panels[j], area[j], mu[j], sigma[j], oh, ol);
+        result[lane] = float3(v.x, v.y, v.z);
+    }
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (uint q = 0; q < n; ++q) {
+        if ((queue[q] & 31u) == lane) {
+            const float3 v = result[q];
+            part = part + make_v3(v.x, v.y, v.z);
+        }
+    }
+    add_part(acc, part, count, false);
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+}
+
 kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
                              device const float* points [[buffer(1)]],
                              device const float* mu [[buffer(2)]],
@@ -893,23 +916,6 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
     threadgroup uint queue[kGroup / 32][64];
     threadgroup float3 result[kGroup / 32][32];
     uint queued = 0;
-    const auto flush = [&](uint n) {  // the first n (at most 32) pairs queued
-        const uint e = queue[wq][metal::min(lane, n - 1)], owner = e & 31u, j = e >> 5;
-        const float3 oh = metal::simd_shuffle(th, owner), ol = metal::simd_shuffle(tl, owner);
-        if (lane < n) {
-            const V3<float> v = exact_velocity(panels[j], area[j], mu[j], sigma[j], oh, ol);
-            result[wq][lane] = float3(v.x, v.y, v.z);
-        }
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-        for (uint q = 0; q < n; ++q) {
-            if ((queue[wq][q] & 31u) == lane) {
-                const float3 v = result[wq][q];
-                part = part + make_v3(v.x, v.y, v.z);
-            }
-        }
-        add_part(acc, part, count, false);
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-    };
     int stack[64];
     int top = 0;
     stack[top++] = 0;
@@ -944,7 +950,8 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
                     queued += metal::popcount(near);
                     metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
                     if (queued >= 32) {
-                        flush(32);
+                        flush_queue(32, queue[wq], result[wq], lane, panels, area, mu, sigma, th,
+                                    tl, acc, part, count);
                         queued -= 32;
                         if (lane < queued) {
                             queue[wq][lane] = queue[wq][32 + lane];
@@ -959,7 +966,8 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
         }
     }
     if (queued > 0) {
-        flush(queued);
+        flush_queue(queued, queue[wq], result[wq], lane, panels, area, mu, sigma, th, tl, acc,
+                    part, count);
     }
     // The strips' tree likewise, far from the ray from a cluster's centre along the wake.
     const Frame f = frame(prm);
