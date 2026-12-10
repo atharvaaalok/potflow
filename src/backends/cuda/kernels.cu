@@ -682,26 +682,33 @@ PF_BOTH_VERSIONS(6)
 
 // The strip clusters' moments (vector, cluster, term) for k strength vectors sw (k x strips): per
 // cluster, one weighted sum of its strips' rows of unit moments (table, from its table_offset).
-// Grid: (clusters, vectors); a thread per term.
-extern "C" __global__ void pf_strip_moments(const uint2* __restrict__ range,
-                                            const unsigned* __restrict__ table_offset,
-                                            const float* __restrict__ table,
-                                            const float* __restrict__ sw,
-                                            float* __restrict__ moments, unsigned strips,
-                                            unsigned nodes) {
-    const unsigned a = blockIdx.x, c = blockIdx.y, i = threadIdx.x;
-    if (i >= pf::kExpansionTerms) {
-        return;
+// Grid: (clusters, vectors); the cluster's strips in kGroup / terms chunks, a thread per term of
+// each, summed in double.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_strip_moments(const uint2* __restrict__ range, const unsigned* __restrict__ table_offset,
+                     const float* __restrict__ table, const float* __restrict__ sw,
+                     float* __restrict__ moments, unsigned strips, unsigned nodes) {
+    constexpr unsigned T = pf::kExpansionTerms, C = kGroup / T;
+    const unsigned a = blockIdx.x, c = blockIdx.y, i = threadIdx.x % T, q = threadIdx.x / T;
+    __shared__ double part[C][T];
+    if (q < C) {
+        const uint2 rg = range[a];
+        const float* __restrict__ rows = table + static_cast<size_t>(table_offset[a]) * T;
+        const float* __restrict__ w = sw + static_cast<size_t>(c) * strips;
+        double acc = 0.0;
+        for (unsigned j = rg.x + q; j < rg.y; j += C) {
+            acc += static_cast<double>(__ldg(&w[j])) * __ldg(&rows[(j - rg.x) * T + i]);
+        }
+        part[q][i] = acc;
     }
-    constexpr unsigned T = pf::kExpansionTerms;
-    const uint2 rg = range[a];
-    const float* __restrict__ rows = table + static_cast<size_t>(table_offset[a]) * T;
-    const float* __restrict__ w = sw + static_cast<size_t>(c) * strips;
-    double acc = 0.0;
-    for (unsigned j = rg.x; j < rg.y; ++j) {
-        acc += static_cast<double>(__ldg(&w[j])) * __ldg(&rows[(j - rg.x) * T + i]);
+    __syncthreads();
+    if (threadIdx.x < T) {
+        double sum = 0.0;
+        for (unsigned p = 0; p < C; ++p) {
+            sum += part[p][threadIdx.x];
+        }
+        moments[(static_cast<size_t>(c) * nodes + a) * T + threadIdx.x] = static_cast<float>(sum);
     }
-    moments[(static_cast<size_t>(c) * nodes + a) * T + i] = static_cast<float>(acc);
 }
 
 // ---- The treecode's upward pass: moments (vector, cluster, term) of k strength vectors s (k x n).

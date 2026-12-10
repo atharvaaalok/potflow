@@ -863,9 +863,7 @@ private:
         auto strips = static_cast<std::uint32_t>(d_.strips.size());
         auto nodes = static_cast<std::uint32_t>(t.strip_nodes);
         void* args[] = {&range, &offset, &table, &sw, &mom, &strips, &nodes};
-        dev_.check(dev_.api.cuLaunchKernel(dev_.strip_moments, nodes, static_cast<unsigned>(k), 1,
-                                           64, 1, 1, 0, nullptr, args, nullptr),
-                   "launch");
+        run(dev_.strip_moments, nodes, static_cast<std::size_t>(k), args);
     }
 
     // The clusters on the GPU, for the operators' kernels, the upward pass and the flow field's
