@@ -110,6 +110,7 @@ struct FieldPoints {
     std::vector<std::uint32_t> order;        // sorted position -> original point
     std::vector<float> x, y, z, lx, ly, lz;  // sorted, mpad each
     std::vector<std::uint32_t> cuts;         // where parts of groups begin (group_lists)
+    std::vector<std::uint8_t> part;          // per sorted point: its part of its group, from 0
 };
 FieldPoints sort_points(const Vec3d* points, std::size_t m);
 

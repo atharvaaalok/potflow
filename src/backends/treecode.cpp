@@ -515,6 +515,7 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m) {
     // holds the group (a group may straddle a jump of the curve).
     const std::size_t groups = p.mpad / kTreeGroup;
     std::vector<std::vector<std::uint32_t>> cuts(groups);
+    p.part.assign(p.mpad, 0);
     parallel_for(groups, [&](std::size_t g) {
         const std::size_t b = g * kTreeGroup, e = std::min(b + kTreeGroup, m);
         const std::uint64_t diff = key[b] ^ key[e - 1];
@@ -522,10 +523,13 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m) {
             return;
         }
         const int shift = (63 - std::countl_zero(diff)) / 3 * 3;
-        for (std::size_t s = b + 1; s < e; ++s) {
-            if ((key[s] >> shift) != (key[s - 1] >> shift)) {
+        std::uint8_t q = 0;
+        for (std::size_t s = b + 1; s < b + kTreeGroup; ++s) {
+            if (s < e && (key[s] >> shift) != (key[s - 1] >> shift)) {
                 cuts[g].push_back(static_cast<std::uint32_t>(s));
+                ++q;
             }
+            p.part[s] = q;  // the padding: the last point's
         }
     });
     for (const auto& c : cuts) {

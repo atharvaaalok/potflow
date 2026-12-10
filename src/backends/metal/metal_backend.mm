@@ -343,20 +343,8 @@ private:
                 }
             }
         });
-        // Each point's part of its group: how many of the group's cuts come at or before it.
         ensure(field_part_, fp.mpad);
-        auto* part = static_cast<std::uint8_t*>(field_part_.contents);
-        parallel_for(fp.mpad / kTreeGroup, [&](std::size_t g) {
-            const std::size_t b = g * kTreeGroup;
-            auto cut = std::lower_bound(fp.cuts.begin(), fp.cuts.end(), b);
-            std::uint8_t q = 0;
-            for (std::size_t s = b; s < b + kTreeGroup; ++s) {
-                for (; cut != fp.cuts.end() && *cut == s; ++cut) {
-                    ++q;
-                }
-                part[s] = q;
-            }
-        });
+        std::memcpy(field_part_.contents, fp.part.data(), fp.mpad);
         params_.stride = static_cast<std::uint32_t>(fp.mpad);
         params_.theta = static_cast<float>(t.theta);
         run(dev_.velocity_tree, nullptr, static_cast<int>(fp.mpad), 1,
