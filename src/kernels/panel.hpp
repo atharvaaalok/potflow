@@ -142,9 +142,12 @@ template <class T>
 PF_FN T edge_log(T ra, T rb, T la, T lb, T g2, T len) {
     const auto spans = (la < T(0.0f)) & (lb > T(0.0f));  // foot of the perpendicular on the edge
     const T tiny = T(1e-20f) * len * len;
-    const T num = pf_select(spans, (ra - la) * (rb + lb), rb + pf_abs(lb));
-    const T den = pf_select(spans, pf_max(g2, tiny), pf_max(ra + pf_abs(la), tiny));
     const T sgn = pf_select(spans | (lb > T(0.0f)), T(1.0f), T(-1.0f));
+    // Off the edge la and lb have sgn's sign, so sgn l is |l|, exactly; at l = 0 it is the side the
+    // branch's own formula holds on, which derivatives (dual.hpp) need: the foot on an edge's end
+    // is common (a tip's cap, a box's faces).
+    const T num = pf_select(spans, (ra - la) * (rb + lb), rb + sgn * lb);
+    const T den = pf_select(spans, pf_max(g2, tiny), pf_max(ra + sgn * la, tiny));
     return sgn * pf_log(pf_div(num, den));
 }
 

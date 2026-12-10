@@ -102,6 +102,9 @@ TEST_CASE("dual numbers through the panel kernels match finite differences") {
         }
         check_pair(x);
     }
+    // p's foot on the end of edge c -> a, where the edge integral changes branches, as a wing
+    // tip's cap's centroids are for the panels along its edge.
+    check_pair({0, 0, 0, 0.1, 1, 0.05, 1, 0, 0, 0, -0.6, 0.3});
 }
 
 TEST_CASE("repair, mirror and wakes keep the maps back to the given mesh") {
