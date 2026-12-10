@@ -78,22 +78,6 @@ void shift_moments(const Vec3d& delta, const double* mc, double* ma, std::size_t
     }
 }
 
-// h^k for every term, and 0 in the slot kTreeTerms that stands for missing terms.
-void monomials(const Vec3d& h, double* pw) {
-    pw[0] = 1;
-    for (std::size_t i = 1; i < kTreeTerms; ++i) {
-        const auto& k1 = kTerms.minus1[i];
-        const int axis = k1[0] < kTreeTerms ? 0 : (k1[1] < kTreeTerms ? 1 : 2);
-        const double hc = axis == 0 ? h.x : (axis == 1 ? h.y : h.z);
-        pw[i] = pw[static_cast<std::size_t>(k1[static_cast<std::size_t>(axis)])] * hc;
-    }
-    pw[kTreeTerms] = 0;
-}
-
-}  // namespace
-
-namespace {
-
 // A group's interaction lists. Its points [begin, end) lie in a few leaves of their tree (cuts:
 // where leaves begin), which lie far apart where the group straddles subtrees: a cluster is far
 // from the group, and acts by expansion, if it is far from the ball about all its points or from
@@ -339,36 +323,23 @@ TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
         t.center[4 * a + 3] = static_cast<float>(r);
     }
 
-    // Each panel's integrals of h^k about its leaf's centre, by the 7-point rule exact for
-    // polynomials of degree 5 (Radon): the centroid and two triples of points.
+    // Each panel's integrals of h^k about its leaf's centre (pf::panel_integrals).
     static_assert(kTreeOrder <= 5, "the panel integrals are exact up to degree 5");
-    t.basis.assign(d.n * kTreeTerms, 0.0f);
+    t.basis.resize(d.n * kTreeTerms);
     parallel_for(t.nodes, [&](std::size_t a) {
         if (t.left[a] >= 0) {
             return;
         }
-        constexpr double r1 = 0.470142064105115, r2 = 0.101286507323456;
-        constexpr double w0 = 0.225, w1 = 0.132394152788506, w2 = 0.125939180544827;
         const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
+        auto v3 = [](const Vec3d& v) { return pf::make_v3(v.x, v.y, v.z); };
         for (std::uint32_t j = tree[a].begin; j < tree[a].end; ++j) {
             Vec3d v[3];
             vertices(d.panels[j], v);
-            const Vec3d v0 = v[0] - c, v1 = v[1] - c, v2 = v[2] - c;
-            auto at = [&](double b0, double b1) { return v0 * b0 + v1 * b1 + v2 * (1 - b0 - b1); };
-            const std::pair<Vec3d, double> points[7] = {
-                {at(1.0 / 3, 1.0 / 3), w0},     {at(r1, r1), w1}, {at(r1, 1 - 2 * r1), w1},
-                {at(1 - 2 * r1, r1), w1},       {at(r2, r2), w2}, {at(r2, 1 - 2 * r2), w2},
-                {at(1 - 2 * r2, r2), w2}};
-            double sum[kTreeTerms] = {};
-            for (const auto& [h, w] : points) {
-                double pw[kTreeTerms + 1];
-                monomials(h, pw);
-                for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                    sum[i] += w * pw[i];
-                }
-            }
+            const Vec3d g = (v[0] + v[1] + v[2]) / 3.0;
+            const pf::Moments<double> m = pf::panel_integrals(
+                v3(g - c), v3(v[0] - g), v3(v[1] - g), v3(v[2] - g), double(d.area[j]));
             for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                t.basis[j * kTreeTerms + i] = static_cast<float>(d.area[j] * sum[i]);
+                t.basis[j * kTreeTerms + i] = static_cast<float>(m.m[i]);
             }
         }
     });

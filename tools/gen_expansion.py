@@ -328,6 +328,30 @@ PF_FN Moments<T> monomials(V3<T> h) {
     return b;
 }
 
+// The integrals of h^k over a flat panel of area `area` about a centre: its centroid at h0 from
+// the centre and its vertices at h0 + o_i. Radon's 7-point rule, exact to degree 5, whose points,
+// as o_0 + o_1 + o_2 = 0, are the centroid and h0 + a o_i for two values of a.
+template <class T>
+PF_FN Moments<T> panel_integrals(V3<T> h0, V3<T> o0, V3<T> o1, V3<T> o2, T area) {
+    const T s = pf_sqrt(T(15.0f));  // the rule's constants in T's precision, from sqrt(15)
+    const T a1 = pf_div(T(1.0f) - s, T(7.0f)), a2 = pf_div(T(1.0f) + s, T(7.0f));
+    const T w0 = pf_div(T(9.0f), T(40.0f)) * area;
+    const T w1 = pf_div(T(155.0f) + s, T(1200.0f)) * area;
+    const T w2 = pf_div(T(155.0f) - s, T(1200.0f)) * area;
+    Moments<T> b = monomials(h0);
+    for (int i = 0; i < kExpansionTerms; ++i) {
+        b.m[i] *= w0;
+    }
+    const V3<T> o[3] = {o0, o1, o2};
+    for (int v = 0; v < 3; ++v) {
+        const Moments<T> m1 = monomials(h0 + o[v] * a1), m2 = monomials(h0 + o[v] * a2);
+        for (int i = 0; i < kExpansionTerms; ++i) {
+            b.m[i] += w1 * m1.m[i] + w2 * m2.m[i];
+        }
+    }
+    return b;
+}
+
 // The moments about a centre of a wake strip of unit strength in the frame where it streams along
 // z: its edge from h0 (relative to the centre) to h0 + l is a doublet layer of normal l x z, whose
 // integrals along the edge Gauss-Legendre's 3 points take exactly (to degree 5).

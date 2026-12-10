@@ -317,6 +317,43 @@ TEST_CASE("treecode expansion: Taylor series of 1/|r - h| in the treecode's term
     }
 }
 
+TEST_CASE("treecode expansion: a panel's integrals of h^k, exact to degree 5") {
+    // An exact rule gives a triangle's integrals as the sum of its four midpoint triangles'; the
+    // zeroth is its area and the first its area times its centroid.
+    using V = pf::V3<double>;
+    auto integrals = [](V a, V b, V c) {
+        const V g = (a + b + c) * (1.0 / 3);
+        const V n = pf::cross(b - a, c - a);
+        return pf::panel_integrals(g, a - g, b - g, c - g, 0.5 * std::sqrt(pf::dot(n, n)));
+    };
+    const V a = pf::make_v3(0.3, -0.2, 0.5), b = pf::make_v3(-0.4, 0.1, 0.2);
+    const V c = pf::make_v3(0.1, 0.6, -0.3);
+    const V ab = (a + b) * 0.5, bc = (b + c) * 0.5, ca = (c + a) * 0.5;
+    const pf::Moments<double> whole = integrals(a, b, c);
+    pf::Moments<double> parts{};
+    for (const pf::Moments<double>& m : {integrals(a, ab, ca), integrals(ab, b, bc),
+                                         integrals(ca, bc, c), integrals(ab, bc, ca)}) {
+        for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+            parts.m[i] += m.m[i];
+        }
+    }
+    const double area = whole.m[0];
+    for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+        CHECK(std::abs(whole.m[i] - parts.m[i]) < 1e-14);
+    }
+    const V g = (a + b + c) * (1.0 / 3);
+    const double gv[3] = {g.x, g.y, g.z};
+    for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+        const auto& k = detail::kTerms.k[i];
+        if (k[0] + k[1] + k[2] == 1) {
+            const std::size_t x = k[0] == 1 ? 0 : (k[1] == 1 ? 1 : 2);
+            CHECK(whole.m[i] == doctest::Approx(area * gv[x]).epsilon(1e-12));
+        }
+    }
+    const V n = pf::cross(b - a, c - a);
+    CHECK(area == doctest::Approx(0.5 * std::sqrt(pf::dot(n, n))).epsilon(1e-15));
+}
+
 TEST_CASE("treecode expansion: moment shifts and doublet layers") {
     // Point weights q_j at y_j: moments about c1, shifted to c2, equal the moments about c2.
     const std::vector<std::array<double, 4>> pts = {
