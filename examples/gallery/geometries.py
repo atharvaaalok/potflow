@@ -2,7 +2,8 @@
 
 Each builder returns (vertices, faces) as numpy arrays. Objects that stand on the ground are built
 together with their mirror image below z = 0: in potential flow the plane of symmetry is then a
-flat, frictionless ground, which the solver does not otherwise model.
+flat, frictionless ground. With mirrored=False they are built alone, standing on z = 0, for a
+solver with a symmetry plane there (which mirrors them itself and drops the faces on the ground).
 """
 from __future__ import annotations
 
@@ -41,8 +42,10 @@ def _mesh(size_max: float, size_min: float | None = None, curvature: int = 0):
     return coords.reshape(-1, 3), faces
 
 
-def _mirror_below_ground(dim_tags):
+def _mirror_below_ground(dim_tags, mirrored: bool = True):
     """Adds the mirror image of the entities about z = 0 and fuses everything into one solid."""
+    if not mirrored:
+        return dim_tags
     image = occ.copy(dim_tags)
     occ.mirror(image, 0, 0, 1, 0)
     fused, _ = occ.fuse(dim_tags, image)
@@ -204,7 +207,7 @@ def quadcopter(size: float = 0.004):
     return _mesh(size, size / 6, curvature=24)
 
 
-def ahmed(size: float = 0.015):
+def ahmed(size: float = 0.015, mirrored: bool = True):
     """An Ahmed body (1.044 m long, 25-degree rear slant) on four stilts, on the ground."""
     _start("ahmed")
     length, width, height, clearance = 1.044, 0.389, 0.288, 0.050
@@ -220,7 +223,7 @@ def ahmed(size: float = 0.015):
     stilts = [(3, occ.addCylinder(x, y, 0, 0, 0, clearance + 0.02, 0.015))
               for x in (0.21, 0.67) for y in (-0.1635, 0.1635)]
     on_ground, _ = occ.fuse(body, stilts)
-    _mirror_below_ground(on_ground)
+    _mirror_below_ground(on_ground, mirrored)
     return _mesh(size, size / 8, curvature=30)
 
 
@@ -235,24 +238,24 @@ BUILDINGS = [  # (x, y, length, width, height), metres; one cylindrical tower la
 TOWER = (120, 70, 20, 120)  # (x, y, radius, height)
 
 
-def buildings(size: float = 3.0):
+def buildings(size: float = 3.0, mirrored: bool = True):
     """A city block: a 180 m tower among lower buildings and a round tower, on the ground."""
     _start("buildings")
     for x, y, lx, ly, h in BUILDINGS:
-        occ.addBox(x - lx / 2, y - ly / 2, -h, lx, ly, 2 * h)
+        occ.addBox(x - lx / 2, y - ly / 2, -h if mirrored else 0, lx, ly, 2 * h if mirrored else h)
     x, y, r, h = TOWER
-    occ.addCylinder(x, y, -h, 0, 0, 2 * h, r)
+    occ.addCylinder(x, y, -h if mirrored else 0, 0, 0, 2 * h if mirrored else h, r)
     return _mesh(size, size / 4, curvature=40)
 
 
-def box(size: float = 0.035):
+def box(size: float = 0.035, mirrored: bool = True):
     """A 1 m cube standing on the floor."""
     _start("box")
-    occ.addBox(-0.5, -0.5, -1.0, 1.0, 1.0, 2.0)
+    occ.addBox(-0.5, -0.5, -1.0 if mirrored else 0.0, 1.0, 1.0, 2.0 if mirrored else 1.0)
     return _mesh(size)
 
 
-def table(size: float = 0.022):
+def table(size: float = 0.022, mirrored: bool = True):
     """A 1.6 m by 0.9 m table, 0.76 m high, with a 40 mm top and four 50 mm legs."""
     _start("table")
     lx, ly, h, t, leg, inset = 1.6, 0.9, 0.76, 0.04, 0.05, 0.05
@@ -261,7 +264,7 @@ def table(size: float = 0.022):
                            0, leg, leg, h - t + 0.01))
             for sx in (-1, 1) for sy in (-1, 1)]
     on_ground, _ = occ.fuse([(3, top)], legs)
-    _mirror_below_ground(on_ground)
+    _mirror_below_ground(on_ground, mirrored)
     return _mesh(size, size / 4)
 
 
