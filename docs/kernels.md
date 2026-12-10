@@ -255,7 +255,7 @@ solved to a residual of 1e-10 with exact kernels everywhere, float Cp differs fr
 2e-4 RMS but by 6e-3 to 7e-3 on the last panel before the trailing edge, where the surface gradient
 of the doublet strength is taken over a panel a few thousandths of the chord long.
 
-## GMRES on NVIDIA GPUs
+## GMRES and its preconditioner on GPUs
 
 The CUDA backend keeps GMRES's vectors on the GPU, in double and in the k-d tree's order of the
 panels (the iteration does not depend on the order). Each step downloads only the Hessenberg
@@ -269,3 +269,14 @@ trailing edge's panels from their neighbours (33 iterations on the 128,636-panel
 basis vector and updates the solution from them, so the float factors limit how fast it converges,
 not the residual it reaches. On the 129k-panel wing a block solve reads its 300 MB of factors in
 0.49 ms on an L40S, near the memory bandwidth, against 1.8 ms for an operator application.
+
+Apple GPUs share the host's memory, so GMRES stays on the host there and only the blocks are the
+GPU's: assembled, factored and solved by the same algorithms, with the vectors read and written in
+the unknowns' own order. Threadgroup memory (32 KB) holds the LU's panel but not U's new rows, so
+each thread of its trailing update takes 4 x 4 entries at a time, reading the panel's rows four at
+once and U's from the block's matrix: three times as fast as an entry at a time (M4 Max, the 12k-
+and 37k-panel wings' blocks: 4.7 and 9.7 ms against 1.5 and 3.3). Against the near-field ILU the
+blocks cut the wings' iterations by a quarter to a third (12 against 19 at 12k panels, 20 against
+28 at 129k) and their repeat solves by a third (129k: 121 ms against 181). Their factors take 4
+cap^2 bytes per block, 1.2 GB for the 329k-panel wing; where they would take more than half the
+GPU's working set the backend leaves preconditioning to the host's ILU.

@@ -138,18 +138,17 @@ Whole solves of one condition, in milliseconds: the first on a new mesh (setup i
 backend, preconditioner) and a repeated one on the same mesh. A NACA 0012 wing of aspect ratio 6 at
 4 degrees and a sphere, default options, the better of two runs
 ([`bench/solve_times.cpp`](bench/solve_times.cpp)). Iterations differ with the preconditioner:
-NVIDIA GPUs take the fewest, with dense blocks of nearby panels, and CPUs fewer than Apple GPUs,
-whose iterations cost too little to pay for a wider one.
+GPUs take the fewest, with dense blocks of nearby panels; CPUs use a near-field incomplete LU.
 
 | Case | Panels | Iterations, M4 Max CPU / c7i CPU / M4 Max GPU / L40S | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|---:|
 | Sphere | 5,120 | 3 / 3 / 4 / 3 | 10 / 9 | 4 / 2 | 10 / 5 | 5 / 1 |
 | Sphere | 20,480 | 3 / 3 / 3 / 3 | 29 / 24 | 9 / 3 | 29 / 17 | 16 / 4 |
 | Sphere | 81,920 | 3 / 3 / 3 / 3 | 126 / 103 | 34 / 10 | 139 / 84 | 70 / 8 |
-| Wing | 12,476 | 16 / 15 / 23 / 14 | 89 / 67 | 24 / 15 | 108 / 67 | 23 / 10 |
-| Wing | 37,244 | 20 / 18 / 25 / 16 | 384 / 324 | 66 / 45 | 393 / 238 | 53 / 14 |
-| Wing | 128,636 | 24 / 24 / 28 / 20 | 1,749 / 1,617 | 237 / 172 | 1,348 / 994 | 187 / 50 |
-| Wing | 328,700 | 28 / 26 / 34 / 25 | 5,681 / 5,297 | 683 / 518 | 3,727 / 2,800 | 513 / 146 |
+| Wing | 12,476 | 16 / 15 / 12 / 14 | 89 / 67 | 20 / 13 | 108 / 67 | 23 / 10 |
+| Wing | 37,244 | 20 / 18 / 17 / 16 | 384 / 324 | 57 / 38 | 393 / 238 | 53 / 14 |
+| Wing | 128,636 | 24 / 24 / 20 / 20 | 1,749 / 1,617 | 182 / 121 | 1,348 / 994 | 187 / 50 |
+| Wing | 328,700 | 28 / 26 / 26 / 25 | 5,681 / 5,297 | 552 / 383 | 3,727 / 2,800 | 513 / 146 |
 
 The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
 c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs only do the setup
@@ -162,10 +161,10 @@ clusters act through a treecode (Cartesian Taylor expansions of order 4, opening
 grows as n log n instead of n². At 128,636 panels one takes 4.4 ms on the M4 Max GPU (59 ms with
 direct sums), 1.8 ms on the L40S (16.9 ms) and 36 ms on the c7i; at 801,596 panels, 12 ms on the
 L40S (481 ms). A preconditioner keeps GMRES short: the 128,636-panel wing takes 116 iterations
-without it. On CPUs and Apple GPUs it is a near-field incomplete LU (panels within 2 panel radii on
-CPUs, 1 on GPUs), factored and applied on all cores in nested-dissection order. On NVIDIA GPUs it is
-restricted additive Schwarz: clusters of up to 256 panels, each with the panels within one panel
-size of it (up to 384 in all), as dense blocks the GPU assembles, factors and solves.
+without it. On CPUs it is a near-field incomplete LU (panels within 2 panel radii), factored and
+applied on all cores in nested-dissection order. On GPUs it is restricted additive Schwarz:
+clusters of up to 256 panels, each with the panels within one panel size of it (up to 384 in all),
+as dense blocks the GPU assembles, factors and solves.
 The default backend, `auto`, picks a GPU from 5,000 panels. Sweeps with fixed wakes cost at most
 three solves (six with body rotation) however many conditions they hold. The benchmarks are in
 [`bench/`](bench).
