@@ -189,12 +189,12 @@ with respect to the direction is the turn of its other derivatives.
 Through the treecode, a cluster's terms depend on its panels' vertices through its moments and
 through its centre, the middle of the panels' bounding box. The truncated expansion, the sum over
 |k| <= p of a_k(x - c) m_k(c), depends on the centre c only through its truncation: its derivative
-telescopes to the first order left out, the sum over |k| = p of (k_i + 1) a_(k + e_i) m_k. So on the
-CPU and Metal backends the transposed far passes carry each cluster's adjoint expansion one order
-further, and the centre's derivative goes half each to the box's least and greatest vertices along
-each axis (the CUDA backend still holds the centres fixed). Held fixed, they left the gradient
-inconsistent with the solve by the expansions' truncation: at `tree_theta` 0.7 a rigid move, which
-changes no force, had a derivative of 2e-4 of the derivatives' size, against 1e-6 from rounding.
+telescopes to the first order left out, the sum over |k| = p of (k_i + 1) a_(k + e_i) m_k. So the
+transposed far passes carry each cluster's adjoint expansion one order further, and the centre's
+derivative goes half each to the box's least and greatest vertices along each axis. Held fixed, they
+left the gradient inconsistent with the solve by the expansions' truncation: at `tree_theta` 0.7 a
+rigid move, which changes no force, had a derivative of 2e-4 of the derivatives' size, against 1e-6
+from rounding.
 
 ### Held fixed
 
