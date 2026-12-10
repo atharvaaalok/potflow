@@ -154,11 +154,12 @@ struct Device {
         CUfunction far = nullptr, strip_far = nullptr, near = nullptr, near_source = nullptr,
                    strip_near = nullptr, dense = nullptr, dense_source = nullptr,
                    shape_targets = nullptr, shape_sources = nullptr, shape_strips = nullptr,
-                   dense_shape = nullptr;
+                   dense_shape = nullptr, far_ext = nullptr, strip_far_ext = nullptr;
     } plain_t, sheets_t;
     CUfunction push_t = nullptr, leaf_t = nullptr, strip_moments_t = nullptr, correct_t = nullptr,
                strip_strengths_t = nullptr, fold_t = nullptr, to_lambda = nullptr,
-               block_solve_t = nullptr, leaf_shape = nullptr, target_terms = nullptr;
+               block_solve_t = nullptr, leaf_shape = nullptr, target_terms = nullptr,
+               centres_shape = nullptr;
     CUfunction field_t = nullptr, field_shape = nullptr;  // field.cu's
     std::string name;
     std::size_t threads = 0;  // resident threads the GPU can hold
@@ -238,6 +239,8 @@ struct Device {
                 {&g->shape_sources, "pf_shape_sources" + version},
                 {&g->shape_strips, "pf_shape_strips" + version},
                 {&g->dense_shape, "pf_dense_shape_t" + version},
+                {&g->far_ext, "pf_far_ext_t" + version},
+                {&g->strip_far_ext, "pf_strip_far_ext_t" + version},
             };
             for (const auto& [fn, kernel] : kernels) {
                 if (api.cuModuleGetFunction(fn, mod, kernel.c_str()) != 0) {
@@ -281,6 +284,7 @@ struct Device {
             {&to_lambda, "pf_to_lambda"},
             {&block_solve_t, "pf_block_solve_t"},
             {&leaf_shape, "pf_leaf_shape"},
+            {&centres_shape, "pf_centres_shape"},
             {&target_terms, "pf_target_terms"},
             {&field_t, "pf_field_t"},
             {&field_shape, "pf_field_shape"},
@@ -442,7 +446,7 @@ struct AdjointArgs {
     std::uint32_t count, dense;
     CUdeviceptr lambda, tx, ty, tz, qn, panels, area, range, centre, strips;
     float frame[9];
-    CUdeviceptr out, mu, sigma, sw;
+    CUdeviceptr out, mu, sigma, sw, top;
 };
 
 // field.cu's FieldAdjoint.
@@ -450,6 +454,7 @@ struct FieldAdjoint {
     CUdeviceptr w, self, L, SL, zm, zs, zw, gv, gs, gt, gx;
     std::uint32_t npad;
     float lam;
+    CUdeviceptr T, ST;
 };
 
 class CudaKrylov;
@@ -781,24 +786,29 @@ public:
             gs = x.out = zeroed(a.gs, 6 * ns);
             gather(&Device::Gradients::shape_strips, a.strip_near, x);
         }
-        // The far field's adjoint expansions: the operators', then the flow field's.
-        CUdeviceptr L = 0, SL = 0;
+        // The far field's adjoint expansions, the operators' then the flow field's: L to order p,
+        // and T of order p + 1 for the clusters' centres.
+        CUdeviceptr L = 0, SL = 0, T = 0, ST = 0;
         if (tc != nullptr) {
             L = zeroed(a.L, tc->nodes * kTreeTerms);
             SL = strip_nodes > 0 ? zeroed(a.SL, strip_nodes * kTreeTerms) : 0;
+            T = zeroed(a.T, tc->nodes * kTreeTop);
+            ST = strip_nodes > 0 ? zeroed(a.ST, strip_nodes * kTreeTop) : 0;
         }
         if (tree_) {
             x.out = L;
+            x.top = T;
             x.centre = tree_args_.centre;
-            gather(&Device::Gradients::far, a.far, x);
+            gather(&Device::Gradients::far_ext, a.far, x);
             if (strip_nodes > 0) {
                 x.out = SL;
+                x.top = ST;
                 x.centre = tree_args_.strip_centre;
-                gather(&Device::Gradients::strip_far, a.strip_far, x);
+                gather(&Device::Gradients::strip_far_ext, a.strip_far, x);
             }
         }
         std::vector<double> at_points;  // the field points' d/dx and strips' moments (6 each)
-        const FieldOut fo{x, gv, gs, gt, L, SL};
+        const FieldOut fo{x, gv, gs, gt, L, SL, T, ST};
         if (!sheet_at.empty()) {
             (void)field_shape(*ft, sheet_at.data(), sheet_at.size(), sheet_g.data(),
                               sheet_self.data(), fo);
@@ -813,6 +823,10 @@ public:
             auto count = static_cast<std::uint32_t>(tc->leaves.size());
             void* args[] = {&leaves, &range, &centre, &dp, &L, &x.mu, &x.sigma, &gv, &count};
             run(dev_.leaf_shape, groups(tc->leaves.size() * kLeafSize * 9), 1, args);
+            CUdeviceptr moments = moments_.get(), extreme = a.extreme.upload(tc->extreme);
+            auto nodes = static_cast<std::uint32_t>(tc->nodes);
+            void* cargs[] = {&T, &moments, &extreme, &gv, &nodes};
+            run(dev_.centres_shape, groups(tc->nodes), 1, cargs);
         }
         {
             CUdeviceptr own = own_q.empty() ? 0 : a.fw.upload(own_q);
@@ -849,6 +863,9 @@ public:
         if (strip_nodes > 0) {
             const std::vector<double> SLh = download(SL, strip_nodes * kTreeTerms);
             moment += strip_moments_shape(d_, *tc, SLh.data(), sw.data(), gsh.data());
+            strip_centres_shape(
+                *tc, download(ST, strip_nodes * kTreeTop).data(),
+                download<float>(strip_moments_.get(), strip_nodes * kTreeTerms).data(), gsh.data());
         }
         store_shape(d_, seeds, grad, gsh.data(), moment, out);
         for (std::size_t p = 0; p < seeds.m; ++p) {
@@ -879,10 +896,13 @@ private:
     struct Adjoint {
         explicit Adjoint(Device& dev)
             : far(dev), near(dev), strip_near(dev), strip_far(dev), lambda(dev), z(dev), zw(dev),
-              L(dev), SL(dev), gv(dev), gs(dev), fw(dev), fself(dev), fz(dev), fy(dev), fgx(dev) {}
+              L(dev), SL(dev), T(dev), ST(dev), extreme(dev), gv(dev), gs(dev), fw(dev),
+              fself(dev), fz(dev), fy(dev), fgx(dev) {}
         Chunks far, near, strip_near, strip_far;
         DeviceBuffer lambda;          // float, npad
         DeviceBuffer z, zw, L, SL;  // double: per panel, strip, cluster term, strip cluster term
+        DeviceBuffer T, ST;         // shape's: per cluster and strip cluster, terms of order p + 1
+        DeviceBuffer extreme;       //   and the clusters' boxes' extreme vertices (6 each)
         DeviceBuffer gv, gs;        // shape's: 9 per panel, 6 per strip
         // The flow field's: its sorted points' weights and own panels, the sources' sums, the
         // unknowns' two fields, the points' shape terms (6 each).
@@ -1141,10 +1161,10 @@ private:
     }
 
     // Where the flow field's shape terms go: shape's arguments (the strengths), its panels' and
-    // strips' sums, its targets' and its clusters' expansions.
+    // strips' sums, its targets' and its clusters' expansions (to order p, and of order p + 1).
     struct FieldOut {
         AdjointArgs x;
-        CUdeviceptr gv, gs, gt, L, SL;
+        CUdeviceptr gv, gs, gt, L, SL, T, ST;
     };
 
     // The flow field's shape terms at count points (the problem solved's frame) weighted by w,
@@ -1158,6 +1178,7 @@ private:
         FieldAdjoint fx = field_weights(a, fa.stride, count, w, self);
         fx.lam = -1.0f;
         fx.L = o.L, fx.SL = o.SL, fx.gv = o.gv, fx.gs = o.gs, fx.gt = o.gt;
+        fx.T = o.T, fx.ST = o.ST;
         fx.gx = self == nullptr ? zeroed(a.fgx, 6 * fa.stride) : 0;
         CUdeviceptr dp = panels_.get(), dst = strips_.get();
         AdjointArgs x = o.x;

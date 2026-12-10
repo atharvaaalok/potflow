@@ -1286,6 +1286,12 @@ TEST_CASE("gradients through the treecode: a rigid move changes no force") {
 #if defined(POTFLOW_HAVE_METAL)
     tree_rigid(Backend::Metal);
 #endif
+#if defined(POTFLOW_HAVE_CUDA)
+    const TriMesh probe = shapes::naca_wing("2412", 1, 4, 16, 12);
+    if (cuda_backend(detail::build_geometry(probe, true, {}), {})) {
+        tree_rigid(Backend::Cuda);
+    }
+#endif
 }
 
 namespace {

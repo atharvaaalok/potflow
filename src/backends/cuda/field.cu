@@ -26,6 +26,8 @@ struct FieldAdjoint {
     double* gx;       //   per sorted point without self: d/dx, then the strips' moments (6)
     unsigned npad;
     float lam;  // 1 (pf_field_t) or -1 (pf_field_shape)
+    double* T;  // pf_field_shape: per cluster, the terms of order p + 1 of its expansion (kTop)
+    double* ST; //   per strip cluster, likewise
 };
 
 namespace {
@@ -44,6 +46,30 @@ __device__ __forceinline__ void add_expansion(double* out, float (&acc)[32],
         const float v = warp_sum(tail[k]);
         if (lane == k && v != 0.0f) {
             atomicAdd(&out[32 + k], static_cast<double>(v));
+        }
+    }
+}
+
+// The same to order p + 1 (pf_field_shape's): ak's terms times lw, those to order p into out and
+// those of order p + 1 into top.
+__device__ __forceinline__ void add_expansion_ext(double* out, double* top,
+                                                  const pf::TaylorExt<float>& ak, float lw,
+                                                  unsigned lane) {
+    float acc[32];
+#pragma unroll
+    for (unsigned k = 0; k < 32; ++k) {
+        acc[k] = lw * ak.a[k];
+    }
+    const float s = reduce_scatter(acc, lane);
+    if (s != 0.0f) {
+        atomicAdd(&out[lane], static_cast<double>(s));
+    }
+#pragma unroll
+    for (unsigned k = 32; k < pf::kExpansionExt; ++k) {  // by warp sums, as far_t's
+        const float v = warp_sum(lw * ak.a[k]);
+        if (lane == k - 32 && v != 0.0f) {
+            atomicAdd(k < pf::kExpansionTerms ? &out[k] : &top[k - pf::kExpansionTerms],
+                      static_cast<double>(v));
         }
     }
 }
@@ -121,18 +147,26 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
             cr.w <= fa.theta * (sqrtf(fmaf(px, px, fmaf(py, py, pz * pz))) - p.w);
         if (far_all || __all_sync(0xffffffffu, far_part)) {
             const float rx = tg.x - cr.x, ry = tg.y - cr.y, rz = tg.z - cr.z;
-            const pf::Taylor<float> ak = pf::taylor_derivative(
-                make_v3(rx, ry, rz), rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz))), tg.q);
-            float acc[32], tail[kTail];
+            const V3<float> r = make_v3(rx, ry, rz);
+            const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
+            if constexpr (Shape) {
+                add_expansion_ext(fx.L + static_cast<size_t>(a) * pf::kExpansionTerms,
+                                  fx.T + static_cast<size_t>(a) * kTop,
+                                  pf::taylor_derivative_ext(r, inv_r, tg.q), lw, lane);
+            } else {
+                const pf::Taylor<float> ak = pf::taylor_derivative(r, inv_r, tg.q);
+                float acc[32], tail[kTail];
 #pragma unroll
-            for (unsigned k = 0; k < 32; ++k) {
-                acc[k] = lw * ak.a[k];
-            }
+                for (unsigned k = 0; k < 32; ++k) {
+                    acc[k] = lw * ak.a[k];
+                }
 #pragma unroll
-            for (unsigned k = 0; k < kTail; ++k) {
-                tail[k] = lw * ak.a[32 + k];
+                for (unsigned k = 0; k < kTail; ++k) {
+                    tail[k] = lw * ak.a[32 + k];
+                }
+                add_expansion(fx.L + static_cast<size_t>(a) * pf::kExpansionTerms, acc, tail,
+                              lane);
             }
-            add_expansion(fx.L + static_cast<size_t>(a) * pf::kExpansionTerms, acc, tail, lane);
             if constexpr (Shape) {
                 if (live) {
                     target_cluster<true>(
@@ -214,20 +248,28 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
             cr.w <= fa.strip_theta * (ray(p.x - cr.x, p.y - cr.y, p.z - cr.z) - p.w);
         if (far_all || __all_sync(0xffffffffu, far_part)) {
             const float rx = tg.x - cr.x, ry = tg.y - cr.y, rz = tg.z - cr.z;
-            pf::Taylor<float> ak = pf::strip_taylor_derivative(
-                to_frame(f, rx, ry, rz), rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz))),
-                to_frame(f, tg.q.x, tg.q.y, tg.q.z));
-            ak.a[0] = 0.0f;  // no monopole moment
-            float acc[32], tail[kTail];
+            const V3<float> r = to_frame(f, rx, ry, rz), q = to_frame(f, tg.q.x, tg.q.y, tg.q.z);
+            const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
+            if constexpr (Shape) {
+                pf::TaylorExt<float> ak = pf::strip_taylor_derivative_ext(r, inv_r, q);
+                ak.a[0] = 0.0f;  // no monopole moment
+                add_expansion_ext(fx.SL + static_cast<size_t>(a) * pf::kExpansionTerms,
+                                  fx.ST + static_cast<size_t>(a) * kTop, ak, lw, lane);
+            } else {
+                pf::Taylor<float> ak = pf::strip_taylor_derivative(r, inv_r, q);
+                ak.a[0] = 0.0f;  // no monopole moment
+                float acc[32], tail[kTail];
 #pragma unroll
-            for (unsigned k = 0; k < 32; ++k) {
-                acc[k] = lw * ak.a[k];
-            }
+                for (unsigned k = 0; k < 32; ++k) {
+                    acc[k] = lw * ak.a[k];
+                }
 #pragma unroll
-            for (unsigned k = 0; k < kTail; ++k) {
-                tail[k] = lw * ak.a[32 + k];
+                for (unsigned k = 0; k < kTail; ++k) {
+                    tail[k] = lw * ak.a[32 + k];
+                }
+                add_expansion(fx.SL + static_cast<size_t>(a) * pf::kExpansionTerms, acc, tail,
+                              lane);
             }
-            add_expansion(fx.SL + static_cast<size_t>(a) * pf::kExpansionTerms, acc, tail, lane);
             if constexpr (Shape) {
                 if (live) {
                     target_strip_cluster<true>(

@@ -36,11 +36,13 @@ struct AdjointArgs {
     const float* mu;
     const float* sigma;
     const float* sw;
+    double* top;  // the far passes' to order p + 1 (_ext): per cluster, the terms of order p + 1
 };
 
 namespace {
 
 constexpr unsigned kWarps = kGroup / 32;
+constexpr unsigned kTop = pf::kExpansionExt - pf::kExpansionTerms;  // terms of order p + 1
 
 // The exact kernels' derivatives along q (near_doublet_q, near_source_q) with the target by value:
 // the transposes' target changes from pair to pair, and by reference each call would store it to
@@ -131,8 +133,9 @@ __device__ __forceinline__ float reduce_scatter(float (&v)[32], unsigned lane) {
 
 // Cluster (strip cluster, Strips) c.item's adjoint expansion from the chunk's targets: the sum of
 // lambda_i times the expansion's terms at target i (their derivatives along q at Neumann rows),
-// the transposes of tree_sums' far part and strip_tree_sums'.
-template <bool Sheets, bool Strips>
+// the transposes of tree_sums' far part and strip_tree_sums'. Ext (gradients' shape pass): to
+// order p + 1, those of order p + 1 into a.top, for the clusters' centres.
+template <bool Sheets, bool Strips, bool Ext = false>
 __device__ __forceinline__ void far_t(const AdjointArgs& a, const Params& prm) {
     Chunk c;
     if (!warp_chunk(a, c)) {
@@ -140,7 +143,8 @@ __device__ __forceinline__ void far_t(const AdjointArgs& a, const Params& prm) {
     }
     const unsigned lane = threadIdx.x % 32;
     const float4 cc = __ldg(&a.centre[c.item]);
-    constexpr unsigned kTail = pf::kExpansionTerms - 32;
+    constexpr unsigned kTerms = Ext ? pf::kExpansionExt : pf::kExpansionTerms;
+    constexpr unsigned kTail = kTerms - 32;
     float acc[32], tail[kTail];  // the terms past the 32nd
 #pragma unroll
     for (unsigned k = 0; k < 32; ++k) {
@@ -158,27 +162,52 @@ __device__ __forceinline__ void far_t(const AdjointArgs& a, const Params& prm) {
         }
         const Target t = target<Sheets>(a.tx, a.ty, a.tz, prm, a.qn, i);
         const float rx = t.x - cc.x, ry = t.y - cc.y, rz = t.z - cc.z;
-        pf::Taylor<float> ak;
+        const auto add = [&](const auto& ak) {
+#pragma unroll
+            for (unsigned k = 0; k < 32; ++k) {
+                acc[k] = fmaf(lam, ak.a[k], acc[k]);
+            }
+#pragma unroll
+            for (unsigned k = 0; k < kTail; ++k) {
+                tail[k] = fmaf(lam, ak.a[32 + k], tail[k]);
+            }
+        };
         if constexpr (Strips) {
             const V3<float> r = to_frame(a.frame, rx, ry, rz);
             const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
-            if (Sheets && t.neumann) {
-                ak = pf::strip_taylor_derivative(r, inv_r,
-                                                 to_frame(a.frame, t.q.x, t.q.y, t.q.z));
+            const bool q = Sheets && t.neumann;
+            if constexpr (Ext) {  // each branch its own: 56 terms merged would go to the stack
+                if (q) {
+                    pf::TaylorExt<float> ak = pf::strip_taylor_derivative_ext(
+                        r, inv_r, to_frame(a.frame, t.q.x, t.q.y, t.q.z));
+                    ak.a[0] = 0.0f;  // no monopole moment
+                    add(ak);
+                } else {
+                    pf::TaylorExt<float> ak = pf::strip_taylor_ext(r, inv_r);
+                    ak.a[0] = 0.0f;
+                    add(ak);
+                }
             } else {
-                ak = pf::strip_taylor(r, inv_r);
+                pf::Taylor<float> ak;
+                if (q) {
+                    ak = pf::strip_taylor_derivative(r, inv_r,
+                                                     to_frame(a.frame, t.q.x, t.q.y, t.q.z));
+                } else {
+                    ak = pf::strip_taylor(r, inv_r);
+                }
+                ak.a[0] = 0.0f;  // no monopole moment
+                add(ak);
             }
-            ak.a[0] = 0.0f;  // no monopole moment
+        } else if constexpr (Ext) {
+            const V3<float> r = make_v3(rx, ry, rz);
+            const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
+            if (Sheets && t.neumann) {
+                add(pf::taylor_derivative_ext(r, inv_r, t.q));
+            } else {
+                add(pf::taylor_ext(r, inv_r));
+            }
         } else {
-            ak = expansion<Sheets>(t, rx, ry, rz);
-        }
-#pragma unroll
-        for (unsigned k = 0; k < 32; ++k) {
-            acc[k] = fmaf(lam, ak.a[k], acc[k]);
-        }
-#pragma unroll
-        for (unsigned k = 0; k < kTail; ++k) {
-            tail[k] = fmaf(lam, ak.a[32 + k], tail[k]);
+            add(expansion<Sheets>(t, rx, ry, rz));
         }
     }
     double* out = a.out + static_cast<size_t>(c.item) * pf::kExpansionTerms;
@@ -186,11 +215,16 @@ __device__ __forceinline__ void far_t(const AdjointArgs& a, const Params& prm) {
     if (s != 0.0f) {
         atomicAdd(&out[lane], static_cast<double>(s));
     }
+    // The terms past the 32nd by warp sums (Ext's 24 padded and scattered as acc went to local
+    // memory).
+    double* top = Ext ? a.top + static_cast<size_t>(c.item) * kTop : nullptr;
 #pragma unroll
     for (unsigned k = 0; k < kTail; ++k) {
         const float v = warp_sum(tail[k]);
         if (lane == k && v != 0.0f) {
-            atomicAdd(&out[32 + k], static_cast<double>(v));
+            const unsigned term = 32 + k;
+            atomicAdd(term < pf::kExpansionTerms ? &out[term] : &top[term - pf::kExpansionTerms],
+                      static_cast<double>(v));
         }
     }
 }
@@ -358,6 +392,14 @@ __device__ __forceinline__ void strip_near_t(const AdjointArgs& a, const Params&
     extern "C" __global__ void __launch_bounds__(kGroup)                                          \
         pf_strip_far_t##NAME(AdjointArgs a, Params prm) {                                         \
         far_t<Sheets, true>(a, prm);                                                              \
+    }                                                                                             \
+    extern "C" __global__ void __launch_bounds__(kGroup)                                          \
+        pf_far_ext_t##NAME(AdjointArgs a, Params prm) {                                           \
+        far_t<Sheets, false, true>(a, prm);                                                       \
+    }                                                                                             \
+    extern "C" __global__ void __launch_bounds__(kGroup)                                          \
+        pf_strip_far_ext_t##NAME(AdjointArgs a, Params prm) {                                     \
+        far_t<Sheets, true, true>(a, prm);                                                        \
     }                                                                                             \
     extern "C" __global__ void __launch_bounds__(kGroup)                                          \
         pf_near_t##NAME(AdjointArgs a, Params prm) {                                              \

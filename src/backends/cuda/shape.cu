@@ -704,6 +704,43 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     gv[static_cast<size_t>(j) * 9 + c] += f;
 }
 
+// The clusters' centres' terms (as treecode.cpp's tree_centres_shape): each centre's derivative,
+// its adjoint expansion's terms of order p + 1, T (kTop a cluster), contracted with its moments
+// of order p (A mu's less S sigma's, so negated), goes half to the least and half to the greatest
+// of its panels' vertices along each axis, extreme's (6 a cluster, vertex 3 j + k of sorted panel
+// j). Term (k0, k1, k2) of order o is the o (o + 1) (o + 2) / 6 + x (x + 1) / 2 + x - k1'th, with
+// x = o - k0. A thread per cluster.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_centres_shape(const double* __restrict__ T, const float* __restrict__ moments,
+                     const unsigned* __restrict__ extreme, double* __restrict__ gv,
+                     unsigned nodes) {
+    const unsigned a = blockIdx.x * kGroup + threadIdx.x;
+    if (a >= nodes) {
+        return;
+    }
+    constexpr unsigned p = pf::kExpansionOrder, first = p * (p + 1) * (p + 2) / 6;
+    const double* t = T + static_cast<size_t>(a) * kTop;
+    const float* m = moments + static_cast<size_t>(a) * pf::kExpansionTerms + first;
+    double g[3] = {0.0, 0.0, 0.0};
+#pragma unroll
+    for (unsigned x = 0; x <= p; ++x) {
+#pragma unroll
+        for (unsigned k1 = 0; k1 <= x; ++k1) {
+            const unsigned at = x * (x + 1) / 2 + x - k1, up = (x + 1) * (x + 2) / 2 + x - k1;
+            const double mk = -static_cast<double>(m[at]);
+            g[0] = fma(static_cast<double>(p - x + 1) * mk, t[at], g[0]);  // k + e_x: as k
+            g[1] = fma(static_cast<double>(k1 + 1) * mk, t[up], g[1]);
+            g[2] = fma(static_cast<double>(x - k1 + 1) * mk, t[up + 1], g[2]);
+        }
+    }
+    const unsigned* ex = extreme + 6 * static_cast<size_t>(a);
+#pragma unroll
+    for (unsigned c = 0; c < 3; ++c) {
+        atomicAdd(&gv[3 * static_cast<size_t>(ex[2 * c]) + c], 0.5 * g[c]);
+        atomicAdd(&gv[3 * static_cast<size_t>(ex[2 * c + 1]) + c], 0.5 * g[c]);
+    }
+}
+
 // Each unknown's terms the kernels leave out (as shape_terms.cpp's add_target_terms): its target
 // moving with its panel's centroid (a third of d/dt, gt's first three rows, to each vertex), a
 // Neumann row's scale q moving with it (d/dq, gt's next three, its cotangent), its own source's
