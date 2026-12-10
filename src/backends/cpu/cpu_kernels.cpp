@@ -363,15 +363,13 @@ auto source_kernels(const Data& d, const Targets& b, std::size_t i0) {
     return std::make_pair(far, near);
 }
 
-// Adds the wake strips with strengths sw (K x strips).
+// Adds the wake strips [w0, w1) with strengths sw (K x strips), without flushing.
 template <int K, Rows R>
-void add_strips(Sums<K>& sums, const Data& d, const Targets& b, const float* sw) {
+void add_strip_range(Sums<K>& sums, const Data& d, const Targets& b, const float* sw,
+                     std::size_t w0, std::size_t w1) {
     const std::size_t ns = d.strips.size();
-    if (ns == 0) {
-        return;
-    }
     const V e = broadcast(d.dir);
-    for (std::size_t w = 0; w < ns; ++w) {
+    for (std::size_t w = w0; w < w1; ++w) {
         const StripRecord& st = d.strips[w];
         const V da = (broadcast(st.a) - b.t) + (broadcast(st.a_lo) - b.tl);
         const V l = broadcast(st.l);
@@ -385,6 +383,61 @@ void add_strips(Sums<K>& sums, const Data& d, const Targets& b, const float* sw)
         for (int c = 0; c < K; ++c) {
             sums.part[c] = sums.part[c] + om * B(sw[static_cast<std::size_t>(c) * ns + w]);
         }
+    }
+}
+
+// Adds every wake strip.
+template <int K, Rows R>
+void add_strips(Sums<K>& sums, const Data& d, const Targets& b, const float* sw) {
+    if (d.strips.empty()) {
+        return;
+    }
+    add_strip_range<K, R>(sums, d, b, sw, 0, d.strips.size());
+    sums.flush(nullptr, 0, [](std::size_t) { return B(0.0f); });
+}
+
+// r in the frame where the wake streams along z (rows f).
+V to_frame(const V f[3], const V& r) {
+    return pf::make_v3(pf::dot(f[0], r), pf::dot(f[1], r), pf::dot(f[2], r));
+}
+
+// Adds group g's wake strips by the treecode: its strip clusters' expansions (moments smo,
+// (vector, node, term)), values or at Neumann lanes derivatives along q, and its near strips.
+template <int K, Rows R>
+void add_strip_tree(Sums<K>& sums, const Data& d, const TreeCode& tc, const float* smo,
+                    std::size_t g, const Targets& b, const float* sw) {
+    if (tc.strip_nodes == 0) {
+        return;
+    }
+    const V f[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
+    const V q = to_frame(f, b.q);
+    for (std::uint32_t k = tc.strip_far_offset[g]; k < tc.strip_far_offset[g + 1]; ++k) {
+        const std::size_t a = tc.strip_far[k];
+        const V r = to_frame(f, b.t - broadcast(&tc.strip_center[4 * a]));
+        const B inv_r = pf::pf_rsqrt(pf::dot(r, r));
+        pf::Taylor<B> ak;
+        if constexpr (R == Rows::Dirichlet) {
+            ak = pf::strip_taylor(r, inv_r);
+        } else if constexpr (R == Rows::Neumann) {
+            ak = pf::strip_taylor_derivative(r, inv_r, q);
+        } else {
+            const pf::Taylor<B> value = pf::strip_taylor(r, inv_r);
+            ak = pf::strip_taylor_derivative(r, inv_r, q);
+            for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                ak.a[i] = pf::pf_select(b.neumann, ak.a[i], value.a[i]);
+            }
+        }
+        for (int c = 0; c < K; ++c) {
+            const float* mc = smo + (static_cast<std::size_t>(c) * tc.strip_nodes + a) * kTreeTerms;
+            B v = ak.a[1] * B(mc[1]);  // a doublet layer has no monopole moment
+            for (std::size_t i = 2; i < kTreeTerms; ++i) {
+                v = v + ak.a[i] * B(mc[i]);
+            }
+            sums.part[c] = sums.part[c] + v;
+        }
+    }
+    for (std::uint32_t k = tc.strip_near_offset[g]; k < tc.strip_near_offset[g + 1]; k += 2) {
+        add_strip_range<K, R>(sums, d, b, sw, tc.strip_near[k], tc.strip_near[k + 1]);
     }
     sums.flush(nullptr, 0, [](std::size_t) { return B(0.0f); });
 }
@@ -446,8 +499,8 @@ void source_k(const Data& d, const float* sigma, double* out) {
 
 // The treecode versions: a group's far clusters by expansion, its near leaves panel by panel.
 template <int K>
-void apply_tree_k(const Data& d, const TreeCode& tc, const float* mo, const float* s,
-                  const float* sw, double* y) {
+void apply_tree_k(const Data& d, const TreeCode& tc, const float* mo, const float* smo,
+                  const float* s, const float* sw, double* y) {
     for_batches(d.npad, [&](std::size_t i0) {
         const Targets b = load_targets(d, i0);
         const std::size_t g = i0 / kTreeGroup;
@@ -459,7 +512,7 @@ void apply_tree_k(const Data& d, const TreeCode& tc, const float* mo, const floa
                 add_panels(sums, s, d.n, tc.near[q], tc.near[q + 1], far, near);
             }
             sums.flush(s, d.n, near);
-            add_strips<K, R>(sums, d, b, sw);
+            add_strip_tree<K, R>(sums, d, tc, smo, g, b, sw);
             sums.store(y, d.npad, i0);
         });
     });
@@ -516,9 +569,9 @@ struct SourceFn {
 };
 template <int K>
 struct ApplyTreeFn {
-    static void run(const Data& d, const TreeCode* tc, const float* mo, const float* s,
-                    const float* sw, double* y) {
-        apply_tree_k<K>(d, *tc, mo, s, sw, y);
+    static void run(const Data& d, const TreeCode* tc, const float* mo, const float* smo,
+                    const float* s, const float* sw, double* y) {
+        apply_tree_k<K>(d, *tc, mo, smo, s, sw, y);
     }
 };
 template <int K>
@@ -546,12 +599,13 @@ void source(const Data& d, const float* sigma, double* b, int k) {
     }
 }
 
-void apply_tree(const Data& d, const TreeCode& tc, const float* mo, const float* s,
-                const float* sw, double* y, int k) {
+void apply_tree(const Data& d, const TreeCode& tc, const float* mo, const float* smo,
+                const float* s, const float* sw, double* y, int k) {
     for (int done = 0; done < k; done += 6) {
         const int kk = std::min(6, k - done);
         const auto off = static_cast<std::size_t>(done);
-        dispatch_k<ApplyTreeFn>(kk, d, &tc, mo + off * tc.nodes * kTreeTerms, s + off * d.n,
+        dispatch_k<ApplyTreeFn>(kk, d, &tc, mo + off * tc.nodes * kTreeTerms,
+                                smo + off * tc.strip_nodes * kTreeTerms, s + off * d.n,
                                 sw + off * d.strips.size(), y + off * d.npad);
     }
 }
@@ -655,10 +709,12 @@ void velocity(const Data& d, const float* points, std::size_t m, const float* mu
 
 // The treecode version, for groups [g0, g1) of sorted field points: each group's far clusters by
 // the gradient of their expansions (moments mo: the doublet layer's less the source layer's), its
-// near leaves panel by panel, and every strip.
-void velocity_tree(const Data& d, const TreeCode& tc, const float* mo, const FieldPoints& p,
-                   const FieldLists& l, std::size_t g0, std::size_t g1, const float* mu,
-                   const float* sw, const float* sigma, double* grad) {
+// near leaves panel by panel, and its strip clusters (moments smo) and near strips likewise.
+void velocity_tree(const Data& d, const TreeCode& tc, const float* mo, const float* smo,
+                   const FieldPoints& p, const FieldLists& l, std::size_t g0, std::size_t g1,
+                   const float* mu, const float* sw, const float* sigma, double* grad) {
+    const V fr[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
+    const V e = broadcast(d.dir);
     parallel_for(g1 - g0, [&](std::size_t q) {
         const std::size_t base = (g0 + q) * kTreeGroup;
         for (std::size_t i0 = base; i0 < base + kTreeGroup; i0 += W) {
@@ -677,8 +733,21 @@ void velocity_tree(const Data& d, const TreeCode& tc, const float* mo, const Fie
                     sums.add(panel_velocity(d, j, t, tl, mu, sigma));
                 }
             }
-            sums.flush();
-            sums.part = strips_velocity(d, t, tl, sw);
+            for (std::uint32_t k = l.strip_far_offset[q]; k < l.strip_far_offset[q + 1]; ++k) {
+                const std::size_t a = l.strip_far[k];
+                const V r = to_frame(fr, t - broadcast(&tc.strip_center[4 * a]));
+                const V gr = pf::strip_expansion_gradient(r, pf::pf_rsqrt(pf::dot(r, r)),
+                                                          smo + a * kTreeTerms);
+                sums.add(fr[0] * gr.x + fr[1] * gr.y + fr[2] * gr.z);
+            }
+            for (std::uint32_t k = l.strip_near_offset[q]; k < l.strip_near_offset[q + 1];
+                 k += 2) {
+                for (std::size_t w = l.strip_near[k]; w < l.strip_near[k + 1]; ++w) {
+                    const StripRecord& st = d.strips[w];
+                    const V da = (broadcast(st.a) - t) + (broadcast(st.a_lo) - tl);
+                    sums.add(pf::solid_angle_strip_grad_r(da, broadcast(st.l), e) * B(sw[w]));
+                }
+            }
             sums.flush();
             for (int ln = 0; ln < W; ++ln) {
                 const std::size_t s = i0 + static_cast<std::size_t>(ln) - g0 * kTreeGroup;

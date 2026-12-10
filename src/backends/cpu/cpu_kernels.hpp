@@ -18,9 +18,11 @@ struct Kernels {
     // b (k x npad, sorted) = S sigma, sigma (k x n, sorted).
     void (*source)(const Data&, const float* sigma, double* b, int k);
     // The same with the treecode: clusters in each group's far list act through their moments
-    // (vector, node, term; see tree_moments); npad is a multiple of kTreeGroup.
-    void (*apply_tree)(const Data&, const TreeCode&, const float* moments, const float* s,
-                       const float* sw, double* y, int k);
+    // (vector, node, term; see tree_moments), and strip clusters through strip_moments' likewise;
+    // npad is a multiple of kTreeGroup.
+    void (*apply_tree)(const Data&, const TreeCode&, const float* moments,
+                       const float* strip_moments, const float* s, const float* sw, double* y,
+                       int k);
     void (*source_tree)(const Data&, const TreeCode&, const float* moments, const float* sigma,
                         double* b, int k);
     // Gradient of the potential (times 4 pi) at m points, each as two floats (hi xyz then lo xyz),
@@ -28,12 +30,13 @@ struct Kernels {
     void (*velocity)(const Data&, const float* points, std::size_t m, const float* mu,
                      const float* sw, const float* sigma, double* grad);
     // The same with the treecode, for groups [g0, g1) of field points p and their lists l: far
-    // clusters by their moments (one vector: the doublet layer's less the source layer's),
-    // near panels and the strips directly. grad holds those groups' points, sorted.
+    // clusters by their moments (one vector: the doublet layer's less the source layer's) and
+    // strip clusters by theirs, near panels and strips directly. grad holds those groups' points,
+    // sorted.
     void (*velocity_tree)(const Data&, const TreeCode&, const float* moments,
-                          const FieldPoints& p, const FieldLists& l, std::size_t g0,
-                          std::size_t g1, const float* mu, const float* sw, const float* sigma,
-                          double* grad);
+                          const float* strip_moments, const FieldPoints& p, const FieldLists& l,
+                          std::size_t g0, std::size_t g1, const float* mu, const float* sw,
+                          const float* sigma, double* grad);
 };
 
 const Kernels& kernels_generic();

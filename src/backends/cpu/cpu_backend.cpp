@@ -63,7 +63,10 @@ public:
         if (tree_) {
             moments_.resize(static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms);
             tree_moments(d_, *tree_, s_.data(), k, true, moments_.data(), work_);
-            k_.apply_tree(d_, *tree_, moments_.data(), s_.data(), sw_.data(), out_.data(), k);
+            strip_moments_.resize(static_cast<std::size_t>(k) * tree_->strip_nodes * kTreeTerms);
+            strip_moments(d_, *tree_, sw_.data(), k, strip_moments_.data());
+            k_.apply_tree(d_, *tree_, moments_.data(), strip_moments_.data(), s_.data(),
+                          sw_.data(), out_.data(), k);
         } else {
             k_.apply(d_, s_.data(), sw_.data(), out_.data(), k);
         }
@@ -122,14 +125,16 @@ private:
         for (std::size_t i = 0; i < size; ++i) {
             mo[i] -= ms[i];
         }
+        strip_moments_.resize(t.strip_nodes * kTreeTerms);
+        strip_moments(d_, t, sw_.data(), 1, strip_moments_.data());
         constexpr std::size_t kChunk = 1 << 15;  // groups: a million points
         const std::size_t groups = p.mpad / kTreeGroup;
         std::vector<double> g(3 * std::min(groups, kChunk) * kTreeGroup);
         for (std::size_t g0 = 0; g0 < groups; g0 += kChunk) {
             const std::size_t g1 = std::min(groups, g0 + kChunk);
             const FieldLists l = field_lists(d_, t, p, g0, g1);
-            k_.velocity_tree(d_, t, mo.data(), p, l, g0, g1, s_.data(), sw_.data(),
-                             sigma.data(), g.data());
+            k_.velocity_tree(d_, t, mo.data(), strip_moments_.data(), p, l, g0, g1, s_.data(),
+                             sw_.data(), sigma.data(), g.data());
             for (std::size_t s = g0 * kTreeGroup; s < std::min(g1 * kTreeGroup, m); ++s) {
                 const double* gs = &g[3 * (s - g0 * kTreeGroup)];
                 grad[p.order[s]] = {gs[0], gs[1], gs[2]};
@@ -157,7 +162,7 @@ private:
     const cpu::Kernels& k_;
     PanelData d_;
     std::unique_ptr<TreeCode> tree_, field_tree_;
-    std::vector<float> s_, sw_, moments_;
+    std::vector<float> s_, sw_, moments_, strip_moments_;
     std::vector<double> work_;
     std::vector<double> out_;
 };
