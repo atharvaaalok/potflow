@@ -692,8 +692,10 @@ TEST_CASE("gradients: results sharing a problem share an adjoint solve") {
 
 namespace {
 
-// <A x, y> against <x, A^T y> for a backend's operators and its flow field.
-void check_transposes(detail::Backend& be, std::size_t n, double eps) {
+// <A x, y> against <x, A^T y> for a backend's operators and its flow field. The field's terms
+// are each a float kernel's, some of them near-singular (points near the panels), where float
+// rounding leaves a few parts in a million: to field_eps.
+void check_transposes(detail::Backend& be, std::size_t n, double eps, double field_eps = 2e-5) {
     const int k = 2;
     const std::vector<double> x = random_vector(n * k, 7), y = random_vector(n * k, 8);
     std::vector<double> ax(n * k), aty(n * k);
@@ -720,10 +722,10 @@ void check_transposes(detail::Backend& be, std::size_t n, double eps) {
         pts.push_back(Vec3d{r[6 * p], r[6 * p + 1], r[6 * p + 2]} * 2.0);
         w.push_back({r[6 * p + 3], r[6 * p + 4], r[6 * p + 5]});
     }
-    // The flow field's, a column at a time: unit strengths on a few panels.
+    // The flow field's, a column at a time: unit strengths on panels across the mesh.
     std::vector<double> zm(n, 0.0), zs(n, 0.0);
     be.velocity_transposed(pts.data(), pts.size(), w.data(), zm.data(), zs.data());
-    for (const std::size_t j : {std::size_t{0}, n / 3, n / 2, n - 1}) {
+    for (std::size_t j = 0; j < n; j += std::max<std::size_t>(1, n / 24)) {
         for (const bool doublet : {true, false}) {
             std::vector<double> mu(n, 0.0), sigma(n, 0.0);
             (doublet ? mu : sigma)[j] = 1;
@@ -735,7 +737,7 @@ void check_transposes(detail::Backend& be, std::size_t n, double eps) {
                 scale += std::abs(dot(w[p], vel[p]));
             }
             INFO("panel ", j, doublet ? " doublet" : " source");
-            CHECK(std::abs(lhs - (doublet ? zm : zs)[j]) <= eps * scale);
+            CHECK(std::abs(lhs - (doublet ? zm : zs)[j]) <= field_eps * scale);
         }
     }
 }
