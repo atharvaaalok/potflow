@@ -255,4 +255,19 @@ objective needs them, for now: about half of a plate's gradient. On the M4 Max's
 | Plate | 9,216 | 28 | 23 | 54 | 1.93 | 48 | 1.70 |
 | Plate | 36,864 | 99 | 65 | 172 | 1.74 | 147 | 1.49 |
 
-CUDA solvers take their gradients on a CPU backend, for now.
+On NVIDIA GPUs (CUDA) all of it runs on the GPU. The flow field's terms walk its tree as its
+velocities do, a warp per 32 sorted points: the transpose adds into the panels' sums and the
+clusters' adjoint expansions, which the leaves then take as the operators' transposes' do, and the
+shape terms use the operators' pair kernels. (With `field_theta` 0, dense flow fields, a CPU
+backend takes the flow field's terms.) On an L40S:
+
+| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Sphere | 5,120 | 6 | 1 | 3 | 0.57 | 3 | 0.56 |
+| Sphere | 20,480 | 19 | 4 | 18 | 0.99 | 20 | 1.06 |
+| Wing | 12,476 | 22 | 10 | 18 | 0.84 | 14 | 0.64 |
+| Wing | 37,244 | 51 | 14 | 44 | 0.87 | 35 | 0.69 |
+| Plate | 9,216 | 22 | 12 | 21 | 0.98 | 17 | 0.80 |
+| Plate | 36,864 | 59 | 25 | 52 | 0.89 | 48 | 0.81 |
+
+A first solve there is mostly setup, which a gradient reuses.
