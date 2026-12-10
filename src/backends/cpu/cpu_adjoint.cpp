@@ -10,46 +10,6 @@
 namespace potflow::detail::cpu {
 namespace {
 
-// A batch's lanes summed in double.
-double lanes(B x) {
-    double s = 0;
-    for (int l = 0; l < W; ++l) {
-        s += x[l];
-    }
-    return s;
-}
-
-// The targets [i0, i0 + W)'s weights in k vectors of npad.
-template <int K>
-struct Weights {
-    B w[K];
-    Weights(const float* lambda, std::size_t npad, std::size_t i0) {
-        for (int c = 0; c < K; ++c) {
-            w[c] = B::load(lambda + static_cast<std::size_t>(c) * npad + i0);
-        }
-    }
-};
-
-// The batches (first targets) of the groups listed in [first, last), or every batch.
-struct Batches {
-    const std::uint32_t* first = nullptr;
-    const std::uint32_t* last = nullptr;
-    std::size_t base = 0;  // the first group's number (field points' chunks)
-    std::size_t all = 0;   // without a list: batches [0, all)
-
-    template <class F>
-    void each_group(F&& f) const {
-        if (first == nullptr) {
-            f(std::size_t{0}, all * W);
-            return;
-        }
-        for (const std::uint32_t* g = first; g != last; ++g) {
-            const std::size_t b = (base + *g) * kTreeGroup;
-            f(b, b + kTreeGroup);
-        }
-    }
-};
-
 // Panels [j0, j1) of one leaf (at most kLeafSize): z gains sum over the batches' targets of
 // lambda K(target, j), K the doublet operator's kernel (else the source's) as the operator takes
 // it for the batch.
@@ -126,54 +86,6 @@ void strip_transposed(const Data& d, std::size_t w, const Batches& batches, cons
     });
     for (int c = 0; c < K; ++c) {
         zw[static_cast<std::size_t>(c) * d.strips.size() + w] += acc[c];
-    }
-}
-
-// Cluster a (a strip cluster's if Strip): its moments' cotangents L[a] = sum over the batches'
-// targets of lambda times its expansion's terms.
-template <int K, bool Strip>
-void cluster_transposed(const Data& d, const TreeCode& tc, std::size_t a, const Batches& batches,
-                        const float* lambda, double* L) {
-    const std::size_t nodes = Strip ? tc.strip_nodes : tc.nodes;
-    const V f[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
-    double acc[K][kTreeTerms] = {};
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part[K][kTreeTerms];
-        for (int c = 0; c < K; ++c) {
-            for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                part[c][i] = B(0.0f);
-            }
-        }
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const Targets b = load_targets(d, i0);
-            const Weights<K> w(lambda, d.npad, i0);
-            with_rows(b.rows, [&]<Rows R>() {
-                pf::Taylor<B> ak;
-                if constexpr (Strip) {
-                    ak = strip_cluster_terms<R>(
-                        b, to_frame(f, b.t - broadcast(&tc.strip_center[4 * a])),
-                        to_frame(f, b.q));
-                } else {
-                    ak = cluster_terms<R>(b, b.t - broadcast(&tc.center[4 * a]));
-                }
-                for (int c = 0; c < K; ++c) {
-                    for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
-                        part[c][i] = part[c][i] + w.w[c] * ak.a[i];
-                    }
-                }
-            });
-        }
-        for (int c = 0; c < K; ++c) {
-            for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                acc[c][i] += lanes(part[c][i]);
-            }
-        }
-    });
-    for (int c = 0; c < K; ++c) {
-        double* la = L + (static_cast<std::size_t>(c) * nodes + a) * kTreeTerms;
-        for (std::size_t i = 0; i < kTreeTerms; ++i) {
-            la[i] += acc[c][i];
-        }
     }
 }
 
@@ -326,25 +238,6 @@ void source_tree_t(const Data& d, const TreeCode& tc, const InverseLists& v, con
 
 // ---- The flow field's transposes -----------------------------------------------------------
 
-// Field points as velocity's kernels take them: x, y, z, then their rounding errors, mpad each,
-// and the weights w (3 per point) as floats, mpad each.
-struct FieldBatch {
-    const float* xyz;
-    const float* w;
-    std::size_t mpad;
-    [[nodiscard]] V t(std::size_t i0) const {
-        return pf::make_v3(B::load(xyz + i0), B::load(xyz + mpad + i0),
-                           B::load(xyz + 2 * mpad + i0));
-    }
-    [[nodiscard]] V tl(std::size_t i0) const {
-        return pf::make_v3(B::load(xyz + 3 * mpad + i0), B::load(xyz + 4 * mpad + i0),
-                           B::load(xyz + 5 * mpad + i0));
-    }
-    [[nodiscard]] V weight(std::size_t i0) const {
-        return pf::make_v3(B::load(w + i0), B::load(w + mpad + i0), B::load(w + 2 * mpad + i0));
-    }
-};
-
 // Panels [j0, j1): z_mu and z_sigma gain the weighted gradients of their doublets and sources.
 void panels_velocity_t(const Data& d, std::size_t j0, std::size_t j1, const Batches& batches,
                        const FieldBatch& p, double* z_mu, double* z_sigma) {
@@ -389,42 +282,6 @@ void strip_velocity_t(const Data& d, std::size_t w, const Batches& batches, cons
         acc += lanes(part);
     });
     zw[w] += acc;
-}
-
-// Cluster a's (a strip cluster's if Strip) moments' cotangents: the weighted gradients of its
-// expansion's terms.
-template <bool Strip>
-void cluster_velocity_t(const TreeCode& tc, std::size_t a, const Batches& batches,
-                        const FieldBatch& p, double* L) {
-    const V f[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
-    double acc[kTreeTerms] = {};
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part[kTreeTerms];
-        for (std::size_t i = 0; i < kTreeTerms; ++i) {
-            part[i] = B(0.0f);
-        }
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const V t = p.t(i0), w = p.weight(i0);
-            pf::Taylor<B> ak;
-            if constexpr (Strip) {
-                const V r = to_frame(f, t - broadcast(&tc.strip_center[4 * a]));
-                ak = pf::strip_taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), to_frame(f, w));
-            } else {
-                const V r = t - broadcast(&tc.center[4 * a]);
-                ak = pf::taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), w);
-            }
-            for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
-                part[i] = part[i] + ak.a[i];
-            }
-        }
-        for (std::size_t i = 0; i < kTreeTerms; ++i) {
-            acc[i] += lanes(part[i]);
-        }
-    });
-    double* la = L + a * kTreeTerms;
-    for (std::size_t i = 0; i < kTreeTerms; ++i) {
-        la[i] += acc[i];
-    }
 }
 
 void velocity_t(const Data& d, const float* points, std::size_t m, const double* w, double* z_mu,
