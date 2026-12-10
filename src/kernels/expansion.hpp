@@ -601,54 +601,54 @@ PF_FN Moments<T> shift_moments_transposed(V3<T> d, Moments<T> L) {
     const T z3 = z2 * d.z;
     const T z4 = z3 * d.z;
     Moments<T> r;
-    r.m[0] =
-        L.m[0] + d.x * L.m[1] + d.y * L.m[2] + d.z * L.m[3] + x2 * L.m[4] + d.x * d.y * L.m[5] +
-        d.x * d.z * L.m[6] + y2 * L.m[7] + d.y * d.z * L.m[8] + z2 * L.m[9] + x3 * L.m[10] +
-        x2 * d.y * L.m[11] + x2 * d.z * L.m[12] + d.x * y2 * L.m[13] + d.x * d.y * d.z * L.m[14] +
-        d.x * z2 * L.m[15] + y3 * L.m[16] + y2 * d.z * L.m[17] + d.y * z2 * L.m[18] + z3 * L.m[19] +
-        x4 * L.m[20] + x3 * d.y * L.m[21] + x3 * d.z * L.m[22] + x2 * y2 * L.m[23] +
-        x2 * d.y * d.z * L.m[24] + x2 * z2 * L.m[25] + d.x * y3 * L.m[26] +
-        d.x * y2 * d.z * L.m[27] + d.x * d.y * z2 * L.m[28] + d.x * z3 * L.m[29] + y4 * L.m[30] +
-        y3 * d.z * L.m[31] + y2 * z2 * L.m[32] + d.y * z3 * L.m[33] + z4 * L.m[34];
-    r.m[1] = L.m[1] + T(2.0f) * d.x * L.m[4] + d.y * L.m[5] + d.z * L.m[6] +
-             T(3.0f) * x2 * L.m[10] + T(2.0f) * d.x * d.y * L.m[11] +
-             T(2.0f) * d.x * d.z * L.m[12] + y2 * L.m[13] + d.y * d.z * L.m[14] + z2 * L.m[15] +
-             T(4.0f) * x3 * L.m[20] + T(3.0f) * x2 * d.y * L.m[21] + T(3.0f) * x2 * d.z * L.m[22] +
-             T(2.0f) * d.x * y2 * L.m[23] + T(2.0f) * d.x * d.y * d.z * L.m[24] +
-             T(2.0f) * d.x * z2 * L.m[25] + y3 * L.m[26] + y2 * d.z * L.m[27] + d.y * z2 * L.m[28] +
-             z3 * L.m[29];
-    r.m[2] = L.m[2] + d.x * L.m[5] + T(2.0f) * d.y * L.m[7] + d.z * L.m[8] + x2 * L.m[11] +
-             T(2.0f) * d.x * d.y * L.m[13] + d.x * d.z * L.m[14] + T(3.0f) * y2 * L.m[16] +
-             T(2.0f) * d.y * d.z * L.m[17] + z2 * L.m[18] + x3 * L.m[21] +
-             T(2.0f) * x2 * d.y * L.m[23] + x2 * d.z * L.m[24] + T(3.0f) * d.x * y2 * L.m[26] +
-             T(2.0f) * d.x * d.y * d.z * L.m[27] + d.x * z2 * L.m[28] + T(4.0f) * y3 * L.m[30] +
-             T(3.0f) * y2 * d.z * L.m[31] + T(2.0f) * d.y * z2 * L.m[32] + z3 * L.m[33];
-    r.m[3] = L.m[3] + d.x * L.m[6] + d.y * L.m[8] + T(2.0f) * d.z * L.m[9] + x2 * L.m[12] +
-             d.x * d.y * L.m[14] + T(2.0f) * d.x * d.z * L.m[15] + y2 * L.m[17] +
-             T(2.0f) * d.y * d.z * L.m[18] + T(3.0f) * z2 * L.m[19] + x3 * L.m[22] +
-             x2 * d.y * L.m[24] + T(2.0f) * x2 * d.z * L.m[25] + d.x * y2 * L.m[27] +
-             T(2.0f) * d.x * d.y * d.z * L.m[28] + T(3.0f) * d.x * z2 * L.m[29] + y3 * L.m[31] +
-             T(2.0f) * y2 * d.z * L.m[32] + T(3.0f) * d.y * z2 * L.m[33] + T(4.0f) * z3 * L.m[34];
-    r.m[4] = L.m[4] + T(3.0f) * d.x * L.m[10] + d.y * L.m[11] + d.z * L.m[12] +
-             T(6.0f) * x2 * L.m[20] + T(3.0f) * d.x * d.y * L.m[21] +
-             T(3.0f) * d.x * d.z * L.m[22] + y2 * L.m[23] + d.y * d.z * L.m[24] + z2 * L.m[25];
-    r.m[5] = L.m[5] + T(2.0f) * d.x * L.m[11] + T(2.0f) * d.y * L.m[13] + d.z * L.m[14] +
-             T(3.0f) * x2 * L.m[21] + T(4.0f) * d.x * d.y * L.m[23] +
-             T(2.0f) * d.x * d.z * L.m[24] + T(3.0f) * y2 * L.m[26] +
-             T(2.0f) * d.y * d.z * L.m[27] + z2 * L.m[28];
-    r.m[6] = L.m[6] + T(2.0f) * d.x * L.m[12] + d.y * L.m[14] + T(2.0f) * d.z * L.m[15] +
-             T(3.0f) * x2 * L.m[22] + T(2.0f) * d.x * d.y * L.m[24] +
-             T(4.0f) * d.x * d.z * L.m[25] + y2 * L.m[27] + T(2.0f) * d.y * d.z * L.m[28] +
-             T(3.0f) * z2 * L.m[29];
-    r.m[7] = L.m[7] + d.x * L.m[13] + T(3.0f) * d.y * L.m[16] + d.z * L.m[17] + x2 * L.m[23] +
-             T(3.0f) * d.x * d.y * L.m[26] + d.x * d.z * L.m[27] + T(6.0f) * y2 * L.m[30] +
-             T(3.0f) * d.y * d.z * L.m[31] + z2 * L.m[32];
-    r.m[8] = L.m[8] + d.x * L.m[14] + T(2.0f) * d.y * L.m[17] + T(2.0f) * d.z * L.m[18] +
-             x2 * L.m[24] + T(2.0f) * d.x * d.y * L.m[27] + T(2.0f) * d.x * d.z * L.m[28] +
-             T(3.0f) * y2 * L.m[31] + T(4.0f) * d.y * d.z * L.m[32] + T(3.0f) * z2 * L.m[33];
-    r.m[9] = L.m[9] + d.x * L.m[15] + d.y * L.m[18] + T(3.0f) * d.z * L.m[19] + x2 * L.m[25] +
-             d.x * d.y * L.m[28] + T(3.0f) * d.x * d.z * L.m[29] + y2 * L.m[32] +
-             T(3.0f) * d.y * d.z * L.m[33] + T(6.0f) * z2 * L.m[34];
+    r.m[0] = L.m[0] + d.x * L.m[1] + d.y * L.m[2] + d.z * L.m[3] + x2 * L.m[4] + d.x * d.y * L.m[5]
+             + d.x * d.z * L.m[6] + y2 * L.m[7] + d.y * d.z * L.m[8] + z2 * L.m[9] + x3 * L.m[10]
+             + x2 * d.y * L.m[11] + x2 * d.z * L.m[12] + d.x * y2 * L.m[13]
+             + d.x * d.y * d.z * L.m[14] + d.x * z2 * L.m[15] + y3 * L.m[16] + y2 * d.z * L.m[17]
+             + d.y * z2 * L.m[18] + z3 * L.m[19] + x4 * L.m[20] + x3 * d.y * L.m[21]
+             + x3 * d.z * L.m[22] + x2 * y2 * L.m[23] + x2 * d.y * d.z * L.m[24]
+             + x2 * z2 * L.m[25] + d.x * y3 * L.m[26] + d.x * y2 * d.z * L.m[27]
+             + d.x * d.y * z2 * L.m[28] + d.x * z3 * L.m[29] + y4 * L.m[30] + y3 * d.z * L.m[31]
+             + y2 * z2 * L.m[32] + d.y * z3 * L.m[33] + z4 * L.m[34];
+    r.m[1] = L.m[1] + T(2.0f) * d.x * L.m[4] + d.y * L.m[5] + d.z * L.m[6] + T(3.0f) * x2 * L.m[10]
+             + T(2.0f) * d.x * d.y * L.m[11] + T(2.0f) * d.x * d.z * L.m[12] + y2 * L.m[13]
+             + d.y * d.z * L.m[14] + z2 * L.m[15] + T(4.0f) * x3 * L.m[20]
+             + T(3.0f) * x2 * d.y * L.m[21] + T(3.0f) * x2 * d.z * L.m[22]
+             + T(2.0f) * d.x * y2 * L.m[23] + T(2.0f) * d.x * d.y * d.z * L.m[24]
+             + T(2.0f) * d.x * z2 * L.m[25] + y3 * L.m[26] + y2 * d.z * L.m[27]
+             + d.y * z2 * L.m[28] + z3 * L.m[29];
+    r.m[2] = L.m[2] + d.x * L.m[5] + T(2.0f) * d.y * L.m[7] + d.z * L.m[8] + x2 * L.m[11]
+             + T(2.0f) * d.x * d.y * L.m[13] + d.x * d.z * L.m[14] + T(3.0f) * y2 * L.m[16]
+             + T(2.0f) * d.y * d.z * L.m[17] + z2 * L.m[18] + x3 * L.m[21]
+             + T(2.0f) * x2 * d.y * L.m[23] + x2 * d.z * L.m[24] + T(3.0f) * d.x * y2 * L.m[26]
+             + T(2.0f) * d.x * d.y * d.z * L.m[27] + d.x * z2 * L.m[28] + T(4.0f) * y3 * L.m[30]
+             + T(3.0f) * y2 * d.z * L.m[31] + T(2.0f) * d.y * z2 * L.m[32] + z3 * L.m[33];
+    r.m[3] = L.m[3] + d.x * L.m[6] + d.y * L.m[8] + T(2.0f) * d.z * L.m[9] + x2 * L.m[12]
+             + d.x * d.y * L.m[14] + T(2.0f) * d.x * d.z * L.m[15] + y2 * L.m[17]
+             + T(2.0f) * d.y * d.z * L.m[18] + T(3.0f) * z2 * L.m[19] + x3 * L.m[22]
+             + x2 * d.y * L.m[24] + T(2.0f) * x2 * d.z * L.m[25] + d.x * y2 * L.m[27]
+             + T(2.0f) * d.x * d.y * d.z * L.m[28] + T(3.0f) * d.x * z2 * L.m[29] + y3 * L.m[31]
+             + T(2.0f) * y2 * d.z * L.m[32] + T(3.0f) * d.y * z2 * L.m[33] + T(4.0f) * z3 * L.m[34];
+    r.m[4] = L.m[4] + T(3.0f) * d.x * L.m[10] + d.y * L.m[11] + d.z * L.m[12]
+             + T(6.0f) * x2 * L.m[20] + T(3.0f) * d.x * d.y * L.m[21]
+             + T(3.0f) * d.x * d.z * L.m[22] + y2 * L.m[23] + d.y * d.z * L.m[24] + z2 * L.m[25];
+    r.m[5] = L.m[5] + T(2.0f) * d.x * L.m[11] + T(2.0f) * d.y * L.m[13] + d.z * L.m[14]
+             + T(3.0f) * x2 * L.m[21] + T(4.0f) * d.x * d.y * L.m[23]
+             + T(2.0f) * d.x * d.z * L.m[24] + T(3.0f) * y2 * L.m[26]
+             + T(2.0f) * d.y * d.z * L.m[27] + z2 * L.m[28];
+    r.m[6] = L.m[6] + T(2.0f) * d.x * L.m[12] + d.y * L.m[14] + T(2.0f) * d.z * L.m[15]
+             + T(3.0f) * x2 * L.m[22] + T(2.0f) * d.x * d.y * L.m[24]
+             + T(4.0f) * d.x * d.z * L.m[25] + y2 * L.m[27] + T(2.0f) * d.y * d.z * L.m[28]
+             + T(3.0f) * z2 * L.m[29];
+    r.m[7] = L.m[7] + d.x * L.m[13] + T(3.0f) * d.y * L.m[16] + d.z * L.m[17] + x2 * L.m[23]
+             + T(3.0f) * d.x * d.y * L.m[26] + d.x * d.z * L.m[27] + T(6.0f) * y2 * L.m[30]
+             + T(3.0f) * d.y * d.z * L.m[31] + z2 * L.m[32];
+    r.m[8] = L.m[8] + d.x * L.m[14] + T(2.0f) * d.y * L.m[17] + T(2.0f) * d.z * L.m[18]
+             + x2 * L.m[24] + T(2.0f) * d.x * d.y * L.m[27] + T(2.0f) * d.x * d.z * L.m[28]
+             + T(3.0f) * y2 * L.m[31] + T(4.0f) * d.y * d.z * L.m[32] + T(3.0f) * z2 * L.m[33];
+    r.m[9] = L.m[9] + d.x * L.m[15] + d.y * L.m[18] + T(3.0f) * d.z * L.m[19] + x2 * L.m[25]
+             + d.x * d.y * L.m[28] + T(3.0f) * d.x * d.z * L.m[29] + y2 * L.m[32]
+             + T(3.0f) * d.y * d.z * L.m[33] + T(6.0f) * z2 * L.m[34];
     r.m[10] = L.m[10] + T(4.0f) * d.x * L.m[20] + d.y * L.m[21] + d.z * L.m[22];
     r.m[11] = L.m[11] + T(3.0f) * d.x * L.m[21] + T(2.0f) * d.y * L.m[23] + d.z * L.m[24];
     r.m[12] = L.m[12] + T(3.0f) * d.x * L.m[22] + d.y * L.m[24] + T(2.0f) * d.z * L.m[25];

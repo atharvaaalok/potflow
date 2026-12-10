@@ -321,6 +321,42 @@ PF_FN Moments<T> shift_moments(V3<T> d, Moments<T> m) {""")
     out.append("""    return r;
 }
 
+// The transpose of shift_moments, for gradients: for cotangents L of the moments about the new
+// centre, those of the moments about the old, sum_{k >= l} C(k, l) d^(k - l) L_k (the
+// coefficients of sum_k L_k (h + d)^k in h).
+template <class T>
+PF_FN Moments<T> shift_moments_transposed(V3<T> d, Moments<T> L) {""")
+    for ax in range(3):
+        for e in range(2, p + 1):
+            src = f"d.{axes[ax]}" if e == 2 else f"{axes[ax]}{e - 1}"
+            out.append(f"    const T {axes[ax]}{e} = {src} * d.{axes[ax]};")
+    out.append("    Moments<T> r;")
+    for l, kl in enumerate(ks):
+        parts = []
+        for i, k in enumerate(ks):
+            if any(kl[a] > k[a] for a in range(3)):
+                continue
+            b = comb(k[0], kl[0]) * comb(k[1], kl[1]) * comb(k[2], kl[2])
+            factors = [f for f in (power(a, k[a] - kl[a]) for a in range(3)) if f]
+            if b != 1:
+                factors.insert(0, f"T({b}.0f)")
+            factors.append(f"L.m[{i}]")
+            parts.append(" * ".join(factors))
+        line = f"    r.m[{l}] = {' + '.join(parts)};"
+        if len(line) > 100:
+            lines = [f"    r.m[{l}] = {parts[0]}"]
+            for piece in parts[1:]:
+                if len(lines[-1]) + len(piece) + 3 > 99:
+                    lines.append(f"             + {piece}")
+                else:
+                    lines[-1] += f" + {piece}"
+            lines[-1] += ";"
+            out.extend(lines)
+        else:
+            out.append(line)
+    out.append("""    return r;
+}
+
 // The monomials h^k of every term.
 template <class T>
 PF_FN Moments<T> monomials(V3<T> h) {
