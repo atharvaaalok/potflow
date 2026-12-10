@@ -1334,6 +1334,152 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     }
 }
 
+// ---- The operators' interaction lists, as group_lists (src/backends/treecode.cpp) makes them on
+// the host but in float: a warp per group of 32 targets walks the tree and takes a cluster as far
+// when it is far from the ball about the group's targets or from each of the balls about its parts'
+// (its runs of targets in one leaf), a leaf that is not as a range of panels near (adjacent ranges
+// merged), and the strips' tree likewise, far from the ray from a cluster's centre along the wake.
+// A first pass counts each group's lists; the second, from their offsets, writes them.
+
+// The targets, the trees and the lists, as cuda_backend.cpp passes them.
+struct ListArgs {
+    const float* tx;
+    const float* ty;
+    const float* tz;
+    const float* reach;          // per target, or null: above 1, a sheet's (theta * sheet_theta)
+    const unsigned char* start;  // per target: 1 where a leaf begins
+    const float4* centre;        // per cluster: centre, radius
+    const int* left;
+    const int* right;
+    const uint2* range;
+    const float4* strip_centre;
+    const int2* strip_child;
+    const uint2* strip_range;
+    unsigned* count;  // the first pass's: per group, its far, near, strip far and strip near
+    const unsigned* far_offset;  // the second's: as TreeArgs'
+    unsigned* far;
+    const unsigned* near_offset;
+    unsigned* near;
+    unsigned* strip_lists;  // its offsets filled
+    unsigned targets, groups, strip_nodes, fill;
+    float theta, sheet_theta, strip_theta;
+    float e[3];
+};
+
+extern "C" __global__ void __launch_bounds__(kGroup) pf_group_lists(ListArgs la) {
+    const unsigned g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    const unsigned begin = g * 32, end = min(begin + 32, la.targets);
+    if (g >= la.groups || begin >= end) {  // whole warps: no targets, no lists
+        if (g < la.groups && !la.fill && lane < 4) {
+            la.count[4 * g + lane] = 0;
+        }
+        return;
+    }
+    const unsigned s = begin + lane;
+    const bool in = s < end;
+    const float x = in ? la.tx[s] : 0.0f, y = in ? la.ty[s] : 0.0f, z = in ? la.tz[s] : 0.0f;
+    const bool sheet = __any_sync(0xffffffffu, in && la.reach != nullptr && la.reach[s] > 1.0f);
+    const float th = sheet ? la.theta * la.sheet_theta : la.theta;
+    const float inv = 1.0f / th, inv_strip = 1.0f / (th * la.strip_theta);
+    // The balls about the group's targets, b, and about the part of them this lane's is in, p.
+    const unsigned starts = __ballot_sync(0xffffffffu, in && lane > 0 && la.start[s] != 0);
+    const auto mine = static_cast<unsigned>(__popc(starts & ((2u << lane) - 1u)));
+    const auto parts = static_cast<unsigned>(__popc(starts)) + 1;
+    float4 b{}, p{};
+    for (unsigned q = 0; q <= parts; ++q) {
+        const bool at = in && (q == parts || q == mine);
+        const float cx = 0.5f * (warp_min(at ? x : INFINITY) + warp_max(at ? x : -INFINITY));
+        const float cy = 0.5f * (warp_min(at ? y : INFINITY) + warp_max(at ? y : -INFINITY));
+        const float cz = 0.5f * (warp_min(at ? z : INFINITY) + warp_max(at ? z : -INFINITY));
+        const float dx = x - cx, dy = y - cy, dz = z - cz;
+        const float r = sqrtf(warp_max(at ? fmaf(dx, dx, fmaf(dy, dy, dz * dz)) : 0.0f));
+        if (q == parts) {
+            b = make_float4(cx, cy, cz, r);
+        } else if (q == mine) {
+            p = make_float4(cx, cy, cz, r);
+        }
+    }
+    // As group_lists' far tests: r <= theta (|v| - ball's r) as (r / theta + ball's r)^2 <= |v|^2.
+    const auto far = [](float4 c, float4 ball, float i, float vx, float vy, float vz) {
+        const float reach = fmaf(c.w, i, ball.w);
+        return reach * reach <= fmaf(vx, vx, fmaf(vy, vy, vz * vz));
+    };
+    unsigned n[4] = {0, 0, 0, 0};
+    unsigned* const out[4] = {
+        la.fill ? la.far + la.far_offset[g] : nullptr,
+        la.fill ? la.near + la.near_offset[g] : nullptr,
+        la.fill ? la.strip_lists + la.strip_lists[g] : nullptr,
+        la.fill ? la.strip_lists + la.strip_lists[la.groups + 1 + g] : nullptr};
+    const bool write = la.fill && lane == 0;
+    const auto add_far = [&](unsigned k, int a) {
+        if (write) {
+            out[k][n[k]] = static_cast<unsigned>(a);
+        }
+        ++n[k];
+    };
+    unsigned last = 0;  // where list k's last near range ends
+    const auto add_near = [&](unsigned k, uint2 r) {
+        if (n[k] > 0 && last == r.x) {  // continues it
+            if (write) {
+                out[k][n[k] - 1] = r.y;
+            }
+        } else {
+            if (write) {
+                out[k][n[k]] = r.x, out[k][n[k] + 1] = r.y;
+            }
+            n[k] += 2;
+        }
+        last = r.y;
+    };
+    int stack[64];
+    int top = 0;
+    stack[top++] = 0;
+    while (top > 0) {
+        const int a = stack[--top];
+        const float4 cr = __ldg(&la.centre[a]);
+        if (far(cr, b, inv, cr.x - b.x, cr.y - b.y, cr.z - b.z) ||
+            __all_sync(0xffffffffu, !in || far(cr, p, inv, cr.x - p.x, cr.y - p.y, cr.z - p.z))) {
+            add_far(0, a);
+        } else if (__ldg(&la.left[a]) < 0) {
+            add_near(1, __ldg(&la.range[a]));
+        } else {
+            stack[top++] = __ldg(&la.right[a]);
+            stack[top++] = __ldg(&la.left[a]);
+        }
+    }
+    // The strips' tree: the distance from the ray from a cluster's centre along e.
+    const auto ray = [&](float4 c, float4 ball, float& vx, float& vy, float& vz) {
+        vx = ball.x - c.x, vy = ball.y - c.y, vz = ball.z - c.z;
+        const float u = fmaf(la.e[0], vx, fmaf(la.e[1], vy, la.e[2] * vz));
+        if (u > 0.0f) {
+            vx -= u * la.e[0], vy -= u * la.e[1], vz -= u * la.e[2];
+        }
+    };
+    top = la.strip_nodes > 0 ? 1 : 0;
+    stack[0] = 0;
+    while (top > 0) {
+        const int a = stack[--top];
+        const float4 cr = __ldg(&la.strip_centre[a]);
+        float bx, by, bz, px, py, pz;
+        ray(cr, b, bx, by, bz);
+        ray(cr, p, px, py, pz);
+        if (far(cr, b, inv_strip, bx, by, bz) ||
+            __all_sync(0xffffffffu, !in || far(cr, p, inv_strip, px, py, pz))) {
+            add_far(2, a);
+        } else if (__ldg(&la.strip_child[a]).x < 0) {
+            add_near(3, __ldg(&la.strip_range[a]));
+        } else {
+            const int2 ch = __ldg(&la.strip_child[a]);
+            stack[top++] = ch.y;
+            stack[top++] = ch.x;
+        }
+    }
+    if (!la.fill && lane == 0) {
+        la.count[4 * g] = n[0], la.count[4 * g + 1] = n[1];
+        la.count[4 * g + 2] = n[2], la.count[4 * g + 3] = n[3];
+    }
+}
+
 // ---- The block preconditioner (src/backends/blocks.hpp): restricted additive Schwarz.
 
 namespace {

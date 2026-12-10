@@ -138,7 +138,7 @@ struct Device {
     CUcontext ctx = nullptr;
     Operators plain, sheets;  // without and with Neumann rows
     CUfunction leaf_moments = nullptr, shift_moments = nullptr, strip_moments = nullptr;
-    CUfunction velocity = nullptr, velocity_tree = nullptr;
+    CUfunction velocity = nullptr, velocity_tree = nullptr, group_lists = nullptr;
     CUfunction points_box = nullptr, points_keys = nullptr, points_finish = nullptr;
     CUfunction sort_count = nullptr, sort_scan = nullptr, sort_scatter = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
@@ -213,6 +213,7 @@ struct Device {
         const std::pair<CUfunction*, const char*> named[] = {
             {&velocity, "pf_velocity"},
             {&velocity_tree, "pf_velocity_tree"},
+            {&group_lists, "pf_group_lists"},
             {&points_box, "pf_points_box"},
             {&points_keys, "pf_points_keys"},
             {&points_finish, "pf_points_finish"},
@@ -365,6 +366,15 @@ struct FieldArgs {
     float frame[9];
 };
 
+// The interaction lists' arguments, as kernels.cu declares them.
+struct ListArgs {
+    CUdeviceptr tx, ty, tz, reach, start, centre, left, right, range, strip_centre, strip_child,
+        strip_range, count, far_offset, far, near_offset, near, strip_lists;
+    std::uint32_t targets, groups, strip_nodes, fill;
+    float theta, sheet_theta, strip_theta;
+    float e[3];
+};
+
 // The block preconditioner's arguments, as kernels.cu declares them.
 struct BlockArgs {
     CUdeviceptr offset, panel, matrix, factors, perm;
@@ -448,28 +458,9 @@ public:
         std::memcpy(params_.dir, d_.dir, sizeof(params_.dir));
         field_theta_ = field_theta(options);
         if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
-            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta, kTreeLists));
-            const TreeCode& t = *tree_;
-            upload_clusters(t);
-            tree_args_.far_offset = far_offset_.upload(t.far_offset.data(),
-                                                       t.far_offset.size() * sizeof(std::uint32_t));
-            tree_args_.far = far_.upload(t.far.data(), t.far.size() * sizeof(std::uint32_t));
-            tree_args_.near_offset = near_offset_.upload(
-                t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
-            tree_args_.near = near_.upload(t.near.data(), t.near.size() * sizeof(std::uint32_t));
-            // The strip lists as one array: far offsets, near offsets, far, near.
-            const std::size_t groups = t.strip_far_offset.size() - 1;
-            std::vector<std::uint32_t> sl(2 * (groups + 1));
-            const auto base_far = static_cast<std::uint32_t>(sl.size());
-            const auto base_near = static_cast<std::uint32_t>(base_far + t.strip_far.size());
-            for (std::size_t q = 0; q <= groups; ++q) {
-                sl[q] = base_far + t.strip_far_offset[q];
-                sl[groups + 1 + q] = base_near + t.strip_near_offset[q];
-            }
-            sl.insert(sl.end(), t.strip_far.begin(), t.strip_far.end());
-            sl.insert(sl.end(), t.strip_near.begin(), t.strip_near.end());
-            tree_args_.strip_lists = strip_lists_.upload(sl);
-            tree_args_.groups = static_cast<std::uint32_t>(groups);
+            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta, 0));
+            upload_clusters(*tree_);
+            make_lists(*tree_);
             // Each group's lists are split over several warps, which keeps the GPU full and evens
             // out the groups' unequal work (L40S, 129k panels: 7.6 ms unsplit, 2.6 in 16 splits;
             // 37k: 3.6 and 0.8).
@@ -911,6 +902,66 @@ private:
         strip_range_.upload(t.strip_range);
         strip_table_offset_.upload(t.strip_table_offset);
         strip_table_.upload(t.strip_table);
+    }
+
+    // The operators' interaction lists, on the GPU (pf_group_lists) from the clusters on it: a
+    // pass counts each group's, their offsets follow on the host, and a second pass writes them.
+    // (L40S, 129k panels: two passes of 0.4 ms, against 22 ms on the 4 vCPUs of a g6e.xlarge; the
+    // lists differ from the host's by a borderline cluster in a million, as float rounds.)
+    void make_lists(const TreeCode& t) {
+        const std::size_t groups = d_.npad / kTreeGroup;
+        std::vector<std::uint8_t> start(d_.tx.size(), 0);  // where leaves begin (images' too)
+        for (std::size_t q = 0; q < t.leaves.size(); ++q) {
+            start[t.leaf_range[2 * q]] = 1;
+        }
+        DeviceBuffer start_buf(dev_), reach(dev_), count(dev_);
+        ListArgs la{};
+        la.tx = tx_.get(), la.ty = ty_.get(), la.tz = tz_.get();
+        la.reach = d_.reach.empty() ? 0 : reach.upload(d_.reach);
+        la.start = start_buf.upload(start);
+        la.centre = tree_args_.centre, la.left = left_.get(), la.right = right_.get();
+        la.range = range_.get();
+        la.strip_centre = tree_args_.strip_centre, la.strip_child = strip_child_.get();
+        la.strip_range = strip_range_.get();
+        la.count = count.ensure(4 * groups * sizeof(std::uint32_t));
+        la.targets = static_cast<std::uint32_t>(d_.m == d_.n ? d_.npad : d_.m);
+        la.groups = static_cast<std::uint32_t>(groups);
+        la.strip_nodes = static_cast<std::uint32_t>(t.strip_nodes);
+        la.theta = static_cast<float>(t.theta);
+        la.sheet_theta = static_cast<float>(kSheetTheta);
+        la.strip_theta = static_cast<float>(kStripTheta);
+        la.e[0] = t.frame[6], la.e[1] = t.frame[7], la.e[2] = t.frame[8];
+        void* args[] = {&la};
+        run(dev_.group_lists, groups * 32 / kGroup + 1, 1, args);
+        std::vector<std::uint32_t> c(4 * groups);
+        dev_.check(dev_.api.cuMemcpyDtoH(c.data(), la.count, c.size() * sizeof(std::uint32_t)),
+                   "download");
+        // Offsets: the far and near lists' own; the strip lists' as one array (TreeArgs).
+        std::vector<std::uint32_t> fo(groups + 1, 0), no(groups + 1, 0), sl(2 * (groups + 1), 0);
+        for (std::size_t g = 0; g < groups; ++g) {
+            fo[g + 1] = fo[g] + c[4 * g];
+            no[g + 1] = no[g] + c[4 * g + 1];
+            sl[g + 1] = sl[g] + c[4 * g + 2];
+            sl[groups + 2 + g] = sl[groups + 1 + g] + c[4 * g + 3];
+        }
+        const std::uint32_t strip_far = sl[groups], strip_near = sl[2 * groups + 1];
+        const auto head = static_cast<std::uint32_t>(sl.size());
+        for (std::size_t q = 0; q <= groups; ++q) {
+            sl[q] += head;
+            sl[groups + 1 + q] += head + strip_far;
+        }
+        tree_args_.far_offset = la.far_offset = far_offset_.upload(fo);
+        tree_args_.far = la.far = far_.ensure((fo[groups] + 1) * sizeof(std::uint32_t));
+        tree_args_.near_offset = la.near_offset = near_offset_.upload(no);
+        tree_args_.near = la.near = near_.ensure((no[groups] + 1) * sizeof(std::uint32_t));
+        const std::size_t sl_size = sl.size() + strip_far + strip_near;
+        tree_args_.strip_lists = la.strip_lists =
+            strip_lists_.ensure(sl_size * sizeof(std::uint32_t));
+        dev_.check(dev_.api.cuMemcpyHtoD(la.strip_lists, sl.data(), sl.size() * sizeof(sl[0])),
+                   "upload");
+        tree_args_.groups = la.groups;
+        la.fill = 1;
+        run(dev_.group_lists, groups * 32 / kGroup + 1, 1, args);
     }
 
     // The tree for the flow field: the operators', else one of its own without their lists, made
