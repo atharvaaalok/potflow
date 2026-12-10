@@ -220,6 +220,13 @@ potflow::Result r = solver.solve({.velocity = {30, 0, 2}});
 
 Build and test: `cmake -B build && cmake --build build && build/tests/potflow_tests`.
 
+## Research
+
+The survey we made before writing potflow is in [`docs/research`](docs/research): formulations and
+existing panel codes, the kernels' floating-point behaviour, fast summation and preconditioning,
+GPU and CPU hardware, and packaging, with every source. It says where the solver went another way,
+to help anyone extending potflow or building their own.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
