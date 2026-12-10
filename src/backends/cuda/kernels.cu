@@ -1775,7 +1775,8 @@ extern "C" __global__ void __launch_bounds__(kGroup)
                 row[c] = c < lane && lane < w ? A[r + (c0 + c) * s] : 0.0f;
             }
             for (unsigned q = 0; q < k; ++q) {
-                float xr = x[q * s + r];
+                // Lanes past w (r clamped) take no part: they leave the row to its own lane.
+                float xr = lane < w ? x[q * s + r] : 0.0f;
 #pragma unroll
                 for (unsigned c = 0; c < 32; ++c) {
                     xr = fmaf(-row[c], __shfl_sync(0xffffffffu, xr, c), xr);
@@ -1816,7 +1817,7 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             // Lanes past the panel's last row hold zeros throughout.
             const float inv = lane < w ? 1.0f / A[r + r * s] : 0.0f;
             for (unsigned q = 0; q < k; ++q) {
-                float xr = x[q * s + r];
+                float xr = lane < w ? x[q * s + r] : 0.0f;
 #pragma unroll
                 for (int c = 31; c >= 0; --c) {
                     if (lane == static_cast<unsigned>(c)) {
