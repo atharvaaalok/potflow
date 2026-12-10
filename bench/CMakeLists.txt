@@ -20,3 +20,6 @@ endif()
 
 add_executable(flow_times flow_times.cpp)
 target_link_libraries(flow_times PRIVATE potflow::core potflow_warnings)
+
+add_executable(gradient_times gradient_times.cpp)
+target_link_libraries(gradient_times PRIVATE potflow::core potflow_warnings)
