@@ -4,8 +4,6 @@
 #include <limits>
 #include <numeric>
 #include <queue>
-#include <unordered_map>
-#include <unordered_set>
 
 #include "core/edge_sort.hpp"
 #include "potflow/mesh.hpp"
@@ -16,15 +14,39 @@ namespace {
 using Face = std::array<std::uint32_t, 3>;
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 
-struct FaceHash {
-    std::size_t operator()(const Face& f) const noexcept {
+// A set of faces (as sorted vertex triples), by open addressing: no allocation per face.
+class FaceSet {
+public:
+    explicit FaceSet(std::size_t n) {
+        std::size_t capacity = 16;
+        while (capacity < 2 * n) {
+            capacity <<= 1;
+        }
+        faces_.assign(capacity, {kNone, kNone, kNone});
+        mask_ = capacity - 1;
+    }
+
+    // Adds f; false if it was there already.
+    bool insert(const Face& f) {
         std::uint64_t h = 0x9E3779B97F4A7C15ull;
         for (std::uint32_t i : f) {
             h = (h ^ i) * 0xBF58476D1CE4E5B9ull;
             h ^= h >> 31;
         }
-        return static_cast<std::size_t>(h);
+        for (std::size_t i = h & mask_;; i = (i + 1) & mask_) {
+            if (faces_[i] == f) {
+                return false;
+            }
+            if (faces_[i][0] == kNone) {
+                faces_[i] = f;
+                return true;
+            }
+        }
     }
+
+private:
+    std::vector<Face> faces_;
+    std::size_t mask_ = 0;
 };
 
 double bbox_diagonal(const std::vector<Vec3d>& v) {
@@ -196,8 +218,7 @@ RepairReport repair(TriMesh& mesh, const RepairOptions& options) {
     // 2. Drop degenerate faces (repeated vertex or no area) and duplicates of a face already kept.
     const double diag = bbox_diagonal(mesh.vertices);
     const double min_area2 = std::pow(1e-12 * diag * diag, 2);
-    std::unordered_set<Face, FaceHash> seen;
-    seen.reserve(mesh.faces.size());
+    FaceSet seen(mesh.faces.size());
     std::vector<Face> faces;
     faces.reserve(mesh.faces.size());
     for (const Face& f : mesh.faces) {
@@ -211,7 +232,7 @@ RepairReport repair(TriMesh& mesh, const RepairOptions& options) {
         }
         Face s = f;
         std::ranges::sort(s);
-        if (!seen.insert(s).second) {
+        if (!seen.insert(s)) {
             continue;
         }
         faces.push_back(f);
@@ -298,17 +319,18 @@ RepairReport repair(TriMesh& mesh, const RepairOptions& options) {
     }
 
     // 5. Turn each closed piece outward: its signed volume must be positive.
-    std::unordered_map<std::uint32_t, std::size_t> piece_index;
+    std::vector<std::uint32_t> piece_index(faces.size(), kNone);  // by the piece's root face
     std::vector<double> volume;
     std::vector<bool> closed;
     std::vector<std::size_t> piece_of(faces.size());
     for (std::uint32_t f = 0; f < faces.size(); ++f) {
-        auto [it, inserted] = piece_index.try_emplace(pieces.find(f), volume.size());
-        if (inserted) {
+        std::uint32_t& index = piece_index[pieces.find(f)];
+        if (index == kNone) {
+            index = static_cast<std::uint32_t>(volume.size());
             volume.push_back(0.0);
             closed.push_back(true);
         }
-        const std::size_t p = it->second;
+        const std::size_t p = index;
         piece_of[f] = p;
         const Vec3d& a = mesh.vertices[faces[f][0]];
         const Vec3d& b = mesh.vertices[faces[f][1]];
