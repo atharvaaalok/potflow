@@ -48,6 +48,9 @@ struct AdjointKernels {
     void (*velocity_tree)(const Data&, const TreeCode&, const FieldPoints& p,
                           const InverseLists& l, std::size_t g0, std::size_t g1, const double* w,
                           double* z_mu, double* z_sigma, double* zw, double* L, double* SL);
+    // The block preconditioner's transpose, M^-T r: blocks overlap, so each block's part goes to
+    // its panels in buf (k x the layout's panels), for the caller to sum over each unknown's.
+    void (*solve_blocks)(const Data&, const BlockFactors& f, const double* r, double* buf, int k);
 };
 
 struct Kernels {

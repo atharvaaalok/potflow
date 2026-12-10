@@ -489,14 +489,65 @@ void velocity_tree_t(const Data& d, const TreeCode& tc, const FieldPoints& fp,
     });
 }
 
+// ---- The block preconditioner's transpose ---------------------------------------------------
+
+// sum of a[i] x[i] for i < len.
+float column_dot(const float* a, const float* x, std::size_t len) {
+    B acc(0.0f);
+    std::size_t i = 0;
+    for (; i + W <= len; i += W) {
+        acc = acc + B::load(a + i) * B::load(x + i);
+    }
+    float sum = 0;
+    for (int l = 0; l < W; ++l) {
+        sum += acc[l];
+    }
+    for (; i < len; ++i) {
+        sum += a[i] * x[i];
+    }
+    return sum;
+}
+
+// solve_blocks keeps R_b U_b^-1 L_b^-1 P_b of each block b's rows of r (R_b its core rows, P_b
+// its pivots); the transpose takes each block's core rows of r through U_b^-T and L_b^-T, whose
+// rows are the factors' columns, and back through the pivots.
+void solve_blocks_t(const Data& d, const BlockFactors& f, const double* r, double* buf, int k) {
+    const BlockLayout& L = f.layout;
+    const std::size_t m = d.m, total = L.panel.size();
+    parallel_for(L.blocks(), [&](std::size_t b) {
+        const std::uint32_t* P = L.panel.data() + L.offset[b];
+        const std::uint16_t* pm = f.perm.data() + L.offset[b];
+        const std::size_t s = L.offset[b + 1] - L.offset[b], ld = BlockFactors::rows(s);
+        const float* A = f.values.get() + f.at[b];
+        std::vector<float> x(s);
+        for (int q = 0; q < k; ++q) {
+            const double* rq = r + static_cast<std::size_t>(q) * m;
+            std::fill(x.begin(), x.end(), 0.0f);
+            for (std::size_t i = 0; i < L.core_size[b]; ++i) {
+                x[i] = static_cast<float>(rq[d.order[P[i]]]);
+            }
+            for (std::size_t c = 0; c < s; ++c) {  // U^T, from the top
+                x[c] = (x[c] - column_dot(A + c * ld, x.data(), c)) / A[c * ld + c];
+            }
+            for (std::size_t c = s; c-- > 0;) {  // L^T, unit, from the bottom
+                x[c] -= column_dot(A + c * ld + c + 1, x.data() + c + 1, s - c - 1);
+            }
+            double* out = buf + static_cast<std::size_t>(q) * total + L.offset[b];
+            for (std::size_t i = 0; i < s; ++i) {
+                out[pm[i]] = x[i];
+            }
+        }
+    });
+}
+
 }  // namespace
 
 #define POTFLOW_CAT2(a, b) a##b
 #define POTFLOW_CAT(a, b) POTFLOW_CAT2(a, b)
 
 const AdjointKernels& POTFLOW_CAT(adjoint_kernels_, POTFLOW_ISA)() {
-    static const AdjointKernels k{apply_t,    source_t,   apply_tree_t,
-                                  source_tree_t, velocity_t, velocity_tree_t};
+    static const AdjointKernels k{apply_t,    source_t,        apply_tree_t, source_tree_t,
+                                  velocity_t, velocity_tree_t, solve_blocks_t};
     return k;
 }
 

@@ -130,6 +130,27 @@ public:
         };
     }
 
+    // The block preconditioner's transpose, for the adjoint, from the same factors.
+    BlockOperator preconditioner_transposed(double radius) override {
+        if (!preconditioner(radius)) {
+            return {};
+        }
+        return [this](const double* r, double* z, int k) {
+            const BlockLayout& L = blocks_->layout;
+            const std::size_t total = L.panel.size();
+            block_buffer_.resize(static_cast<std::size_t>(k) * total);
+            k_.adjoint().solve_blocks(d_, *blocks_, r, block_buffer_.data(), k);
+            for (std::size_t q = 0; q < static_cast<std::size_t>(k); ++q) {
+                double* zq = z + q * d_.m;
+                const double* bq = block_buffer_.data() + q * total;
+                std::fill(zq, zq + d_.m, 0.0);
+                for (std::size_t e = 0; e < total; ++e) {
+                    zq[d_.order[L.panel[e]] % d_.m] += bq[e];
+                }
+            }
+        };
+    }
+
     void apply_transposed(const double* lambda, double* z, int k) override {
         transposed(lambda, z, k, true);
     }
@@ -307,7 +328,7 @@ private:
     std::unique_ptr<cpu::BlockFactors> blocks_;
     std::vector<float> s_, sw_, moments_, strip_moments_;
     std::vector<double> work_;
-    std::vector<double> out_;
+    std::vector<double> out_, block_buffer_;
 };
 
 }  // namespace

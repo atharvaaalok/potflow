@@ -701,6 +701,19 @@ TEST_CASE("CPU adjoint operators are the transposes") {
             bo.tree_theta = theta;
             const auto be = detail::make_cpu_backend(geo, bo);
             check_transposes(*be, geo.unknowns(), 2e-7);
+            if (theta == 0) {  // the block preconditioner's transpose
+                const detail::BlockOperator m = be->preconditioner(1.0);
+                const detail::BlockOperator mt = be->preconditioner_transposed(1.0);
+                REQUIRE(m);
+                REQUIRE(mt);
+                const std::size_t n = geo.unknowns();
+                const std::vector<double> x = random_vector(2 * n, 12);
+                const std::vector<double> y = random_vector(2 * n, 13);
+                std::vector<double> mx(2 * n), mty(2 * n);
+                m(x.data(), mx.data(), 2);
+                mt(y.data(), mty.data(), 2);
+                CHECK(dot(mx, y) == doctest::Approx(dot(x, mty)).epsilon(1e-5));
+            }
         }
     }
 }
