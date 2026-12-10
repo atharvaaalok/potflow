@@ -17,6 +17,7 @@
 #include "core/symmetry.hpp"
 #include "kernels/dual.hpp"
 #include "kernels/panel.hpp"
+#include "kernels/shape.hpp"
 #include "potflow/shapes.hpp"
 
 using pf::V3;
@@ -108,6 +109,71 @@ TEST_CASE("dual numbers through the panel kernels match finite differences") {
     // p's foot on the end of edge c -> a, where the edge integral changes branches, as a wing
     // tip's cap's centroids are for the panels along its edge.
     check_pair({0, 0, 0, 0.1, 1, 0.05, 1, 0, 0, 0, -0.6, 0.3});
+}
+
+TEST_CASE("the closed-form vertex derivatives match dual numbers") {
+    using D9 = pf::Dual<double, 9>;
+    using D6 = pf::Dual<double, 6>;
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> u(-1.0, 1.0);
+    const auto vary = [](const pf::V3<double>& a, int first) {
+        return pf::make_v3(D9::variable(a.x, first), D9::variable(a.y, first + 1),
+                           D9::variable(a.z, first + 2));
+    };
+    const auto lift = [](const pf::V3<double>& a) {
+        return pf::make_v3(D9(a.x), D9(a.y), D9(a.z));
+    };
+    std::string what;
+    const auto close = [&what](const pf::V3<double>& g, const auto& x, int first) {
+        const double scale = 1e-9 + std::abs(g.x) + std::abs(g.y) + std::abs(g.z);
+        INFO(what, " value ", x.v, " first ", first, " grad ", g.x, " ", g.y, " ", g.z);
+        CHECK(std::abs(g.x - x.d[first]) <= 1e-9 * scale);
+        CHECK(std::abs(g.y - x.d[first + 1]) <= 1e-9 * scale);
+        CHECK(std::abs(g.z - x.d[first + 2]) <= 1e-9 * scale);
+    };
+    for (int trial = 0; trial < 60; ++trial) {
+        INFO("trial ", trial);
+        pf::V3<double> v[3], p = pf::make_v3(u(rng), u(rng), u(rng)) * 1.5;
+        for (auto& x : v) {
+            x = pf::make_v3(u(rng), u(rng), u(rng));
+        }
+        if (trial % 3 == 0) {  // near the panel's plane
+            p = (v[0] + v[1] + v[2]) * (1.0 / 3.0) + pf::make_v3(u(rng), u(rng), u(rng)) * 0.3;
+        }
+        const pf::V3<D9> w0 = vary(v[0], 0), w1 = vary(v[1], 3), w2 = vary(v[2], 6);
+        const pf::V3<D9> area = pf::cross(w1 - w0, w2 - w0) * D9(0.5);
+        const pf::V3<D9> c = (w0 + w1 + w2) * D9(1.0 / 3.0);
+        // The solid angle.
+        const D9 om = pf::solid_angle(lift(p), w0, w1, w2, area);
+        const auto g = pf::solid_angle_vertex_grad(v[0] - p, v[1] - p, v[2] - p);
+        what = "solid angle";
+        close(g.v0, om, 0), close(g.v1, om, 3), close(g.v2, om, 6);
+        // The point forms, about the centroid.
+        const pf::V3<double> cv = (v[0] + v[1] + v[2]) * (1.0 / 3.0);
+        const pf::V3<double> av = pf::cross(v[1] - v[0], v[2] - v[0]) * 0.5;
+        const double a = std::sqrt(pf::dot(av, av));
+        const D9 pd = pf::solid_angle_far(lift(p), c, area);
+        const auto gd = pf::point_doublet_vertex_grad(p - cv, av, v[0] - cv, v[1] - cv, v[2] - cv);
+        what = "point doublet";
+        close(gd.v0, pd, 0), close(gd.v1, pd, 3), close(gd.v2, pd, 6);
+        const D9 ps = pf::source_far(lift(p), c, pf::pf_sqrt(pf::dot(area, area)));
+        const auto gs =
+            pf::point_source_vertex_grad(p - cv, a, av * (1 / a), v[0] - cv, v[1] - cv, v[2] - cv);
+        what = "point source";
+        close(gs.v0, ps, 0), close(gs.v1, ps, 3), close(gs.v2, ps, 6);
+        // A strip from v0 to v1 along e.
+        const pf::V3<double> e = pf::make_v3(1.0, 0.2 * u(rng), 0.2 * u(rng));
+        const pf::V3<double> en = e * (1 / std::sqrt(pf::dot(e, e)));
+        const pf::V3<D6> sa = pf::make_v3(D6::variable(v[0].x, 0), D6::variable(v[0].y, 1),
+                                          D6::variable(v[0].z, 2));
+        const pf::V3<D6> sb = pf::make_v3(D6::variable(v[1].x, 3), D6::variable(v[1].y, 4),
+                                          D6::variable(v[1].z, 5));
+        const D6 so = pf::solid_angle_strip(pf::make_v3(D6(p.x), D6(p.y), D6(p.z)), sa, sb,
+                                            pf::make_v3(D6(en.x), D6(en.y), D6(en.z)));
+        const auto ge = pf::strip_end_grad(v[0] - p, v[1] - v[0], en);
+        what = "strip";
+        close(ge.a, so, 0), close(ge.b, so, 3);
+    }
 }
 
 TEST_CASE("repair, mirror and wakes keep the maps back to the given mesh") {
