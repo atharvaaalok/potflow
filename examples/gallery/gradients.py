@@ -11,9 +11,9 @@ area; dCL_dx_treecode, dCL_dx at the solver's default settings) and gradient.jso
 a check of the gradient against finite differences), and draws gradient.png (and for the aircraft
 gradient_section.png, across its wing against thin-airfoil theory).
 
-The pictures' gradients integrate every panel pair exactly: the treecode's gradient takes its
-clusters' centres as fixed, though they follow the vertices, so where the gradient is small its
-error can be as large (compare dCL_dx_treecode).
+The pictures' gradients integrate every panel pair exactly; dCL_dx_treecode, through the treecode
+at the default settings, agrees with them to its accuracy (along the check's deformation, 1% on the
+aircraft).
 
 Per unit area: a vertex's derivative divided by a third of its faces' area, so that moving the
 surface by d(x) changes CL by about the integral of this times d, whatever the panels' sizes.
