@@ -2095,3 +2095,7 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     }
     x[i] += acc;
 }
+
+// Gradients (Solver::gradient): the operators' transposes and shape derivatives.
+#include "backends/cuda/adjoint.cu"
+#include "backends/cuda/shape.cu"

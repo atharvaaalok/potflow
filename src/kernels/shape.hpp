@@ -127,4 +127,28 @@ PF_FN VertexGrad<T> point_source_vertex_grad(V3<T> r, T area, V3<T> normal, V3<T
     return {cross(o1 - o2, x) + c, cross(o2 - o0, x) + c, cross(o0 - o1, x) + c};
 }
 
+// Both point forms' d/dv_k times the strengths, sigma S - mu Omega, are e_k x x + c with e_k =
+// o_{k+1} - o_{k+2} (point_doublet_vertex_grad's and point_source_vertex_grad's): linear in x and
+// c, so a panel's terms from many targets can sum x and c (vertex_terms) before the products.
+template <class T>
+struct PointTerms {
+    V3<T> x, c;
+};
+
+template <class T>
+PF_FN PointTerms<T> point_vertex_terms(V3<T> r, V3<T> area, T size, V3<T> normal, T mu, T sigma) {
+    const T inv = pf_rsqrt(dot(r, r));
+    const T inv3 = inv * inv * inv;
+    const V3<T> x = normal * (T(0.5f) * inv * sigma) - r * (T(0.5f) * inv3 * mu);
+    const V3<T> c = r * (size * inv3 * sigma / T(3.0f)) +
+                    (area * inv3 - r * (T(3.0f) * dot(area, r) * inv3 * inv * inv)) *
+                        (mu / T(3.0f));
+    return {x, c};
+}
+
+template <class T>
+PF_FN VertexGrad<T> vertex_terms(V3<T> x, V3<T> c, V3<T> o0, V3<T> o1, V3<T> o2) {
+    return {cross(o1 - o2, x) + c, cross(o2 - o0, x) + c, cross(o0 - o1, x) + c};
+}
+
 }  // namespace pf

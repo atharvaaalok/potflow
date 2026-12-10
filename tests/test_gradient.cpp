@@ -923,6 +923,35 @@ TEST_CASE("Metal adjoint operators are the transposes") {
 }
 #endif
 
+#if defined(POTFLOW_HAVE_CUDA)
+namespace {
+// The CUDA backend, or null where there is no GPU or driver (kernels that fail to load fail).
+std::unique_ptr<detail::Backend> cuda_backend(const detail::Geometry& geo,
+                                              const detail::BackendOptions& bo) {
+    std::string why;
+    auto be = detail::make_cuda_backend(geo, bo, &why);
+    if (!be) {
+        CHECK_MESSAGE((why.starts_with("no ") || why.find("too old") != std::string::npos), why);
+    }
+    return be;
+}
+}  // namespace
+
+TEST_CASE("CUDA adjoint operators are the transposes") {
+    transposes_cases([](const detail::Geometry& geo, const detail::BackendOptions& bo) {
+        const auto be = cuda_backend(geo, bo);
+        if (!be) {
+            return;
+        }
+        REQUIRE(be->has_adjoint_operators());
+        check_transposes(*be, geo.unknowns(), 2e-7, 0.0);
+        if (bo.tree_theta == 0.0) {
+            check_preconditioner_transposed(*be, geo.unknowns());
+        }
+    });
+}
+#endif
+
 namespace {
 
 double relative(const std::vector<Vec3d>& x, const std::vector<Vec3d>& y) {
@@ -1096,6 +1125,13 @@ TEST_CASE("Metal shape derivatives through the treecode match the reference's") 
 }
 #endif
 
+#if defined(POTFLOW_HAVE_CUDA)
+TEST_CASE("CUDA shape derivatives match the reference's") { shape_cases(cuda_backend); }
+TEST_CASE("CUDA shape derivatives through the treecode match the reference's") {
+    tree_shape_cases(cuda_backend);
+}
+#endif
+
 namespace {
 
 // Solver::gradient on the CPU backend against the reference backend's, for an objective of the
@@ -1180,10 +1216,10 @@ TEST_CASE("gradients on the CPU backend match the reference backend's") {
     }
 }
 
-#if defined(POTFLOW_HAVE_METAL)
-TEST_CASE("gradients on Metal match the CPU backend's") {
-    // A wing (the GPU's terms alone) and a thin plate (sheets: the flow field's terms the CPU's),
-    // with forces and the velocity at points.
+namespace {
+// A GPU backend's gradients against the CPU backend's: a wing (the GPU's terms alone) and a thin
+// plate (sheets: the flow field's terms the CPU's), with forces and the velocity at points.
+[[maybe_unused]] void gpu_gradients(Backend gpu) {
     for (const bool sheet : {false, true}) {
         const TriMesh mesh =
             sheet ? shapes::plate(1, 2, 12, 10) : shapes::naca_wing("2412", 1, 4, 16, 12);
@@ -1195,7 +1231,7 @@ TEST_CASE("gradients on Metal match the CPU backend's") {
         ct.points = {{1.5, 0.3, 0.2}, {-0.5, 1, -0.3}};
         ct.field = {{0.2, 0, 1}, {1, 0.5, 0}};
         std::vector<Gradient> g;
-        for (const Backend b : {Backend::Cpu, Backend::Metal}) {
+        for (const Backend b : {Backend::Cpu, gpu}) {
             SolverOptions opt;
             opt.backend = b;
             Solver solver(mesh, opt);
@@ -1205,6 +1241,18 @@ TEST_CASE("gradients on Metal match the CPU backend's") {
         INFO("sheet: ", sheet);
         CHECK(relative(g[0].vertices, g[1].vertices) <= 1e-3);
         CHECK(norm(g[0].velocity - g[1].velocity) <= 1e-3 * norm(g[0].velocity));
+    }
+}
+}  // namespace
+
+#if defined(POTFLOW_HAVE_METAL)
+TEST_CASE("gradients on Metal match the CPU backend's") { gpu_gradients(Backend::Metal); }
+#endif
+#if defined(POTFLOW_HAVE_CUDA)
+TEST_CASE("gradients on CUDA match the CPU backend's") {
+    const TriMesh probe = shapes::naca_wing("2412", 1, 4, 16, 12);
+    if (cuda_backend(detail::build_geometry(probe, true, {}), {})) {
+        gpu_gradients(Backend::Cuda);
     }
 }
 #endif

@@ -22,6 +22,7 @@
 
 #include "backends/blocks.hpp"
 #include "backends/panel_data.hpp"
+#include "backends/shape_terms.hpp"
 #include "backends/treecode.hpp"
 #include "core/backend.hpp"
 #include "core/parallel.hpp"
@@ -148,6 +149,16 @@ struct Device {
                correct = nullptr;
     CUfunction gm_residual = nullptr, gm_dots = nullptr, gm_subtract = nullptr, gm_sum = nullptr;
     CUfunction gm_scale = nullptr, gm_update = nullptr;
+    // The gradients' (adjoint.cu, shape.cu): the gathers in each version, then the others.
+    struct Gradients {
+        CUfunction far = nullptr, strip_far = nullptr, near = nullptr, near_source = nullptr,
+                   strip_near = nullptr, dense = nullptr, dense_source = nullptr,
+                   shape_targets = nullptr, shape_sources = nullptr, shape_strips = nullptr,
+                   dense_shape = nullptr;
+    } plain_t, sheets_t;
+    CUfunction push_t = nullptr, leaf_t = nullptr, strip_moments_t = nullptr, correct_t = nullptr,
+               strip_strengths_t = nullptr, fold_t = nullptr, to_lambda = nullptr,
+               block_solve_t = nullptr, leaf_shape = nullptr, target_terms = nullptr;
     std::string name;
     std::size_t threads = 0;  // resident threads the GPU can hold
     std::string error;
@@ -212,6 +223,28 @@ struct Device {
                 }
             }
         }
+        for (auto [g, version] :
+             {std::pair{&plain_t, std::string()}, std::pair{&sheets_t, std::string("_sheets")}}) {
+            const std::pair<CUfunction*, std::string> kernels[] = {
+                {&g->far, "pf_far_t" + version},
+                {&g->strip_far, "pf_strip_far_t" + version},
+                {&g->near, "pf_near_t" + version},
+                {&g->near_source, "pf_near_source_t" + version},
+                {&g->strip_near, "pf_strip_near_t" + version},
+                {&g->dense, "pf_dense_t" + version},
+                {&g->dense_source, "pf_dense_source_t" + version},
+                {&g->shape_targets, "pf_shape_targets" + version},
+                {&g->shape_sources, "pf_shape_sources" + version},
+                {&g->shape_strips, "pf_shape_strips" + version},
+                {&g->dense_shape, "pf_dense_shape_t" + version},
+            };
+            for (const auto& [fn, kernel] : kernels) {
+                if (api.cuModuleGetFunction(fn, mod, kernel.c_str()) != 0) {
+                    error = "CUDA kernel missing: " + kernel;
+                    return;
+                }
+            }
+        }
         const std::pair<CUfunction*, const char*> named[] = {
             {&velocity, "pf_velocity"},
             {&velocity_tree, "pf_velocity_tree"},
@@ -238,6 +271,16 @@ struct Device {
             {&gm_sum, "pf_gm_sum"},
             {&gm_scale, "pf_gm_scale"},
             {&gm_update, "pf_gm_update"},
+            {&push_t, "pf_push_t"},
+            {&leaf_t, "pf_leaf_t"},
+            {&strip_moments_t, "pf_strip_moments_t"},
+            {&correct_t, "pf_correct_t"},
+            {&strip_strengths_t, "pf_strip_strengths_t"},
+            {&fold_t, "pf_fold_t"},
+            {&to_lambda, "pf_to_lambda"},
+            {&block_solve_t, "pf_block_solve_t"},
+            {&leaf_shape, "pf_leaf_shape"},
+            {&target_terms, "pf_target_terms"},
         };
         for (const auto& [fn, kernel] : named) {
             if (api.cuModuleGetFunction(fn, mod, kernel) != 0) {
@@ -387,6 +430,18 @@ struct Vectors {
     CUdeviceptr p[kMaxK] = {};
 };
 
+// The gradients' gathers' chunks and arguments, as adjoint.cu declares them.
+struct Chunk {
+    std::uint32_t item, begin, end;
+};
+struct AdjointArgs {
+    CUdeviceptr chunks, list;
+    std::uint32_t count, dense;
+    CUdeviceptr lambda, tx, ty, tz, qn, panels, area, range, centre, strips;
+    float frame[9];
+    CUdeviceptr out, mu, sigma, sw;
+};
+
 class CudaKrylov;
 
 class CudaBackend final : public Backend {
@@ -495,6 +550,8 @@ public:
     }
 
     std::unique_ptr<Krylov> krylov(const double* b, int k, int restart, double radius) override;
+    std::unique_ptr<Krylov> krylov_transposed(const double* b, const double* x0, int k, int restart,
+                                              double radius) override;
 
     void source(const double* sigma, double* b, int k) override {
         const std::lock_guard lock(mutex_);
@@ -565,8 +622,485 @@ public:
         }
     }
 
+    // ---- Gradients: the adjoint solve on the GPU (CudaKrylov, transposed) and the operators'
+    // shape derivatives (shape, below); the flow field's come from a CPU backend.
+    [[nodiscard]] bool has_operator_shapes() const override { return true; }
+    void apply_transposed(const double* lambda, double* z, int k) override {
+        transposed(lambda, z, k, true);
+    }
+    void source_transposed(const double* lambda, double* z, int k) override {
+        transposed(lambda, z, k, false);
+    }
+    // M^-1 and M^-T for vectors on the host (GMRES runs there for more than kMaxK systems).
+    BlockOperator preconditioner(double radius) override {
+        return [this, radius](const double* r, double* z, int k) {
+            precondition_host(r, z, k, radius, false);
+        };
+    }
+    BlockOperator preconditioner_transposed(double radius) override {
+        return [this, radius](const double* r, double* z, int k) {
+            precondition_host(r, z, k, radius, true);
+        };
+    }
+
+    // The targets' side a thread per target in splits, as apply; the sources' side as the
+    // transposes gather (the clusters' adjoint expansions L as there, pushed down to the leaves);
+    // each target's own terms; all on the GPU. Then on the host the strip clusters' terms and the
+    // results in the geometry's order.
+    void shape(const AdjointSeeds& seeds, ShapeGradient& out) override {
+        const std::lock_guard lock(mutex_);
+        set_current();
+        Adjoint& a = adjoint();
+        const std::size_t n = d_.n, m = d_.m, ns = d_.strips.size(), npad = d_.npad;
+        const std::size_t strip_nodes = tree_ ? tree_->strip_nodes : 0;
+        std::vector<float> lam(npad), mu(n), sigma(n), sw(ns);
+        scatter_sorted_transposed(d_, seeds.lambda, 1, lam.data());
+        gather_sorted(d_, seeds.mu, 1, mu.data());
+        gather_sorted(d_, seeds.sigma, 1, sigma.data());
+        strip_strengths(d_, mu.data(), 1, sw.data());
+        AdjointArgs x = adjoint_args(a.lambda.upload(lam));
+        x.mu = s_.upload(mu);
+        x.sigma = sigma_.upload(sigma);
+        x.sw = sw_.upload(sw);
+        if (tree_) {
+            compute_moments(*tree_, x.mu, 1, 2, moments_, x.sigma);  // A mu's less S sigma's
+            compute_strip_moments(*tree_, x.sw, 1);
+        }
+        // The targets' side: d/dt, d/dq and the strips' terms' moments (9 x npad).
+        CUdeviceptr gt = zeroed(out_, 9 * npad);
+        CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
+        CUdeviceptr dst = strips_.get();
+        Params prm = params_;
+        // The operators' tree, if any (a flow field's own may have set tree_args_).
+        TreeArgs ta = tree_ ? tree_args_ : TreeArgs{};
+        const auto targets = [&](CUfunction f, std::size_t first, std::size_t end, std::size_t sp) {
+            if (first == end) {
+                return;
+            }
+            prm.first = static_cast<std::uint32_t>(first);
+            void* args[] = {&dp, &dx, &dy, &dz, &dst, &gt, &prm, &ta, &dq_, &x};
+            run(f, (end - first) / kGroup, sp, args);
+        };
+        const std::size_t splits = tree_ ? tree_splits_ : splits_;
+        targets(dev_.plain_t.shape_targets, 0, neumann_from_, splits);
+        targets(dev_.sheets_t.shape_targets, neumann_from_, npad, neumann_splits(splits));
+        // The sources' side (9 per panel, 6 per strip).
+        CUdeviceptr gv = x.out = zeroed(a.gv, 9 * n);
+        if (tree_) {
+            x.range = range_.get();
+            gather(&Device::Gradients::shape_sources, a.near, x);
+        } else {
+            dense(&Device::Gradients::dense_shape, x);
+        }
+        if (ns > 0) {
+            x.out = zeroed(a.gs, 6 * ns);
+            gather(&Device::Gradients::shape_strips, a.strip_near, x);
+        }
+        if (tree_) {
+            // The far field, through the moments.
+            CUdeviceptr L = x.out = zeroed(a.L, tree_->nodes * kTreeTerms);
+            x.centre = tree_args_.centre;
+            gather(&Device::Gradients::far, a.far, x);
+            push_down(L);
+            CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get();
+            CUdeviceptr centre = tree_args_.centre;
+            auto count = static_cast<std::uint32_t>(tree_->leaves.size());
+            void* args[] = {&leaves, &range, &centre, &dp, &L, &x.mu, &x.sigma, &gv, &count};
+            run(dev_.leaf_shape, groups(tree_->leaves.size() * kLeafSize * 9), 1, args);
+            if (strip_nodes > 0) {
+                x.out = zeroed(a.SL, strip_nodes * kTreeTerms);
+                x.centre = tree_args_.strip_centre;
+                gather(&Device::Gradients::strip_far, a.strip_far, x);
+            }
+        }
+        {
+            auto mm = static_cast<std::uint32_t>(m), np = static_cast<std::uint32_t>(npad);
+            void* args[] = {&dp, &dq_, &x.lambda, &x.sigma, &gt, &gv, &mm, &np};
+            run(dev_.target_terms, groups(9 * m), 1, args);
+        }
+
+        std::vector<Vec3d> grad(3 * n);
+        const double* g = fetch(gv, 9 * n);
+        for (std::size_t j = 0; j < 3 * n; ++j) {
+            grad[j] = {g[3 * j], g[3 * j + 1], g[3 * j + 2]};
+        }
+        // The strips' terms' moments about their own points, for the wake direction's derivative.
+        Vec3d moment{};
+        const double* tq = fetch(gt + 6 * npad * sizeof(double), 3 * npad);
+        for (std::size_t s = 0; s < m; ++s) {
+            moment += Vec3d{tq[s], tq[npad + s], tq[2 * npad + s]};
+        }
+        std::vector<double> gs = ns > 0 ? download(a.gs.get(), 6 * ns) : std::vector<double>{};
+        gs.push_back(0.0);
+        for (std::size_t w = 0; w < ns; ++w) {
+            // The strip's pairs' part's moment about a: (b - a) x d/db.
+            const StripRecord& r = d_.strips[w];
+            const Vec3d l{r.l[0] + double(r.l_lo[0]), r.l[1] + double(r.l_lo[1]),
+                          r.l[2] + double(r.l_lo[2])};
+            moment += cross(l, Vec3d{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]});
+        }
+        if (strip_nodes > 0) {
+            const std::vector<double> SL = download(a.SL.get(), strip_nodes * kTreeTerms);
+            moment += strip_moments_shape(d_, *tree_, SL.data(), sw.data(), gs.data());
+        }
+        store_shape(d_, seeds, grad, gs.data(), moment, out);
+    }
+
 private:
     friend class CudaKrylov;
+
+    // ---- Gradients: the operators' transposes (adjoint.cu), gathered over the interaction lists
+    // turned around, in chunks of at most kAdjointChunk groups (a warp's work).
+    static constexpr std::uint32_t kAdjointChunk = 16;
+    static_assert(kLeafSize == 8, "shape.cu's kLeafSlots");
+    static constexpr std::size_t kWarps = kGroup / 32;
+
+    // The chunks of one kind of item (clusters, leaves, strips, strip clusters) on the GPU, the
+    // plain targets' groups apart from the Neumann rows' (neumann_from_ on), which their own
+    // kernels take; and the lists of groups they index.
+    struct Chunks {
+        explicit Chunks(Device& dev) : list(dev), plain(dev), sheets(dev) {}
+        DeviceBuffer list, plain, sheets;
+        std::size_t plain_count = 0, sheets_count = 0;
+    };
+
+    // What the transposes need, made on first use: the chunks of the clusters, the leaves, the
+    // strips and the strip clusters (without the tree, the strips' alone); the vectors and outputs.
+    struct Adjoint {
+        explicit Adjoint(Device& dev)
+            : far(dev), near(dev), strip_near(dev), strip_far(dev), lambda(dev), z(dev), zw(dev),
+              L(dev), SL(dev), gv(dev), gs(dev) {}
+        Chunks far, near, strip_near, strip_far;
+        DeviceBuffer lambda;          // float, npad
+        DeviceBuffer z, zw, L, SL;  // double: per panel, strip, cluster term, strip cluster term
+        DeviceBuffer gv, gs;        // shape's: 9 per panel, 6 per strip
+    };
+
+    Adjoint& adjoint() {
+        if (adjoint_) {
+            return *adjoint_;
+        }
+        auto a = std::make_unique<Adjoint>(dev_);
+        const std::size_t ns = d_.strips.size();
+        const auto range = [](const std::vector<std::uint32_t>& offset) {
+            return [&offset](std::size_t i) {
+                return std::array<std::uint32_t, 2>{offset[i], offset[i + 1]};
+            };
+        };
+        const auto same = [](std::size_t i) { return i; };
+        if (tree_) {
+            const std::size_t groups = d_.npad / kTreeGroup;
+            const InverseLists v = invert_lists(d_, *tree_, download_lists(groups), groups);
+            make_chunks(a->far, tree_->nodes, v.far, range(v.far_offset), same);
+            make_chunks(a->near, v.leaf.size(), v.near, range(v.near_offset),
+                        [&](std::size_t q) { return v.leaf[q]; });
+            if (ns > 0) {
+                make_chunks(a->strip_near, ns, v.strip_near, range(v.strip_near_offset), same);
+                make_chunks(a->strip_far, tree_->strip_nodes, v.strip_far,
+                            range(v.strip_far_offset), same);
+            }
+        } else if (ns > 0) {
+            // Every group of the unknowns' targets lists every strip (the panels' sums are dense).
+            const std::size_t groups = (d_.m + kTreeGroup - 1) / kTreeGroup;
+            std::vector<std::uint32_t> all(groups);
+            for (std::uint32_t g = 0; g < groups; ++g) {
+                all[g] = g;
+            }
+            const auto whole = [&](std::size_t) {
+                return std::array<std::uint32_t, 2>{0, static_cast<std::uint32_t>(groups)};
+            };
+            make_chunks(a->strip_near, ns, all, whole, same);
+        }
+        adjoint_ = std::move(a);
+        return *adjoint_;
+    }
+
+    // The operators' interaction lists, from the GPU (make_lists).
+    [[nodiscard]] FieldLists download_lists(std::size_t groups) const {
+        FieldLists l;
+        l.far_offset = download<std::uint32_t>(far_offset_.get(), groups + 1);
+        l.far = download<std::uint32_t>(far_.get(), l.far_offset[groups]);
+        l.near_offset = download<std::uint32_t>(near_offset_.get(), groups + 1);
+        l.near = download<std::uint32_t>(near_.get(), l.near_offset[groups]);
+        if (tree_->strip_nodes > 0) {
+            // One array (TreeArgs): the far lists' offsets, the near lists', then the lists.
+            const std::vector<std::uint32_t> head =
+                download<std::uint32_t>(strip_lists_.get(), 2 * (groups + 1));
+            const std::vector<std::uint32_t> sl =
+                download<std::uint32_t>(strip_lists_.get(), head[2 * groups + 1]);
+            const std::uint32_t far = head[0], near = head[groups + 1];
+            for (std::size_t g = 0; g <= groups; ++g) {
+                l.strip_far_offset.push_back(head[g] - far);
+                l.strip_near_offset.push_back(head[groups + 1 + g] - near);
+            }
+            l.strip_far.assign(sl.begin() + far, sl.begin() + head[groups]);
+            l.strip_near.assign(sl.begin() + near, sl.end());
+        }
+        return l;
+    }
+
+    // Cuts each item's groups, entries range(a) of list (increasing), into chunks for the plain
+    // targets' kernels and the Neumann rows'; id(a) is the item the kernels see.
+    template <class Range, class Id>
+    void make_chunks(Chunks& c, std::size_t items, const std::vector<std::uint32_t>& list,
+                     Range&& range, Id&& id) {
+        const auto gn = static_cast<std::uint32_t>(neumann_from_ / kTreeGroup);
+        std::vector<Chunk> part[2];
+        for (std::size_t a = 0; a < items; ++a) {
+            const auto [b, e] = range(a);
+            const auto mid = static_cast<std::uint32_t>(
+                std::lower_bound(list.begin() + b, list.begin() + e, gn) - list.begin());
+            const auto item = static_cast<std::uint32_t>(id(a));
+            for (std::uint32_t s = b; s < mid; s += kAdjointChunk) {
+                part[0].push_back({item, s, std::min(mid, s + kAdjointChunk)});
+            }
+            for (std::uint32_t s = mid; s < e; s += kAdjointChunk) {
+                part[1].push_back({item, s, std::min(e, s + kAdjointChunk)});
+            }
+        }
+        c.list.upload(list);
+        c.plain.upload(part[0]);
+        c.sheets.upload(part[1]);
+        c.plain_count = part[0].size();
+        c.sheets_count = part[1].size();
+    }
+
+    // The gathers' arguments common to all, for lambda (float, npad, on the GPU).
+    AdjointArgs adjoint_args(CUdeviceptr lambda) const {
+        AdjointArgs x{};
+        x.dense = tree_ ? 0 : 1;
+        x.lambda = lambda;
+        x.tx = tx_.get(), x.ty = ty_.get(), x.tz = tz_.get(), x.qn = dq_;
+        x.panels = panels_.get(), x.area = area_.get(), x.strips = strips_.get();
+        std::memcpy(x.frame, tree_args_.frame, sizeof(x.frame));
+        return x;
+    }
+
+    // Runs gather kernel `which` over chunks c, with the outputs and items set in x.
+    void gather(CUfunction Device::Gradients::* which, const Chunks& c, AdjointArgs x) {
+        x.list = c.list.get();
+        for (const bool sheets : {false, true}) {
+            const std::size_t count = sheets ? c.sheets_count : c.plain_count;
+            if (count == 0) {
+                continue;
+            }
+            x.chunks = sheets ? c.sheets.get() : c.plain.get();
+            x.count = static_cast<std::uint32_t>(count);
+            void* args[] = {&x, &params_};
+            run((sheets ? dev_.sheets_t : dev_.plain_t).*which, (count + kWarps - 1) / kWarps, 1,
+                args);
+        }
+    }
+
+    // y (sorted unknowns, double, on the GPU) = A^T lambda (doublet) or S^T lambda, for one vector
+    // lambda (float, npad, on the GPU): the gathers into the panels' z, the strips' zw and the
+    // clusters' L; L pushed down the tree and the leaves' shares; the strips' sums; the precise
+    // path's corrections; then folded into the unknowns.
+    void transposed_sorted(CUdeviceptr lambda, CUdeviceptr y, bool doublet) {
+        Adjoint& a = adjoint();
+        const std::size_t n = d_.n, ns = d_.strips.size();
+        const bool strips = doublet && ns > 0;
+        const bool strip_far = strips && tree_ && tree_->strip_nodes > 0;
+        AdjointArgs x = adjoint_args(lambda);
+        CUdeviceptr z = zeroed(a.z, n);
+        CUdeviceptr zw = strips ? zeroed(a.zw, ns) : 0;
+        x.out = z;
+        if (tree_) {
+            x.range = range_.get();
+            gather(doublet ? &Device::Gradients::near : &Device::Gradients::near_source, a.near, x);
+        } else {
+            dense(doublet ? &Device::Gradients::dense : &Device::Gradients::dense_source, x);
+        }
+        if (strips) {
+            x.out = zw;
+            gather(&Device::Gradients::strip_near, a.strip_near, x);
+        }
+        if (strip_far) {
+            CUdeviceptr SL = zeroed(a.SL, tree_->strip_nodes * kTreeTerms);
+            x.out = SL;
+            x.centre = tree_args_.strip_centre;
+            gather(&Device::Gradients::strip_far, a.strip_far, x);
+            CUdeviceptr range = strip_range_.get(), offset = strip_table_offset_.get();
+            CUdeviceptr table = strip_table_.get();
+            void* args[] = {&range, &offset, &table, &SL, &zw};
+            run(dev_.strip_moments_t, tree_->strip_nodes, 1, args);
+        }
+        if (tree_) {
+            CUdeviceptr L = zeroed(a.L, tree_->nodes * kTreeTerms);
+            x.out = L;
+            x.centre = tree_args_.centre;
+            gather(&Device::Gradients::far, a.far, x);
+            push_down(L);
+            CUdeviceptr centre = tree_args_.centre;
+            CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get(), dp = panels_.get();
+            CUdeviceptr area = area_.get();
+            auto count = static_cast<std::uint32_t>(tree_->leaves.size());
+            std::uint32_t mode = doublet ? 1 : 0;
+            void* args[] = {&leaves, &range, &centre, &dp, &area, &L, &z, &count, &mode};
+            run(dev_.leaf_t, groups(count), 1, args);
+        }
+        if (doublet && fix_rows_ > 0) {
+            CUdeviceptr row = fix_row_.get(), off = fix_offset_.get(), col = fix_col_.get();
+            CUdeviceptr val = fix_val_.get();
+            auto rows = static_cast<std::uint32_t>(fix_rows_);
+            void* args[] = {&row, &off, &col, &val, &lambda, &z, &rows};
+            run(dev_.correct_t, groups(fix_rows_), 1, args);
+        }
+        if (strips) {
+            CUdeviceptr up = strip_upper_.get(), lo = strip_lower_.get();
+            auto count = static_cast<std::uint32_t>(ns);
+            void* args[] = {&zw, &up, &lo, &z, &count};
+            run(dev_.strip_strengths_t, groups(ns), 1, args);
+        }
+        CUdeviceptr unknown = unknown_.get();
+        if (unknown != 0) {
+            dev_.check(dev_.api.cuMemsetD8(y, 0, d_.m * sizeof(double)), "memset");
+        }
+        auto count = static_cast<std::uint32_t>(n);
+        void* args[] = {&z, &unknown, &y, &count};
+        run(dev_.fold_t, groups(n), 1, args);
+    }
+
+    // The clusters' adjoint expansions L (cluster, term; double, on the GPU) pushed down the tree
+    // level by level from the root, the transpose of the upward pass.
+    void push_down(CUdeviceptr L) {
+        CUdeviceptr left = left_.get(), right = right_.get(), centre = tree_args_.centre;
+        for (std::size_t lv = tree_->level_offset.size() - 1; lv-- > 0;) {
+            CUdeviceptr level = level_.get() + tree_->level_offset[lv] * sizeof(std::uint32_t);
+            auto count =
+                static_cast<std::uint32_t>(tree_->level_offset[lv + 1] - tree_->level_offset[lv]);
+            if (count > 0) {
+                void* args[] = {&level, &left, &right, &centre, &L, &count};
+                run(dev_.push_t, groups(count), 1, args);
+            }
+        }
+    }
+
+    // Runs dense kernel `which` (a panel per thread) over the plain targets [0, neumann_from_) and
+    // the others [neumann_from_, m), each split over the grid's y into parts enough for about twice
+    // the threads the GPU holds resident (each part 32 targets at least).
+    void dense(CUfunction Device::Gradients::*which, AdjointArgs x) {
+        const std::size_t m = d_.m, nf = std::min(neumann_from_, m);
+        Params prm = params_;
+        for (const bool sheets : {false, true}) {
+            const std::size_t first = sheets ? nf : 0, end = sheets ? m : nf;
+            if (first == end) {
+                continue;
+            }
+            prm.first = static_cast<std::uint32_t>(first);
+            prm.m = static_cast<std::uint32_t>(end);
+            const std::size_t splits =
+                std::clamp<std::size_t>((2 * dev_.threads + d_.n - 1) / d_.n, 1,
+                                        (end - first + kTreeGroup - 1) / kTreeGroup);
+            void* args[] = {&x, &prm};
+            run((sheets ? dev_.sheets_t : dev_.plain_t).*which, groups(d_.n), splits, args);
+        }
+    }
+
+    // z = A^T lambda (doublet) or S^T lambda for k vectors (k x m, original order).
+    void transposed(const double* lambda, double* z, int k, bool doublet) {
+        const std::lock_guard lock(mutex_);
+        set_current();
+        Adjoint& a = adjoint();
+        const std::size_t m = d_.m;
+        std::vector<float> lam(d_.npad);
+        CUdeviceptr y = out_.ensure(d_.npad * sizeof(double));
+        for (std::size_t c = 0; c < static_cast<std::size_t>(k); ++c) {
+            scatter_sorted_transposed(d_, lambda + c * m, 1, lam.data());
+            transposed_sorted(a.lambda.upload(lam), y, doublet);
+            const std::vector<double> ys = download(y, m);
+            for (std::size_t s = 0; s < m; ++s) {
+                z[c * m + d_.order[s]] = ys[s];
+            }
+        }
+    }
+
+    // out_ = A^T v for k vectors already on the GPU (double, sorted), as apply_vectors.
+    void apply_transposed_vectors(Vectors v, int k) {
+        Adjoint& a = adjoint();
+        CUdeviceptr lambda = a.lambda.ensure(d_.npad * sizeof(float));
+        CUdeviceptr out = out_.ensure(out_count(k) * sizeof(double));
+        auto m = static_cast<std::uint32_t>(d_.m), npad = params_.npad;
+        for (int q = 0; q < k; ++q) {
+            CUdeviceptr vq = v.p[q];
+            void* args[] = {&vq, &lambda, &m, &npad};
+            run(dev_.to_lambda, groups(npad), 1, args);
+            transposed_sorted(lambda, out + static_cast<std::size_t>(q) * npad * sizeof(double),
+                              true);
+        }
+    }
+
+    // z = M^-T v for k vectors on the GPU (double, sorted), with the blocks built.
+    void precondition_transposed(Vectors v, Vectors z, int k) {
+        for (int q = 0; q < k; ++q) {
+            dev_.check(dev_.api.cuMemsetD8(z.p[q], 0, d_.m * sizeof(double)), "memset");
+        }
+        BlockArgs args = blocks_->args();
+        CUdeviceptr size = blocks_->core_size.get(), unknown = unknown_.get();
+        auto kk = static_cast<std::uint32_t>(k);
+        void* a[] = {&args, &size, &unknown, &v, &z, &kk};
+        run(dev_.block_solve_t, blocks_->count, 1, a,
+            static_cast<std::size_t>(k) * blocks_->max_size * sizeof(float));
+    }
+
+    // z = M^-1 r or M^-T r for k vectors on the host (k x m, original order).
+    void precondition_host(const double* r, double* z, int k, double radius, bool transposed) {
+        const std::lock_guard lock(mutex_);
+        set_current();
+        Blocks& b = blocks(radius);
+        const std::size_t m = d_.m;
+        for (int done = 0; done < k; done += kMaxK) {
+            const int kk = std::min(kMaxK, k - done);
+            const std::size_t off = static_cast<std::size_t>(done) * m;
+            std::vector<double> sorted(static_cast<std::size_t>(kk) * m);
+            for (std::size_t c = 0; c < static_cast<std::size_t>(kk); ++c) {
+                for (std::size_t s = 0; s < m; ++s) {
+                    sorted[c * m + s] = r[off + c * m + d_.order[s]];
+                }
+            }
+            CUdeviceptr in = b.in.upload(sorted);
+            CUdeviceptr out = b.out.ensure(sorted.size() * sizeof(double));
+            Vectors v, w;
+            for (int q = 0; q < kk; ++q) {
+                v.p[q] = in + static_cast<std::size_t>(q) * m * sizeof(double);
+                w.p[q] = out + static_cast<std::size_t>(q) * m * sizeof(double);
+            }
+            if (transposed) {
+                precondition_transposed(v, w, kk);
+            } else {
+                dev_.check(dev_.api.cuMemsetD8(out, 0, sorted.size() * sizeof(double)), "memset");
+                precondition(v, w, kk);
+            }
+            sorted = download(out, sorted.size());
+            for (std::size_t c = 0; c < static_cast<std::size_t>(kk); ++c) {
+                for (std::size_t s = 0; s < m; ++s) {
+                    z[off + c * m + d_.order[s]] = sorted[c * m + s];
+                }
+            }
+        }
+    }
+
+    // buf holding count doubles, zeroed.
+    CUdeviceptr zeroed(DeviceBuffer& buf, std::size_t count) {
+        CUdeviceptr p = buf.ensure(count * sizeof(double));
+        dev_.check(dev_.api.cuMemsetD8(p, 0, count * sizeof(double)), "memset");
+        return p;
+    }
+    // count doubles from the GPU, through page-locked memory (valid until the next fetch or
+    // scatter).
+    const double* fetch(CUdeviceptr p, std::size_t count) {
+        double* h = hout_.ensure(count);
+        dev_.check(dev_.api.cuMemcpyDtoH(h, p, count * sizeof(double)), "download");
+        return h;
+    }
+    template <class T = double>
+    std::vector<T> download(CUdeviceptr p, std::size_t count) const {
+        std::vector<T> v(count);
+        if (count > 0) {
+            dev_.check(dev_.api.cuMemcpyDtoH(v.data(), p, count * sizeof(T)), "download");
+        }
+        return v;
+    }
 
     // The arguments of pf_velocity_tree for m field points and mu and sigma (sorted, on the GPU):
     // the points in Morton order, as six arrays, and the clusters' moments of both layers.
@@ -734,10 +1268,11 @@ private:
     struct Blocks {
         explicit Blocks(Device& dev)
             : offset(dev), panel(dev), matrix(dev), factors(dev), perm(dev), core_size(dev),
-              strip_offset(dev), strip_of(dev) {}
+              strip_offset(dev), strip_of(dev), in(dev), out(dev) {}
         double reach = 0;
         std::size_t count = 0, max_size = 0;
         DeviceBuffer offset, panel, matrix, factors, perm, core_size, strip_offset, strip_of;
+        DeviceBuffer in, out;  // precondition_host's vectors
         [[nodiscard]] BlockArgs args() const {
             return {offset.get(), panel.get(), matrix.get(), factors.get(), perm.get()};
         }
@@ -807,10 +1342,13 @@ private:
                        "launch");
         };
         go(dev_.plain, 0, neumann_from_, splits);
-        go(dev_.sheets, neumann_from_, d_.npad,
-           std::clamp<std::size_t>(splits * d_.npad / std::max<std::size_t>(1, d_.npad - neumann_from_),
-                                   splits, kMaxNeumannSplits));
+        go(dev_.sheets, neumann_from_, d_.npad, neumann_splits(splits));
         params_.first = 0;
+    }
+    [[nodiscard]] std::size_t neumann_splits(std::size_t splits) const {
+        return std::clamp<std::size_t>(splits * d_.npad /
+                                           std::max<std::size_t>(1, d_.npad - neumann_from_),
+                                       splits, kMaxNeumannSplits);
     }
 
     // The treecode's moments of the k strength vectors s (sorted, on the GPU): the leaves from
@@ -1006,6 +1544,7 @@ private:
     DeviceBuffer strip_centre_, strip_lists_, strip_child_, strip_range_, strip_table_offset_;
     DeviceBuffer strip_table_, strip_moments_;
     std::unique_ptr<Blocks> blocks_;
+    std::unique_ptr<Adjoint> adjoint_;
     HostBuffer<float> hs_, hsw_;
     HostBuffer<double> hout_;
     std::mutex mutex_;  // one operation at a time: the buffers are shared
@@ -1015,14 +1554,18 @@ private:
 // every operation on them runs as kernels, and only the small Hessenberg algebra stays on the
 // host, with one download of its coefficients per step. Preconditioned flexibly: the basis's
 // preconditioned vectors Z_j = M^-1 V_j are kept and x += Z y, which needs no further
-// application of M^-1 and holds even though M^-1 is applied in float.
+// application of M^-1 and holds even though M^-1 is applied in float. Transposed, it solves the
+// adjoint systems A^T x = b, preconditioned by M^-T.
 class CudaKrylov final : public Krylov {
 public:
-    CudaKrylov(CudaBackend& be, const double* b, int k, int restart, double reach)
+    // From x0 (k vectors, original order), or from zero if null.
+    CudaKrylov(CudaBackend& be, const double* b, const double* x0, int k, int restart, double reach,
+               bool transposed)
         : be_(be), n_(be.d_.m), k_(static_cast<std::size_t>(k)),
           m_(static_cast<std::size_t>(restart)), chunks_((n_ + kChunk - 1) / kChunk),
-          hstride_(2 * (m_ + 1) + 1), reach_(reach), b_(be.dev_), x_(be.dev_), v_(be.dev_),
-          z_(be.dev_), part_(be.dev_), h_(be.dev_), y_(be.dev_) {
+          hstride_(2 * (m_ + 1) + 1), reach_(reach), transposed_(transposed), zero_(x0 == nullptr),
+          b_(be.dev_), x_(be.dev_), v_(be.dev_), z_(be.dev_), part_(be.dev_), h_(be.dev_),
+          y_(be.dev_) {
         const std::lock_guard lock(be_.mutex_);
         be_.set_current();
         std::vector<double> sorted(k_ * n_);
@@ -1037,8 +1580,17 @@ public:
             bnorm_[c] = std::sqrt(bnorm_[c]);
         }
         b_.upload(sorted);
-        x_.ensure(k_ * n_ * sizeof(double));
-        be_.dev_.check(be_.dev_.api.cuMemsetD8(x_.get(), 0, x_.size()), "memset");
+        if (x0 != nullptr) {
+            for (std::size_t c = 0; c < k_; ++c) {
+                for (std::size_t s = 0; s < n_; ++s) {
+                    sorted[c * n_ + s] = x0[c * n_ + be.d_.order[s]];
+                }
+            }
+            x_.upload(sorted);
+        } else {
+            x_.ensure(k_ * n_ * sizeof(double));
+            be_.dev_.check(be_.dev_.api.cuMemsetD8(x_.get(), 0, x_.size()), "memset");
+        }
         v_.ensure(k_ * (m_ + 1) * n_ * sizeof(double));
         part_.ensure(k_ * (m_ + 1) * chunks_ * sizeof(double));
         h_.ensure(k_ * hstride_ * sizeof(double));
@@ -1052,7 +1604,13 @@ public:
         const std::lock_guard lock(be_.mutex_);
         be_.set_current();
         const std::size_t na = systems.size();
-        be_.apply_vectors(vectors(x_, n_, 0, systems), static_cast<int>(na));
+        if (zero_) {
+            // A x = 0 for x = 0.
+            const std::size_t bytes = be_.out_count(static_cast<int>(na)) * sizeof(double);
+            be_.dev_.check(be_.dev_.api.cuMemsetD8(be_.out_.ensure(bytes), 0, bytes), "memset");
+        } else {
+            apply(vectors(x_, n_, 0, systems), na);
+        }
         Vectors b = vectors(b_, n_, 0, systems), v0 = basis(0, systems);
         CUdeviceptr y = be_.out_.get(), part = part_.get();
         auto stride = static_cast<std::uint32_t>(be_.d_.npad), n = static_cast<std::uint32_t>(n_);
@@ -1073,10 +1631,14 @@ public:
         Vectors in = basis(jj, systems);
         if (preconditioned_) {
             const Vectors z = vectors(z_, m_ * n_, jj * n_, systems);
-            be_.precondition(in, z, static_cast<int>(na));
+            if (transposed_) {
+                be_.precondition_transposed(in, z, static_cast<int>(na));
+            } else {
+                be_.precondition(in, z, static_cast<int>(na));
+            }
             in = z;
         }
-        be_.apply_vectors(in, static_cast<int>(na));
+        apply(in, na);
         Vectors w;
         for (std::size_t q = 0; q < na; ++q) {
             w.p[q] = be_.out_.get() + q * be_.d_.npad * sizeof(double);
@@ -1107,6 +1669,7 @@ public:
     void update(int system, const double* y, int count) override {
         const std::lock_guard lock(be_.mutex_);
         be_.set_current();
+        zero_ = false;
         const auto sys = static_cast<std::size_t>(system);
         CUdeviceptr dy = y_.upload(y, static_cast<std::size_t>(count) * sizeof(double));
         CUdeviceptr x = x_.get() + sys * n_ * sizeof(double);
@@ -1144,6 +1707,15 @@ public:
     }
 
 private:
+    // out_ = A v or A^T v.
+    void apply(Vectors v, std::size_t na) {
+        if (transposed_) {
+            be_.apply_transposed_vectors(v, static_cast<int>(na));
+        } else {
+            be_.apply_vectors(v, static_cast<int>(na));
+        }
+    }
+
     // Where each active system's sums go in h_ (hstride_ doubles per active system).
     [[nodiscard]] static std::size_t kH1() { return 0; }
     [[nodiscard]] std::size_t kH2() const { return m_ + 1; }
@@ -1201,6 +1773,8 @@ private:
     CudaBackend& be_;
     std::size_t n_, k_, m_, chunks_, hstride_;
     double reach_;
+    bool transposed_;
+    bool zero_;  // x is zero (no update yet, and no x0)
     bool preconditioned_ = false;
     std::vector<double> bnorm_, hh_;
     DeviceBuffer b_, x_, v_, z_, part_, h_, y_;
@@ -1210,7 +1784,15 @@ std::unique_ptr<Krylov> CudaBackend::krylov(const double* b, int k, int restart,
     if (k < 1 || k > kMaxK || restart < 1 || restart + 1 > kMaxBasis) {
         return nullptr;
     }
-    return std::make_unique<CudaKrylov>(*this, b, k, restart, radius);
+    return std::make_unique<CudaKrylov>(*this, b, nullptr, k, restart, radius, false);
+}
+
+std::unique_ptr<Krylov> CudaBackend::krylov_transposed(const double* b, const double* x0, int k,
+                                                       int restart, double radius) {
+    if (k < 1 || k > kMaxK || restart < 1 || restart + 1 > kMaxBasis) {
+        return nullptr;
+    }
+    return std::make_unique<CudaKrylov>(*this, b, x0, k, restart, radius, true);
 }
 
 }  // namespace
