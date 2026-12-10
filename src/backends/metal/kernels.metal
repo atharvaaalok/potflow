@@ -33,7 +33,7 @@ struct Params {
     uint n;        // source panels
     uint npad;     // targets (padded)
     uint strips;   // wake strips
-    uint m;        // field points (velocity)
+    uint m;        // field points (velocity); unknowns (block solve)
     float dir[3];  // wake direction
     uint nodes;    // treecode clusters
     uint first;    // the dispatch's first target (operators)
@@ -1000,5 +1000,312 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
         g[3 * o] = acc[0];
         g[3 * o + 1] = acc[1];
         g[3 * o + 2] = acc[2];
+    }
+}
+
+// ---- The block preconditioner (src/backends/blocks.hpp): restricted additive Schwarz, as the CUDA
+// backend's. Block b's panels are panel[offset[b] .. offset[b + 1]) (sorted positions, its core
+// first); its matrix, then its LU factors, column-major from factors[matrix[b]]; row r of its
+// factors is its row perm[offset[b] + r].
+
+constant constexpr uint kPanelWidth = 16;  // columns the LU factors at a time
+constant constexpr uint kMaxBlock = 384;   // panels in a block, at most (kBlockCap)
+
+// Each block's dense matrix: the operator restricted to the block's panels, the wake strips their
+// strengths feed included (strip_of, as BlockLayout's). Grid: (tiles of entries, blocks) thread
+// groups.
+kernel void pf_block_assemble(device const PanelRecord* panels [[buffer(0)]],
+                              device const float* tx [[buffer(1)]],
+                              device const float* ty [[buffer(2)]],
+                              device const float* tz [[buffer(3)]],
+                              device const StripRecord* strips [[buffer(5)]],
+                              constant Params& prm [[buffer(8)]],
+                              device const float4* qn [[buffer(15)]],
+                              device const float4* tlo [[buffer(16)]],
+                              device const PanelLo* lo [[buffer(17)]],
+                              device const uint* offset [[buffer(18)]],
+                              device const uint* panel [[buffer(19)]],
+                              device const ulong* matrix [[buffer(20)]],
+                              device float* factors [[buffer(21)]],
+                              device const uint* strip_offset [[buffer(23)]],
+                              device const int* strip_of [[buffer(24)]],
+                              uint lid [[thread_index_in_threadgroup]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint2 tgs [[threadgroups_per_grid]]) {
+    const uint first = offset[tg.y], s = offset[tg.y + 1] - first;
+    device const uint* P = panel + first;
+    device float* A = factors + matrix[tg.y];
+    const V3<float> e = v3(prm.dir);
+    for (uint q = tg.x * kGroup + lid; q < s * s; q += tgs.x * kGroup) {
+        const uint i = P[q % s], j = P[q / s];
+        const Target t = target(tx, ty, tz, tlo, qn, i);
+        float a = near_doublet(t, panels[j], lo[j], j, i);
+        for (uint w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
+            const int id = strip_of[w];
+            const float om = strip_at(t, strips[uint(metal::abs(id)) - 1], e);
+            a += id > 0 ? om : -om;
+        }
+        A[q] = a;
+    }
+}
+
+// Each block's LU factorization with partial pivoting, in place: one thread group per block,
+// right-looking, kPanelWidth columns at a time. The panel being factored is staged in threadgroup
+// memory (s kPanelWidth floats), from where the trailing update reads it with U's new rows.
+kernel void pf_block_lu(device const uint* offset [[buffer(18)]],
+                        device const ulong* matrix [[buffer(20)]],
+                        device float* factors [[buffer(21)]], device uint* perm [[buffer(22)]],
+                        threadgroup float* L [[threadgroup(0)]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint blk [[threadgroup_position_in_grid]]) {
+    threadgroup float best_v[kGroup / 32];
+    threadgroup uint best_i[kGroup / 32];
+    threadgroup uint piv[kPanelWidth];
+    threadgroup ushort pm[kMaxBlock];
+    const uint first = offset[blk], s = offset[blk + 1] - first;
+    device float* A = factors + matrix[blk];
+    const uint lane = tid % 32, warp = tid / 32;
+    for (uint r = tid; r < s; r += kGroup) {
+        pm[r] = ushort(r);
+    }
+    for (uint c0 = 0; c0 < s; c0 += kPanelWidth) {
+        const uint w = metal::min(kPanelWidth, s - c0), rows = s - c0, rest = rows - w;
+        const uint ld = (rows + 3) & ~3u;  // the stage's: float4 reads of 4 rows align
+        // The previous step is done with the stage and with A.
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_device);
+        for (uint q = tid; q < rows * w; q += kGroup) {
+            L[q % rows + q / rows * ld] = A[c0 + q % rows + (c0 + q / rows) * s];
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint c = 0; c < w; ++c) {
+            // The pivot: the largest entry of column c on or below the diagonal, the first if tied.
+            float bv = -1.0f;
+            uint bi = c;
+            for (uint r = c + tid; r < rows; r += kGroup) {
+                const float v = metal::fabs(L[r + c * ld]);
+                if (v > bv) {
+                    bv = v;
+                    bi = r;
+                }
+            }
+            const float mv = metal::simd_max(bv);
+            const uint mi = metal::simd_min(bv == mv ? bi : 0xffffffffu);
+            if (lane == 0) {
+                best_v[warp] = mv;
+                best_i[warp] = mi;
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                bv = best_v[0];
+                bi = best_i[0];
+                for (uint q = 1; q < kGroup / 32; ++q) {
+                    if (best_v[q] > bv || (best_v[q] == bv && best_i[q] < bi)) {
+                        bv = best_v[q];
+                        bi = best_i[q];
+                    }
+                }
+                piv[c] = bi;
+                if (bi != c) {
+                    for (uint k = 0; k < w; ++k) {
+                        const float t = L[c + k * ld];
+                        L[c + k * ld] = L[bi + k * ld];
+                        L[bi + k * ld] = t;
+                    }
+                    const ushort t = pm[c0 + c];
+                    pm[c0 + c] = pm[c0 + bi];
+                    pm[c0 + bi] = t;
+                }
+                if (L[c + c * ld] == 0.0f) {
+                    L[c + c * ld] = -kTwoPi;  // keep the factors invertible
+                }
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            const float inv = 1.0f / L[c + c * ld];
+            for (uint r = c + 1 + tid; r < rows; r += kGroup) {
+                const float l = L[r + c * ld] * inv;
+                L[r + c * ld] = l;
+                for (uint k = c + 1; k < w; ++k) {
+                    L[r + k * ld] = metal::fma(-l, L[c + k * ld], L[r + k * ld]);
+                }
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }
+        // The panel back into A, and its row swaps applied to A's other columns.
+        for (uint q = tid; q < rows * w; q += kGroup) {
+            A[c0 + q % rows + (c0 + q / rows) * s] = L[q % rows + q / rows * ld];
+        }
+        for (uint col = tid; col < s; col += kGroup) {
+            if (col >= c0 && col < c0 + w) {
+                continue;
+            }
+            device float* a = A + col * s + c0;
+            for (uint c = 0; c < w; ++c) {
+                const uint p = piv[c];
+                if (p != c) {
+                    const float t = a[c];
+                    a[c] = a[p];
+                    a[p] = t;
+                }
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_device);
+        // U's rows c0 .. c0 + w: the panel's unit lower triangle solved for each later column.
+        for (uint q = tid; q < rest; q += kGroup) {
+            device float* a = A + (c0 + w + q) * s + c0;
+            float u[kPanelWidth];
+            for (uint k = 0; k < kPanelWidth; ++k) {
+                if (k < w) {
+                    float t = a[k];
+                    for (uint l = 0; l < k; ++l) {
+                        t = metal::fma(-L[k + l * ld], u[l], t);
+                    }
+                    u[k] = t;
+                    a[k] = t;
+                }
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_device);
+        // The trailing matrix minus the panel's L times U's new rows (rest > 0 means w is
+        // kPanelWidth), each thread 4 x 4 of it at a time: its rows' L, 4 at a time from the stage,
+        // and its columns' U rows from A.
+        const uint tr = (rest + 3) / 4;
+        for (uint q = tid; q < tr * tr; q += kGroup) {
+            const uint r = w + 4 * (q % tr), c = c0 + w + 4 * (q / tr);
+            float4 acc[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+            device float* u[4];
+            for (uint j = 0; j < 4; ++j) {
+                u[j] = A + metal::min(c + j, s - 1) * s + c0;
+            }
+            threadgroup const float4* l4 = reinterpret_cast<threadgroup const float4*>(L + r);
+            for (uint k = 0; k < kPanelWidth; ++k) {
+                const float4 l = l4[k * ld / 4];
+                for (uint j = 0; j < 4; ++j) {
+                    acc[j] = metal::fma(l, float4(u[j][k]), acc[j]);
+                }
+            }
+            for (uint j = 0; j < 4 && c + j < s; ++j) {
+                device float* a = A + (c + j) * s + c0;
+                for (uint e = 0; e < 4 && r + e < rows; ++e) {
+                    a[r + e] -= acc[j][e];
+                }
+            }
+        }
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (uint r = tid; r < s; r += kGroup) {
+        perm[first + r] = pm[r];
+    }
+}
+
+// z = M^-1 v for k vectors (k x m each, the unknowns' original order: sorted panel p's value is
+// that of unknown order[p] % m, images' their unknowns'): each block solves its factors for v
+// restricted to its panels and keeps the solution on its core. One thread group per block, the
+// unknowns in threadgroup memory (k s floats). The triangular solves go 32 columns at a time:
+// SIMD-group 0 solves the diagonal triangle, holding a row of it per lane, then all threads update
+// the rows beyond it.
+kernel void pf_block_solve(device const float* v [[buffer(4)]], device float* z [[buffer(7)]],
+                           constant Params& prm [[buffer(8)]], constant uint& k [[buffer(9)]],
+                           device const uint* order [[buffer(13)]],
+                           device const uint* offset [[buffer(18)]],
+                           device const uint* panel [[buffer(19)]],
+                           device const ulong* matrix [[buffer(20)]],
+                           device const float* factors [[buffer(21)]],
+                           device const uint* perm [[buffer(22)]],
+                           device const uint* core_size [[buffer(25)]],
+                           threadgroup float* x [[threadgroup(0)]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint blk [[threadgroup_position_in_grid]]) {
+    const uint first = offset[blk], s = offset[blk + 1] - first, lane = tid % 32;
+    device const float* A = factors + matrix[blk];
+    device const uint* P = panel + first;
+    device const uint* pm = perm + first;
+    for (uint q = tid; q < k * s; q += kGroup) {
+        x[q] = v[(q / s) * prm.m + order[P[pm[q % s]]] % prm.m];
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    // L, unit lower triangular, from the top.
+    for (uint c0 = 0; c0 < s; c0 += 32) {
+        const uint w = metal::min(32u, s - c0);
+        if (tid < 32) {
+            const uint r = c0 + metal::min(lane, w - 1);
+            float row[32];
+            for (uint c = 0; c < 32; ++c) {
+                row[c] = c < lane && lane < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            for (uint q = 0; q < k; ++q) {
+                float xr = x[q * s + r];
+                for (ushort c = 0; c < 32; ++c) {
+                    xr = metal::fma(-row[c], metal::simd_shuffle(xr, c), xr);
+                }
+                if (lane < w) {
+                    x[q * s + r] = xr;
+                }
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint r = c0 + w + tid; r < s; r += kGroup) {
+            float l[32];
+            for (uint c = 0; c < 32; ++c) {
+                l[c] = c < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            for (uint q = 0; q < k; ++q) {
+                float acc = x[q * s + r];
+                for (uint c = 0; c < 32; ++c) {
+                    acc = metal::fma(-l[c], x[q * s + c0 + metal::min(c, w - 1)], acc);
+                }
+                x[q * s + r] = acc;
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+    // U, from the bottom.
+    for (uint c0 = (s - 1) / 32 * 32;; c0 -= 32) {
+        const uint w = metal::min(32u, s - c0);
+        if (tid < 32) {
+            const uint r = c0 + metal::min(lane, w - 1);
+            float row[32];
+            for (uint c = 0; c < 32; ++c) {
+                row[c] = c > lane && c < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            // Lanes past the panel's last row hold zeros throughout.
+            const float inv = lane < w ? 1.0f / A[r + r * s] : 0.0f;
+            for (uint q = 0; q < k; ++q) {
+                float xr = x[q * s + r];
+                for (int c = 31; c >= 0; --c) {
+                    if (lane == uint(c)) {
+                        xr *= inv;
+                    }
+                    const float xc = metal::simd_shuffle(xr, ushort(c));
+                    if (lane < uint(c)) {
+                        xr = metal::fma(-row[c], xc, xr);
+                    }
+                }
+                if (lane < w) {
+                    x[q * s + r] = xr;
+                }
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint r = tid; r < c0; r += kGroup) {
+            float u[32];
+            for (uint c = 0; c < 32; ++c) {
+                u[c] = c < w ? A[r + (c0 + c) * s] : 0.0f;
+            }
+            for (uint q = 0; q < k; ++q) {
+                float acc = x[q * s + r];
+                for (uint c = 0; c < 32; ++c) {
+                    acc = metal::fma(-u[c], x[q * s + c0 + metal::min(c, w - 1)], acc);
+                }
+                x[q * s + r] = acc;
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        if (c0 == 0) {
+            break;
+        }
+    }
+    const uint cs = core_size[blk];  // the core: the block's first panels
+    for (uint q = tid; q < k * cs; q += kGroup) {
+        z[(q / cs) * prm.m + order[P[q % cs]]] = x[(q / cs) * s + q % cs];
     }
 }

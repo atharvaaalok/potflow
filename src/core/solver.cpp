@@ -128,11 +128,9 @@ struct Solver::Impl {
         default:
             throw std::runtime_error("potflow: this backend is not available in this build");
         }
-        // GPU iterations cost little next to a wider preconditioner's set-up (M4 Max, 37k-panel
-        // wing: radius 1 takes 28 iterations instead of 21, and the first solve 117 ms instead of
-        // 189; on NVIDIA GPUs the radius is the blocks' reach, src/backends/blocks.hpp). CPU
-        // iterations cost more (129k-panel wing: radius 2 takes 27 iterations instead of
-        // 32; 2.16 s for the first solve and 1.88 for the next instead of 2.38 and 2.33).
+        // On GPUs the radius is the blocks' reach (src/backends/blocks.hpp). On CPUs it is the
+        // ILU's, whose iterations cost more (129k-panel wing: radius 2 takes 27 iterations instead
+        // of 32; 2.16 s for the first solve and 1.88 for the next instead of 2.38 and 2.33).
         const std::string name = backend->name();
         const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
         radius = options.preconditioner_radius.value_or(gpu ? 1.0 : 2.0);
@@ -271,6 +269,9 @@ struct Solver::Impl {
         std::function<detail::BlockOperator()> make;
         if (radius > 0) {
             make = [this] {
+                if (detail::BlockOperator m = backend->preconditioner(radius)) {
+                    return m;
+                }
                 if (!preconditioner) {
                     preconditioner = std::make_unique<detail::Preconditioner>(solving(), radius);
                 }

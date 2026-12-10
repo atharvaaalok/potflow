@@ -66,6 +66,10 @@ public:
                                            double /*radius*/) {
         return nullptr;
     }
+
+    // For GMRES on the host, M^-1 of a preconditioner of the backend's own whose reach is `radius`
+    // panel sizes, built by this call. Empty if the backend has none: the host's ILU then.
+    virtual BlockOperator preconditioner(double /*radius*/) { return {}; }
 };
 
 struct BackendOptions {

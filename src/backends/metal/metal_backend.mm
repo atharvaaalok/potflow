@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "backends/blocks.hpp"
 #include "backends/panel_data.hpp"
 #include "backends/treecode.hpp"
 #include "core/backend.hpp"
@@ -32,6 +33,7 @@ std::string kernel_source() {
 
 constexpr int kMaxK = 6;
 constexpr std::size_t kGroup = 256; // threads per thread group, as in kernels.metal
+constexpr std::size_t kPanelWidth = 16;  // columns the block LU factors at a time, as there
 
 struct Params {
     std::uint32_t n, npad, strips, m;
@@ -52,6 +54,11 @@ struct Pipelines {
     id<MTLComputePipelineState> source_tree[kMaxK + 1] = {};
 };
 using Kernels = id<MTLComputePipelineState> (Pipelines::*)[kMaxK + 1];  // one operator, each k
+
+// The block preconditioner's: assembly (with Neumann rows compiled in, or not), LU, solve.
+struct BlockPipelines {
+    id<MTLComputePipelineState> assemble[2] = {}, lu = nil, solve = nil;
+};
 
 struct Device {
     id<MTLDevice> device = nil;
@@ -108,6 +115,22 @@ struct Device {
         return p;
     }
 
+    // The block preconditioner's, built on first use.
+    const BlockPipelines& block_pipelines() {
+        std::call_once(blocks_once_, [this] {
+            @autoreleasepool {
+                blocks_.assemble[0] = pipeline(@"pf_block_assemble", 1);
+                blocks_.assemble[1] = pipeline(@"pf_block_assemble", 1, true);
+                blocks_.lu = pipeline(@"pf_block_lu", 1);
+                blocks_.solve = pipeline(@"pf_block_solve", 1);
+            }
+        });
+        if (!ok()) {
+            throw std::runtime_error("potflow: Metal kernels failed to compile: " + error);
+        }
+        return blocks_;
+    }
+
     // The pipelines with Neumann rows compiled in, built on first use.
     const Pipelines& sheet_pipelines() {
         std::call_once(sheets_once_, [this] {
@@ -148,8 +171,9 @@ struct Device {
     }
 
 private:
-    std::once_flag sheets_once_;
+    std::once_flag sheets_once_, blocks_once_;
     Pipelines sheets_;
+    BlockPipelines blocks_;
 };
 
 class MetalBackend final : public Backend {
@@ -197,12 +221,14 @@ public:
         splits_ =
             std::clamp<std::size_t>(want / d_.npad, 1, std::max<std::size_t>(1, d_.n / kGroup));
         panels_ = buffer(d_.panels.data(), d_.panels.size() * sizeof(PanelRecord));
-        tx_ = buffer(d_.tx.data(), d_.npad * sizeof(float));
-        ty_ = buffer(d_.ty.data(), d_.npad * sizeof(float));
-        tz_ = buffer(d_.tz.data(), d_.npad * sizeof(float));
-        tlo_ = buffer(nullptr, d_.npad * 4 * sizeof(float));
+        // Every panel's target data: the blocks' rows take mirror images' too.
+        const std::size_t targets = d_.tx.size();
+        tx_ = buffer(d_.tx.data(), targets * sizeof(float));
+        ty_ = buffer(d_.ty.data(), targets * sizeof(float));
+        tz_ = buffer(d_.tz.data(), targets * sizeof(float));
+        tlo_ = buffer(nullptr, targets * 4 * sizeof(float));
         auto* tl = static_cast<float*>(tlo_.contents);
-        for (std::size_t s = 0; s < d_.npad; ++s) {
+        for (std::size_t s = 0; s < targets; ++s) {
             tl[4 * s] = d_.lx[s];
             tl[4 * s + 1] = d_.ly[s];
             tl[4 * s + 2] = d_.lz[s];
@@ -210,9 +236,9 @@ public:
         }
         lo_ = buffer(d_.lo.data(), d_.lo.size() * sizeof(PanelLo));
         if (!d_.qx.empty()) {
-            q_ = buffer(nullptr, d_.npad * 4 * sizeof(float));
+            q_ = buffer(nullptr, targets * 4 * sizeof(float));
             auto* q = static_cast<float*>(q_.contents);
-            for (std::size_t s = 0; s < d_.npad; ++s) {
+            for (std::size_t s = 0; s < targets; ++s) {
                 q[4 * s] = d_.qx[s];
                 q[4 * s + 1] = d_.qy[s];
                 q[4 * s + 2] = d_.qz[s];
@@ -294,6 +320,16 @@ public:
         }
     }
 
+    // The block preconditioner (src/backends/blocks.hpp), assembled, factored and applied on the
+    // GPU for GMRES on the host; none (the host's ILU) if its factors would take more than half the
+    // GPU's working set.
+    BlockOperator preconditioner(double radius) override {
+        if (blocks(radius) == nullptr) {
+            return {};
+        }
+        return [this](const double* r, double* z, int k) { precondition(r, z, k); };
+    }
+
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
                   const FieldMap& map, Vec3d* v) override {
         if (m == 0) {
@@ -325,6 +361,123 @@ public:
     }
 
 private:
+    struct Blocks {
+        double reach = 0;
+        std::size_t count = 0, max_size = 0;
+        id<MTLBuffer> offset, panel, matrix, factors, perm, core_size, strip_offset, strip_of;
+        id<MTLBuffer> order, in, out;  // the panels' unknowns; M^-1's vectors, as floats
+    };
+
+    // Binds the blocks' buffers (18-25) to enc.
+    void bind_blocks(id<MTLComputeCommandEncoder> enc, const Blocks& b) {
+        NSUInteger index = 18;
+        for (id<MTLBuffer> buf : {b.offset, b.panel, b.matrix, b.factors, b.perm, b.strip_offset,
+                                  b.strip_of, b.core_size}) {
+            [enc setBuffer:buf offset:0 atIndex:index++];
+        }
+    }
+
+    // Encodes, runs and waits for the commands `encode` writes into a serial encoder.
+    template <class Encode>
+    void submit(Encode&& encode) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode(enc);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                throw std::runtime_error(std::string("potflow: Metal kernel failed: ") +
+                                         cb.error.localizedDescription.UTF8String);
+            }
+        }
+    }
+
+    // The blocks for reach `reach`, assembled and factored; null if they would not fit.
+    const Blocks* blocks(double reach) {
+        if (blocks_ && blocks_->reach == reach) {
+            return blocks_->count > 0 ? blocks_.get() : nullptr;
+        }
+        const BlockLayout layout = make_blocks(d_, kBlockCore, reach, kBlockCap);
+        if (layout.matrix.back() * sizeof(float) > dev_.device.recommendedMaxWorkingSetSize / 2) {
+            blocks_ = std::make_unique<Blocks>();  // none, count 0
+            blocks_->reach = reach;
+            return nullptr;
+        }
+        const BlockPipelines& ps = dev_.block_pipelines();
+        const auto bytes = [](const auto& v) { return v.size() * sizeof(v[0]); };
+        auto b = std::make_unique<Blocks>();
+        b->reach = reach;
+        b->count = layout.blocks();
+        b->max_size = layout.max_size;
+        b->offset = buffer(layout.offset.data(), bytes(layout.offset));
+        b->panel = buffer(layout.panel.data(), bytes(layout.panel));
+        b->matrix = buffer(layout.matrix.data(), bytes(layout.matrix));
+        b->core_size = buffer(layout.core_size.data(), bytes(layout.core_size));
+        b->strip_offset = buffer(layout.strip_offset.data(), bytes(layout.strip_offset));
+        b->strip_of = buffer(layout.strip_of.data(), bytes(layout.strip_of));
+        b->factors = buffer(nullptr, layout.matrix.back() * sizeof(float));
+        b->perm = buffer(nullptr, bytes(layout.panel));
+        b->order = buffer(d_.order.data(), bytes(d_.order));
+        const auto tiles = (b->max_size * b->max_size / 4 + kGroup) / kGroup;
+        submit([&](id<MTLComputeCommandEncoder> enc) {
+            NSUInteger index = 0;
+            for (id<MTLBuffer> buf : {panels_, tx_, ty_, tz_}) {
+                [enc setBuffer:buf offset:0 atIndex:index++];
+            }
+            [enc setBuffer:strips_ offset:0 atIndex:5];
+            [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
+            bind_targets(enc);
+            bind_blocks(enc, *b);
+            [enc setComputePipelineState:ps.assemble[d_.qx.empty() ? 0 : 1]];
+            [enc dispatchThreadgroups:MTLSizeMake(tiles, b->count, 1)
+                threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+            // The LU's stage: a panel of the block's rows.
+            [enc setComputePipelineState:ps.lu];
+            const std::size_t stage = (b->max_size + 3) / 4 * 4 * kPanelWidth * sizeof(float);
+            [enc setThreadgroupMemoryLength:stage atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(b->count, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+        });
+        blocks_ = std::move(b);
+        return blocks_.get();
+    }
+
+    // z = M^-1 r for k vectors (k x m, original order), with the blocks built.
+    void precondition(const double* r, double* z, int k) {
+        Blocks& b = *blocks_;
+        for (int done = 0; done < k; done += kMaxK) {
+            const int kk = std::min(kMaxK, k - done);
+            const std::size_t count = static_cast<std::size_t>(kk) * d_.m;
+            const std::size_t off = static_cast<std::size_t>(done) * d_.m;
+            float* in = floats(b.in, count);
+            float* out = floats(b.out, count);
+            for (std::size_t i = 0; i < count; ++i) {
+                in[i] = static_cast<float>(r[off + i]);
+            }
+            const auto kv = static_cast<std::uint32_t>(kk);
+            Params prm = params_;
+            prm.m = static_cast<std::uint32_t>(d_.m);
+            submit([&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:b.in offset:0 atIndex:4];
+                [enc setBuffer:b.out offset:0 atIndex:7];
+                [enc setBytes:&prm length:sizeof(prm) atIndex:8];
+                [enc setBytes:&kv length:sizeof(kv) atIndex:9];
+                [enc setBuffer:b.order offset:0 atIndex:13];
+                bind_blocks(enc, b);
+                [enc setComputePipelineState:dev_.block_pipelines().solve];
+                [enc setThreadgroupMemoryLength:(kv * b.max_size * sizeof(float) + 15) / 16 * 16
+                                        atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(b.count, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+            });
+            for (std::size_t i = 0; i < count; ++i) {
+                z[off + i] = out[i];
+            }
+        }
+    }
+
     // The velocity at m field points by the treecode (pf_velocity_tree), for mu and sigma in s_ and
     // sigma_, into out_ in the points' order: the points sorted in Morton order, as six arrays.
     void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m, const FieldMap& map) {
@@ -598,6 +751,7 @@ private:
     id<MTLBuffer> range_ = nil, field_order_ = nil, field_moments_ = nil, field_part_ = nil;
     id<MTLBuffer> strip_centre_ = nil, strip_child_ = nil, strip_range_ = nil, strip_lists_ = nil;
     id<MTLBuffer> strip_moments_ = nil;
+    std::unique_ptr<Blocks> blocks_;
 };
 
 } // namespace
