@@ -71,7 +71,8 @@ def main(argv=None) -> int:
                        "conditions and the shape (one adjoint solve)")
     _common(p)
     p.add_argument("--of", nargs="+", default=["CL"], choices=list(tasks.COEFFICIENTS),
-                   metavar="NAME", help="coefficients: CL, CD, CF[xyz], CM[xyz] (default CL)")
+                   metavar="NAME", help="coefficients: CL, CD, CDi (induced drag, from the "
+                   "Trefftz plane), CF[xyz], CM[xyz] (default CL)")
     p.add_argument("--alpha", type=float, default=0.0, help="angle of attack, degrees")
     p.add_argument("--beta", type=float, default=0.0, help="sideslip angle, degrees")
     p.add_argument("--velocity", type=float, nargs=3, metavar=("VX", "VY", "VZ"),

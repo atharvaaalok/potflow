@@ -52,6 +52,7 @@ class Outputs(NamedTuple):
     force: jax.Array  # (3,)
     moment: jax.Array  # (3,) about the reference point
     dynamic_pressure: jax.Array  # ()
+    induced_drag: jax.Array  # (): from the wakes' far field (the Trefftz plane)
     field: jax.Array  # (k, 3): the flow's velocity at the points given; (0, 3) without
 
 
@@ -141,6 +142,7 @@ class Flow:
             np.asarray(result.force, dtype),
             np.asarray(result.moment, dtype),
             np.asarray(result.dynamic_pressure, dtype),
+            np.asarray(result.induced_drag, dtype),
             np.asarray(field, dtype).reshape(-1, 3),
         ]
         if store:
@@ -162,7 +164,7 @@ class Flow:
             return a.reshape((count,) + a.shape[a.ndim - rank :])[b]
 
         ranks_in = (2, 1, 1, 1, 0, 0, 2)
-        ranks_ct = (1, 2, 1, 1, 2, 1, 1, 0, 2)
+        ranks_ct = (1, 2, 1, 1, 2, 1, 1, 0, 0, 2)
         flat = handle.reshape(count)
         grads = [np.zeros((count,) + a.shape[a.ndim - r :]) for a, r in zip(inputs, ranks_in)]
         for h in np.unique(flat):
@@ -199,7 +201,7 @@ class Flow:
         def array(a):
             return _f64(a) if a.size and np.any(a) else None
 
-        cp, velocity, potential, cp_back, velocity_back, force, moment, q, field = cts
+        cp, velocity, potential, cp_back, velocity_back, force, moment, q, di, field = cts
         w = array(field)
         return _core.Cotangents(
             cp=array(cp),
@@ -210,6 +212,7 @@ class Flow:
             force=tuple(_f64(force)),
             moment=tuple(_f64(moment)),
             dynamic_pressure=float(q),
+            induced_drag=float(di),
             points=_f64(points) if w is not None else None,
             field=w,
         )
@@ -219,7 +222,7 @@ class Flow:
     def _shapes(self, vertices, points):
         m, dtype = self.faces_solved, vertices.dtype
         b = m if self.sheets else 0
-        shapes = [(m,), (m, 3), (m,), (b,), (b, 3), (3,), (3,), (), (points.shape[0], 3)]
+        shapes = [(m,), (m, 3), (m,), (b,), (b, 3), (3,), (3,), (), (), (points.shape[0], 3)]
         return [jax.ShapeDtypeStruct(s, dtype) for s in shapes]
 
     def _primal(self, *inputs):

@@ -60,7 +60,9 @@ def coefficients(result: Result, reference_area: float, reference_length: float 
 
     CF = F / (q S) and CM = M / (q S L) in the mesh axes, with q the dynamic pressure, S the
     reference area and L the reference length. Also lift and drag (CL, CD) with drag along the
-    freestream and lift perpendicular to it in the plane of the freestream and the mesh's z axis.
+    freestream and lift perpendicular to it in the plane of the freestream and the mesh's z axis,
+    and the induced drag from the wakes' far field, CDi (the Trefftz plane's: on lifting bodies a
+    better measure of drag than CD, whose pressure integral converges slowly with the mesh).
     """
     q = result.dynamic_pressure
     if q <= 0:
@@ -76,7 +78,8 @@ def coefficients(result: Result, reference_area: float, reference_length: float 
     lx, ly, lz = -d[2] * d[0], -d[2] * d[1], 1.0 - d[2] * d[2]
     ln = (lx * lx + ly * ly + lz * lz) ** 0.5
     cl = (fx * lx + fy * ly + fz * lz) / ln if ln > 1e-12 else 0.0
-    return {"CF": (fx, fy, fz), "CM": (mx, my, mz), "CL": cl, "CD": cd}
+    return {"CF": (fx, fy, fz), "CM": (mx, my, mz), "CL": cl, "CD": cd,
+            "CDi": result.induced_drag / qs}
 
 
 def _axes(velocity):
@@ -112,9 +115,10 @@ def coefficient_gradients(
     which: tuple[str, ...] = ("CL", "CD"),
 ) -> dict[str, Gradient]:
     """Gradients of a result's force and moment coefficients (see coefficients): for each name in
-    `which` (CL, CD, CFx, CFy, CFz, CMx, CMy, CMz), its derivatives with respect to the vertices
-    of the mesh given to the solver and to the conditions, the lift and drag axes' turning with the
-    freestream included. All of them share one adjoint solve; each costs a shape pass more.
+    `which` (CL, CD, CDi, CFx, CFy, CFz, CMx, CMy, CMz), its derivatives with respect to the
+    vertices of the mesh given to the solver and to the conditions, the lift and drag axes'
+    turning with the freestream included. All of them share one adjoint solve; each costs a shape
+    pass more.
     """
     q = result.dynamic_pressure
     if q <= 0:
@@ -125,27 +129,30 @@ def coefficient_gradients(
     moment = np.asarray(result.moment) / qsl
     d, lift, drag_t, lift_t = _axes(result.conditions.velocity)
     unit = np.eye(3)
-    plans = {}  # name: (force weight, moment weight, coefficient, explicit d/dV)
+    plans = {}  # name: (force weight, moment weight, induced drag weight, coefficient, d/dV)
+    zero = np.zeros(3)
     for name in which:
         if name == "CL":
-            plans[name] = (lift / qs, np.zeros(3), force @ lift, lift_t(force))
+            plans[name] = (lift / qs, zero, 0.0, force @ lift, lift_t(force))
         elif name == "CD":
-            plans[name] = (d / qs, np.zeros(3), force @ d, drag_t(force))
+            plans[name] = (d / qs, zero, 0.0, force @ d, drag_t(force))
+        elif name == "CDi":
+            plans[name] = (zero, zero, 1 / qs, result.induced_drag / qs, zero)
         elif name in ("CFx", "CFy", "CFz"):
             i = "xyz".index(name[-1])
-            plans[name] = (unit[i] / qs, np.zeros(3), force[i], np.zeros(3))
+            plans[name] = (unit[i] / qs, zero, 0.0, force[i], zero)
         elif name in ("CMx", "CMy", "CMz"):
             i = "xyz".index(name[-1])
-            plans[name] = (np.zeros(3), unit[i] / qsl, moment[i], np.zeros(3))
+            plans[name] = (zero, unit[i] / qsl, 0.0, moment[i], zero)
         else:
-            raise ValueError(f"unknown coefficient {name!r}: CL, CD, CF[xyz] or CM[xyz]")
+            raise ValueError(f"unknown coefficient {name!r}: CL, CD, CDi, CF[xyz] or CM[xyz]")
     cotangents = [
-        Cotangents(force=tuple(f), moment=tuple(m), dynamic_pressure=-c / q)
-        for f, m, c, _ in plans.values()
+        Cotangents(force=tuple(f), moment=tuple(m), induced_drag=di, dynamic_pressure=-c / q)
+        for f, m, di, c, _ in plans.values()
     ]
     grads = solver.gradient_all([result] * len(plans), cotangents)
     out = {}
-    for (name, (_, _, _, explicit)), g in zip(plans.items(), grads):
+    for (name, (_, _, _, _, explicit)), g in zip(plans.items(), grads):
         g.velocity = tuple(np.asarray(g.velocity) + explicit)
         out[name] = g
     return out

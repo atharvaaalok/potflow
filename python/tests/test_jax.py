@@ -29,6 +29,7 @@ def objective(out):
         + 0.05 * (out.velocity[:, 0] * out.potential).sum()
         + out.moment[1] ** 2
         + out.field[:, 2].sum()
+        + 30 * (out.induced_drag / out.dynamic_pressure) ** 2
     )
 
 

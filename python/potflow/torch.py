@@ -43,6 +43,7 @@ class Outputs(NamedTuple):
     force: torch.Tensor  # (3,)
     moment: torch.Tensor  # (3,) about the reference point
     dynamic_pressure: torch.Tensor  # ()
+    induced_drag: torch.Tensor  # (): from the wakes' far field (the Trefftz plane)
     field: torch.Tensor  # (k, 3): the flow's velocity at the points given; (0, 3) without
 
 
@@ -87,11 +88,13 @@ class _Solve(torch.autograd.Function):
             out(result.force),
             out(result.moment),
             out(result.dynamic_pressure),
+            out(result.induced_drag),
             out(field, (-1, 3)),
         )
 
     @staticmethod
-    def backward(ctx, cp, velocity, potential, cp_back, velocity_back, force, moment, q, field):
+    def backward(ctx, cp, velocity, potential, cp_back, velocity_back, force, moment, q, di,
+                 field):
         def arr(t, shape=None):
             return None if t is None or t.numel() == 0 else _numpy(t, shape)
 
@@ -108,6 +111,7 @@ class _Solve(torch.autograd.Function):
             force=vec(force),
             moment=vec(moment),
             dynamic_pressure=0.0 if q is None else float(_numpy(q)),
+            induced_drag=0.0 if di is None else float(_numpy(di)),
             points=ctx.points if w is not None else None,
             field=w,
         )

@@ -80,13 +80,14 @@ def test_coefficient_gradients_match_finite_differences():
     velocity = np.array([20.0, 1.0, 2.0])
     solver = potflow.Solver(mesh, **opts)
     r = solver.solve(velocity=velocity, density=1.1)
-    which = ("CL", "CD", "CMy", "CFy")
+    which = ("CL", "CD", "CDi", "CMy", "CFy")
     grads = potflow.coefficient_gradients(solver, r, area, length, which=which)
 
     def values(vertices, vel, density=1.1):
         s = potflow.Solver(potflow.Mesh(vertices, mesh.faces), **opts)
         c = potflow.coefficients(s.solve(velocity=vel, density=density), area, length)
-        return {"CL": c["CL"], "CD": c["CD"], "CMy": c["CM"][1], "CFy": c["CF"][1]}
+        return {"CL": c["CL"], "CD": c["CD"], "CDi": c["CDi"], "CMy": c["CM"][1],
+                "CFy": c["CF"][1]}
 
     rng = np.random.default_rng(5)
     move = rng.standard_normal(mesh.vertices.shape)

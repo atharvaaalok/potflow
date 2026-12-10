@@ -240,7 +240,7 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
     }
 
 
-COEFFICIENTS = ("CL", "CD", "CFx", "CFy", "CFz", "CMx", "CMy", "CMz")
+COEFFICIENTS = ("CL", "CD", "CDi", "CFx", "CFy", "CFz", "CMx", "CMy", "CMz")
 
 
 def _angles(v) -> tuple:
@@ -346,7 +346,7 @@ def sensitivity(mesh: MeshLike, of: Sequence[str] = ("CL",), speed: float = 1.0,
         "trailing_edges": st.trailing_edges,
         "sheet_panels": st.sheet_panels,
         "backend": st.backend,
-        "coefficients": {n: (values[n] if n in ("CL", "CD") else
+        "coefficients": {n: (values[n] if n in ("CL", "CD", "CDi") else
                              values["CF" if n[1] == "F" else "CM"]["xyz".index(n[-1])])
                          for n in names},
         "derivatives": derivatives,

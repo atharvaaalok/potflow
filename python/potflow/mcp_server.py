@@ -37,11 +37,14 @@ Potential flow has no viscosity: it predicts no friction drag and no separation,
 bodies (cars, buildings, furniture) is not meaningful, though windward pressures are.
 
 Start with mesh_info to check the mesh (holes, trailing edges, size, oversized panels), then
-solve_flow or sweep_angles. For design questions (how lift changes with angle of attack or pitch
-rate, where reshaping the surface would most raise lift or cut drag), shape_sensitivity gives
-derivatives through one adjoint solve, for about the cost of a second solve. Pass reference_area (and reference_length) to get coefficients. Read
-the warnings each tool returns: a CAD program's STL export (large flat triangles, needles), for
-one, must be remeshed with a surface mesher such as gmsh before its results mean anything.
+solve_flow or sweep_angles. Pass reference_area (and reference_length) to get coefficients; on
+lifting bodies, CDi (induced drag, from the wakes' far field) is the drag to trust, not CD (the
+pressure force along the freestream, which converges slowly as the mesh is refined). For design
+questions (how lift changes with angle of attack or pitch rate, where reshaping the surface would
+most raise lift or cut induced drag), shape_sensitivity gives derivatives through one adjoint
+solve, for about the cost of a second solve. Read the warnings each tool returns: a CAD
+program's STL export (large flat triangles, needles), for one, must be remeshed with a surface
+mesher such as gmsh before its results mean anything.
 """
 
 
@@ -86,7 +89,7 @@ def build():
         """Solves the flow around a mesh for one freestream (speed, alpha, beta, and Mach number
         for subsonic compressibility) and optional body rotation (rad per unit time about
         reference_point). Returns forces, moments, the pressure-coefficient range, coefficients
-        (CF, CM, CL, CD) if reference_area is given, and timings. output_vtp writes the surface
+        (CF, CM, CL, CD, CDi) if reference_area is given, and timings. output_vtp writes the surface
         fields for ParaView. accuracy "high" makes the far field's approximation about 9 times as
         accurate (a thin wing's lift within 0.04% of exact, from 0.36%) for about 50% more time."""
         return tasks.solve(mesh_path, speed=speed, alpha_deg=alpha_deg, beta_deg=beta_deg,
@@ -127,13 +130,15 @@ def build():
                           symmetry_planes: Optional[List[str]] = None,
                           output_vtp: Optional[str] = None,
                           accuracy: str = "standard") -> dict:
-        """Derivatives of force and moment coefficients (coefficients: any of CL, CD, CFx, CFy,
-        CFz, CMx, CMy, CMz; default CL) for one freestream, through one adjoint solve: per degree
-        of alpha and beta, per unit Mach number, per unit body rotation (damping derivatives) and
-        per unit move of the reference point; and the surface points where moving the surface
-        outward raises or lowers each coefficient most (per unit area). output_vtp writes the
-        per-vertex derivatives for ParaView: d<name>_dx, the derivative with respect to each
-        vertex's position, and d<name>_dn, the change per unit outward move per unit area."""
+        """Derivatives of force and moment coefficients (coefficients: any of CL, CD, CDi, CFx,
+        CFy, CFz, CMx, CMy, CMz; default CL; CDi is the induced drag from the wakes' far field,
+        the drag to minimize on lifting bodies) for one freestream, through one adjoint solve:
+        per degree of alpha and beta, per unit Mach number, per unit body rotation (damping
+        derivatives) and per unit move of the reference point; and the surface points where
+        moving the surface outward raises or lowers each coefficient most (per unit area).
+        output_vtp writes the per-vertex derivatives for ParaView: d<name>_dx, the derivative
+        with respect to each vertex's position, and d<name>_dn, the change per unit outward move
+        per unit area."""
         return tasks.sensitivity(mesh_path, of=coefficients or ["CL"], speed=speed,
                                  alpha_deg=alpha_deg, beta_deg=beta_deg,
                                  rotation=tuple(rotation or (0.0, 0.0, 0.0)),
