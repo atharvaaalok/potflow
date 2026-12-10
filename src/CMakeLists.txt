@@ -22,7 +22,7 @@ add_library(potflow::core ALIAS potflow_core)
 # The CPU kernels, compiled once per instruction set and chosen at run time.
 function(potflow_cpu_kernels isa width)
     set(target potflow_cpu_${isa})
-    add_library(${target} OBJECT backends/cpu/cpu_kernels.cpp)
+    add_library(${target} OBJECT backends/cpu/cpu_kernels.cpp backends/cpu/cpu_adjoint.cpp)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
     target_compile_definitions(${target} PRIVATE POTFLOW_ISA=${isa} POTFLOW_WIDTH=${width})
     target_compile_options(${target} PRIVATE ${ARGN})

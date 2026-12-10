@@ -28,6 +28,28 @@ struct BlockFactors {
     std::vector<std::uint16_t> perm;
 };
 
+// The kernels' transposes, for gradients (cpu_adjoint.cpp). lambda (k x npad, sorted, float) is
+// zero past the targets; z (k x n, sorted) and zw (k x strips) gain the transposes' panel and strip
+// parts. With the treecode the far clusters' parts go into L and the strip clusters' into SL
+// instead, as cotangents of their moments (vector, node, term; for tree_moments_transposed and
+// strip_moments_transposed).
+struct AdjointKernels {
+    void (*apply)(const Data&, const float* lambda, double* z, double* zw, int k);
+    void (*source)(const Data&, const float* lambda, double* z, int k);
+    void (*apply_tree)(const Data&, const TreeCode&, const InverseLists&, const float* lambda,
+                       double* z, double* zw, double* L, double* SL, int k);
+    void (*source_tree)(const Data&, const TreeCode&, const InverseLists&, const float* lambda,
+                        double* z, double* L, int k);
+    // velocity's and velocity_tree's, for weights w (3 per point, as grad) on the gradient: the
+    // doublets' part into z_mu, the sources' into z_sigma, the strips' into zw; with the treecode,
+    // the far clusters' (of the doublet layer's moments less the source layer's) into L and SL.
+    void (*velocity)(const Data&, const float* points, std::size_t m, const double* w,
+                     double* z_mu, double* z_sigma, double* zw);
+    void (*velocity_tree)(const Data&, const TreeCode&, const FieldPoints& p,
+                          const InverseLists& l, std::size_t g0, std::size_t g1, const double* w,
+                          double* z_mu, double* z_sigma, double* zw, double* L, double* SL);
+};
+
 struct Kernels {
     const char* isa;
     int width;
@@ -60,12 +82,16 @@ struct Kernels {
     void (*factor_blocks)(const Data&, BlockFactors& f);
     // z (k x m) = M^-1 r (k x m), both in the unknowns' original order, with f factored.
     void (*solve_blocks)(const Data&, const BlockFactors& f, const double* r, double* z, int k);
+    const AdjointKernels& (*adjoint)();
 };
 
 const Kernels& kernels_generic();
+const AdjointKernels& adjoint_kernels_generic();
 #if defined(__x86_64__) || defined(_M_X64)
 const Kernels& kernels_avx2();
 const Kernels& kernels_avx512();
+const AdjointKernels& adjoint_kernels_avx2();
+const AdjointKernels& adjoint_kernels_avx512();
 #endif
 
 // The widest kernels this CPU runs; POTFLOW_CPU_ISA=generic|avx2|avx512 overrides.

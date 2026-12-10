@@ -131,4 +131,11 @@ void scatter_sorted(const PanelData& d, const double* out, int k, double* y);
 // (k x n, sorted).
 void strip_strengths(const PanelData& d, const float* s, int k, float* sw);
 
+// The transposes, for gradients: x (k x m, original order) <- the sums of out (k x n, sorted) over
+// each unknown's panel and images; lambda (k x npad, sorted, float, zero past m) <- y (k x m); and
+// z (k x n, sorted) += the strips' parts zw (k x strips).
+void gather_sorted_transposed(const PanelData& d, const double* out, int k, double* x);
+void scatter_sorted_transposed(const PanelData& d, const double* y, int k, float* lambda);
+void strip_strengths_transposed(const PanelData& d, const double* zw, int k, double* z);
+
 }  // namespace potflow::detail

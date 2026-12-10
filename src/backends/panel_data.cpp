@@ -164,6 +164,41 @@ void strip_strengths(const PanelData& d, const float* s, int k, float* sw) {
     }
 }
 
+void gather_sorted_transposed(const PanelData& d, const double* out, int k, double* x) {
+    for (int c = 0; c < k; ++c) {
+        const double* oc = out + static_cast<std::size_t>(c) * d.n;
+        double* xc = x + static_cast<std::size_t>(c) * d.m;
+        std::fill(xc, xc + d.m, 0.0);
+        for (std::size_t s = 0; s < d.n; ++s) {
+            xc[d.order[s] % d.m] += oc[s];
+        }
+    }
+}
+
+void scatter_sorted_transposed(const PanelData& d, const double* y, int k, float* lambda) {
+    for (int c = 0; c < k; ++c) {
+        const double* yc = y + static_cast<std::size_t>(c) * d.m;
+        float* lc = lambda + static_cast<std::size_t>(c) * d.npad;
+        for (std::size_t s = 0; s < d.npad; ++s) {
+            lc[s] = s < d.m ? static_cast<float>(yc[d.order[s]]) : 0.0f;
+        }
+    }
+}
+
+void strip_strengths_transposed(const PanelData& d, const double* zw, int k, double* z) {
+    const std::size_t ns = d.strips.size();
+    for (int c = 0; c < k; ++c) {
+        double* zc = z + static_cast<std::size_t>(c) * d.n;
+        for (std::size_t w = 0; w < ns; ++w) {
+            const double v = zw[static_cast<std::size_t>(c) * ns + w];
+            zc[d.strip_upper[w]] += v;
+            if (d.strip_lower[w] != kNoPanel) {
+                zc[d.strip_lower[w]] -= v;
+            }
+        }
+    }
+}
+
 std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d) {
     auto neumann = [&](std::size_t i) {
         return !d.qx.empty() && (d.qx[i] != 0 || d.qy[i] != 0 || d.qz[i] != 0);

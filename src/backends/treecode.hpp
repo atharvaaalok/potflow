@@ -188,4 +188,24 @@ void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, 
 // term) floats.
 void strip_moments(const PanelData& d, const TreeCode& t, const float* sw, int k, float* moments);
 
+// Interaction lists turned around, for the operators' transposes (gradients): per leaf (in panel
+// order), per cluster, per strip and per strip cluster, the groups of targets whose lists hold it,
+// in increasing order. Per group lists' offset arrays have one entry per group and one more.
+struct InverseLists {
+    std::vector<std::uint32_t> leaf;  // the leaves' nodes, in panel order
+    std::vector<std::uint32_t> near_offset, near, far_offset, far;
+    std::vector<std::uint32_t> strip_near_offset, strip_near, strip_far_offset, strip_far;
+};
+template <class Lists>
+InverseLists invert_lists(const PanelData& d, const TreeCode& t, const Lists& lists,
+                          std::size_t groups);
+
+// The transposes of tree_moments and strip_moments: given the moments' cotangents L (vector,
+// node, term; changed), the strengths' (k x n, sorted) are added to doublet for doublet layers'
+// moments and to source for source layers' (either may be null), and to zw (k x strips).
+void tree_moments_transposed(const PanelData& d, const TreeCode& t, double* L, int k,
+                             double* doublet, double* source);
+void strip_moments_transposed(const PanelData& d, const TreeCode& t, const double* L, int k,
+                              double* zw);
+
 }  // namespace potflow::detail

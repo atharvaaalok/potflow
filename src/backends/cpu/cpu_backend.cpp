@@ -130,6 +130,64 @@ public:
         };
     }
 
+    void apply_transposed(const double* lambda, double* z, int k) override {
+        transposed(lambda, z, k, true);
+    }
+    void source_transposed(const double* lambda, double* z, int k) override {
+        transposed(lambda, z, k, false);
+    }
+
+    void velocity_transposed(const Vec3d* points, std::size_t m, const Vec3d* w, double* z_mu,
+                             double* z_sigma) override {
+        if (m == 0) {
+            return;
+        }
+        const cpu::AdjointKernels& ak = k_.adjoint();
+        std::vector<double> zm(d_.n, 0.0), zs(d_.n, 0.0), zw(d_.strips.size(), 0.0);
+        if (const TreeCode* t = field_tree()) {
+            const FieldPoints p = sort_points(points, m);
+            std::vector<double> L(t->nodes * kTreeTerms, 0.0), SL(t->strip_nodes * kTreeTerms, 0.0);
+            constexpr std::size_t kChunk = 1 << 15;  // as velocity_tree's
+            const std::size_t groups = p.mpad / kTreeGroup;
+            std::vector<double> ws;
+            for (std::size_t g0 = 0; g0 < groups; g0 += kChunk) {
+                const std::size_t g1 = std::min(groups, g0 + kChunk);
+                const FieldLists l = field_lists(d_, *t, p, g0, g1);
+                const InverseLists v = invert_lists(d_, *t, l, g1 - g0);
+                ws.assign(3 * (g1 - g0) * kTreeGroup, 0.0);
+                for (std::size_t s = g0 * kTreeGroup; s < std::min(g1 * kTreeGroup, m); ++s) {
+                    const Vec3d& x = w[p.order[s]];
+                    double* o = &ws[3 * (s - g0 * kTreeGroup)];
+                    o[0] = x.x, o[1] = x.y, o[2] = x.z;
+                }
+                ak.velocity_tree(d_, *t, p, v, g0, g1, ws.data(), zm.data(), zs.data(),
+                                 zw.data(), L.data(), SL.data());
+            }
+            std::vector<double> source(d_.n, 0.0);
+            tree_moments_transposed(d_, *t, L.data(), 1, zm.data(), source.data());
+            for (std::size_t j = 0; j < d_.n; ++j) {
+                zs[j] -= source[j];  // the moments are the doublets' less the sources'
+            }
+            strip_moments_transposed(d_, *t, SL.data(), 1, zw.data());
+        } else {
+            std::vector<float> pts(6 * m);
+            std::vector<double> ws(3 * m);
+            for (std::size_t i = 0; i < m; ++i) {
+                split(points[i], &pts[6 * i], &pts[6 * i + 3]);
+                ws[3 * i] = w[i].x, ws[3 * i + 1] = w[i].y, ws[3 * i + 2] = w[i].z;
+            }
+            ak.velocity(d_, pts.data(), m, ws.data(), zm.data(), zs.data(), zw.data());
+        }
+        strip_strengths_transposed(d_, zw.data(), 1, zm.data());
+        std::vector<double> om(d_.m), os(d_.m);
+        gather_sorted_transposed(d_, zm.data(), 1, om.data());
+        gather_sorted_transposed(d_, zs.data(), 1, os.data());
+        for (std::size_t i = 0; i < d_.m; ++i) {
+            z_mu[i] += om[i];
+            z_sigma[i] += os[i];
+        }
+    }
+
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
                   const FieldMap& map, Vec3d* v) override {
         if (m == 0) {
@@ -203,6 +261,40 @@ private:
         return field_tree_.get();
     }
 
+    // z = A^T lambda (doublet) or S^T lambda.
+    void transposed(const double* lambda, double* z, int k, bool doublet) {
+        const cpu::AdjointKernels& ak = k_.adjoint();
+        const auto kk = static_cast<std::size_t>(k);
+        std::vector<float> lam(kk * d_.npad);
+        scatter_sorted_transposed(d_, lambda, k, lam.data());
+        std::vector<double> zs(kk * d_.n, 0.0), zw(kk * d_.strips.size(), 0.0);
+        if (tree_) {
+            if (!inverse_) {
+                inverse_ = std::make_unique<InverseLists>(
+                    invert_lists(d_, *tree_, *tree_, d_.npad / kTreeGroup));
+            }
+            std::vector<double> L(kk * tree_->nodes * kTreeTerms, 0.0);
+            if (doublet) {
+                std::vector<double> SL(kk * tree_->strip_nodes * kTreeTerms, 0.0);
+                ak.apply_tree(d_, *tree_, *inverse_, lam.data(), zs.data(), zw.data(), L.data(),
+                              SL.data(), k);
+                strip_moments_transposed(d_, *tree_, SL.data(), k, zw.data());
+            } else {
+                ak.source_tree(d_, *tree_, *inverse_, lam.data(), zs.data(), L.data(), k);
+            }
+            tree_moments_transposed(d_, *tree_, L.data(), k, doublet ? zs.data() : nullptr,
+                                    doublet ? nullptr : zs.data());
+        } else if (doublet) {
+            ak.apply(d_, lam.data(), zs.data(), zw.data(), k);
+        } else {
+            ak.source(d_, lam.data(), zs.data(), k);
+        }
+        if (doublet) {
+            strip_strengths_transposed(d_, zw.data(), k, zs.data());
+        }
+        gather_sorted_transposed(d_, zs.data(), k, z);
+    }
+
     void to_sorted(const double* x, int k) {
         s_.resize(static_cast<std::size_t>(k) * d_.n);
         gather_sorted(d_, x, k, s_.data());
@@ -211,6 +303,7 @@ private:
     const cpu::Kernels& k_;
     PanelData d_;
     std::unique_ptr<TreeCode> tree_, field_tree_;
+    std::unique_ptr<InverseLists> inverse_;  // tree_'s lists turned around, made when needed
     std::unique_ptr<cpu::BlockFactors> blocks_;
     std::vector<float> s_, sw_, moments_, strip_moments_;
     std::vector<double> work_;

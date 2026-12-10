@@ -610,3 +610,97 @@ TEST_CASE("gradients: results sharing a problem share an adjoint solve") {
         CHECK(err <= 1e-9 * size);
     }
 }
+
+namespace {
+
+// <A x, y> against <x, A^T y> for a backend's operators and its flow field.
+void check_transposes(detail::Backend& be, std::size_t n, double eps) {
+    const int k = 2;
+    const std::vector<double> x = random_vector(n * k, 7), y = random_vector(n * k, 8);
+    std::vector<double> ax(n * k), aty(n * k);
+    // Relative to the size of the terms, as the float kernels' sums err.
+    const auto close = [&](double a, double b, const std::vector<double>& u,
+                           const std::vector<double>& v) {
+        double scale = 0;
+        for (std::size_t i = 0; i < u.size(); ++i) {
+            scale += std::abs(u[i] * v[i]);
+        }
+        INFO(a, " against ", b, " of terms summing to ", scale);
+        CHECK(std::abs(a - b) <= eps * scale);
+    };
+    be.apply(x.data(), ax.data(), k);
+    be.apply_transposed(y.data(), aty.data(), k);
+    close(dot(ax, y), dot(x, aty), ax, y);
+    be.source(x.data(), ax.data(), k);
+    be.source_transposed(y.data(), aty.data(), k);
+    close(dot(ax, y), dot(x, aty), ax, y);
+
+    std::vector<Vec3d> pts, w;
+    const std::vector<double> r = random_vector(6 * 300, 9);
+    for (std::size_t p = 0; p < 300; ++p) {
+        pts.push_back(Vec3d{r[6 * p], r[6 * p + 1], r[6 * p + 2]} * 2.0);
+        w.push_back({r[6 * p + 3], r[6 * p + 4], r[6 * p + 5]});
+    }
+    // The flow field's, a column at a time: unit strengths on a few panels.
+    std::vector<double> zm(n, 0.0), zs(n, 0.0);
+    be.velocity_transposed(pts.data(), pts.size(), w.data(), zm.data(), zs.data());
+    for (const std::size_t j : {std::size_t{0}, n / 3, n / 2, n - 1}) {
+        for (const bool doublet : {true, false}) {
+            std::vector<double> mu(n, 0.0), sigma(n, 0.0);
+            (doublet ? mu : sigma)[j] = 1;
+            std::vector<Vec3d> vel(pts.size());
+            be.velocity(pts.data(), pts.size(), mu.data(), sigma.data(), {}, vel.data());
+            double lhs = 0, scale = 0;
+            for (std::size_t p = 0; p < pts.size(); ++p) {
+                lhs += dot(w[p], vel[p]);
+                scale += std::abs(dot(w[p], vel[p]));
+            }
+            INFO("panel ", j, doublet ? " doublet" : " source");
+            CHECK(std::abs(lhs - (doublet ? zm : zs)[j]) <= eps * scale);
+        }
+    }
+}
+
+}  // namespace
+
+TEST_CASE("CPU adjoint operators are the transposes") {
+    struct Case {
+        const char* what;
+        TriMesh mesh;
+        bool mirrored;
+    };
+    TriMesh wing = shapes::naca_wing("2412", 1, 4, 16, 12);
+    TriMesh half;
+    half.vertices = wing.vertices;
+    for (const auto& f : wing.faces) {
+        if (std::ranges::all_of(f, [&](std::uint32_t v) { return wing.vertices[v].y >= 0; })) {
+            half.faces.push_back(f);
+        }
+    }
+    std::vector<Case> cases;
+    cases.push_back({"wing", wing, false});
+    cases.push_back({"plate", shapes::plate(1, 2, 12, 10), false});
+    cases.push_back({"half wing", half, true});
+    for (Case& c : cases) {
+        repair(c.mesh);
+        TriMesh mesh = c.mesh;
+        std::size_t copies = 1;
+        if (c.mirrored) {
+            const Plane planes[1] = {{{0, 0, 0}, {0, 1, 0}}};
+            detail::Mirrored m = detail::mirror(mesh, planes);
+            mesh = std::move(m.all);
+            copies = m.copies;
+        }
+        detail::WakeOptions wo;
+        wo.direction = normalized(Vec3d{1, 0, 0.1});
+        detail::Geometry geo = detail::build_geometry(mesh, true, wo);
+        geo.copies = copies;
+        for (const double theta : {0.0, 0.4}) {
+            INFO(std::string(c.what), " theta ", theta);
+            detail::BackendOptions bo;
+            bo.tree_theta = theta;
+            const auto be = detail::make_cpu_backend(geo, bo);
+            check_transposes(*be, geo.unknowns(), 2e-7);
+        }
+    }
+}

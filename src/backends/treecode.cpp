@@ -439,6 +439,224 @@ TreeCode make_treecode(const PanelData& d, double theta, unsigned parts) {
     return t;
 }
 
+namespace {
+
+// Panel j's unit moments about its leaf's centre: a source layer's int h^k dA, a doublet layer's
+// sum_i n_i k_i int h^(k - e_i) dA, n the unit normal.
+void panel_layer(const PanelData& d, const TreeCode& t, std::size_t j, bool doublet,
+                 double* layer) {
+    const float* bj = &t.basis[j * kTreeTerms];
+    if (!doublet) {
+        for (std::size_t i = 0; i < kTreeTerms; ++i) {
+            layer[i] = bj[i];
+        }
+        return;
+    }
+    const PanelRecord& p = d.panels[j];
+    const double inv = 1.0 / d.area[j];
+    const double n[3] = {p.area[0] * inv, p.area[1] * inv, p.area[2] * inv};
+    for (std::size_t i = 0; i < kTreeTerms; ++i) {
+        double v = 0;
+        for (std::size_t x = 0; x < 3; ++x) {
+            const int lower = kTerms.minus1[i][x];
+            if (lower < kTreeTerms) {
+                v += n[x] * kTerms.k[i][x] * bj[lower];
+            }
+        }
+        layer[i] = v;
+    }
+}
+
+// Nodes from the root down, parents before children: those above the subtrees, then each subtree
+// (in parallel) in pre-order. f(a) for each.
+template <class F>
+void top_down(const TreeCode& t, F&& f) {
+    for (auto a = t.top.rbegin(); a != t.top.rend(); ++a) {
+        f(*a);
+    }
+    parallel_for(t.subtrees.size(), [&](std::size_t q) {
+        const std::size_t root = t.subtrees[q];
+        std::size_t last = root;
+        while (t.right[last] >= 0) {
+            last = static_cast<std::size_t>(t.right[last]);
+        }
+        for (std::size_t a = root; a <= last; ++a) {
+            f(a);
+        }
+    });
+}
+
+// The transpose of shift_moments: a child's cotangents lc gain those of its parent's, la.
+void shift_transposed(const Vec3d& delta, const double* la, double* lc, std::size_t k) {
+    double pw[3][kTreeOrder + 1];
+    for (std::size_t a = 0; a < 3; ++a) {
+        const double x = a == 0 ? delta.x : (a == 1 ? delta.y : delta.z);
+        pw[a][0] = 1;
+        for (int e = 1; e <= kTreeOrder; ++e) {
+            pw[a][e] = pw[a][e - 1] * x;
+        }
+    }
+    for (const ShiftTerm& st : kShiftTerms) {
+        const double w = st.binomial * pw[0][st.e[0]] * pw[1][st.e[1]] * pw[2][st.e[2]];
+        for (std::size_t c = 0; c < k; ++c) {
+            lc[c * kTreeTerms + st.l] += w * la[c * kTreeTerms + st.k];
+        }
+    }
+}
+
+// For each group g's ranges (begin, end) in offset/list, every item from item[begin] to
+// item[end - 1] is listed by g: per item, its groups (CSR).
+void invert_ranges(const std::vector<std::uint32_t>& offset, const std::vector<std::uint32_t>& list,
+                   std::size_t groups, const std::vector<std::uint32_t>& item, std::size_t items,
+                   std::vector<std::uint32_t>& out_offset, std::vector<std::uint32_t>& out) {
+    out_offset.assign(items + 1, 0);
+    const auto each = [&](auto&& f) {
+        for (std::size_t g = 0; g < groups; ++g) {
+            for (std::uint32_t q = offset[g]; q < offset[g + 1]; q += 2) {
+                const std::uint32_t last = item[list[q + 1] - 1];
+                for (std::uint32_t a = item[list[q]]; a <= last; ++a) {
+                    f(a, g);
+                }
+            }
+        }
+    };
+    each([&](std::uint32_t a, std::size_t) { ++out_offset[a + 1]; });
+    for (std::size_t a = 0; a < items; ++a) {
+        out_offset[a + 1] += out_offset[a];
+    }
+    out.resize(out_offset.back());
+    std::vector<std::uint32_t> at(out_offset.begin(), out_offset.end() - 1);
+    each([&](std::uint32_t a, std::size_t g) { out[at[a]++] = static_cast<std::uint32_t>(g); });
+}
+
+// Likewise for lists of single items.
+void invert_items(const std::vector<std::uint32_t>& offset, const std::vector<std::uint32_t>& list,
+                  std::size_t groups, std::size_t items, std::vector<std::uint32_t>& out_offset,
+                  std::vector<std::uint32_t>& out) {
+    out_offset.assign(items + 1, 0);
+    for (std::size_t q = 0; q < offset[groups]; ++q) {
+        ++out_offset[list[q] + 1];
+    }
+    for (std::size_t a = 0; a < items; ++a) {
+        out_offset[a + 1] += out_offset[a];
+    }
+    out.resize(out_offset.back());
+    std::vector<std::uint32_t> at(out_offset.begin(), out_offset.end() - 1);
+    for (std::size_t g = 0; g < groups; ++g) {
+        for (std::uint32_t q = offset[g]; q < offset[g + 1]; ++q) {
+            out[at[list[q]]++] = static_cast<std::uint32_t>(g);
+        }
+    }
+}
+
+}  // namespace
+
+template <class Lists>
+InverseLists invert_lists(const PanelData& d, const TreeCode& t, const Lists& l,
+                          std::size_t groups) {
+    InverseLists v;
+    std::vector<std::uint32_t> leaf_of(d.n);
+    for (std::uint32_t a = 0; a < t.nodes; ++a) {
+        if (t.left[a] < 0) {
+            v.leaf.push_back(a);
+        }
+    }
+    std::ranges::sort(v.leaf, {}, [&](std::uint32_t a) { return d.tree[a].begin; });
+    for (std::uint32_t q = 0; q < v.leaf.size(); ++q) {
+        for (std::uint32_t j = d.tree[v.leaf[q]].begin; j < d.tree[v.leaf[q]].end; ++j) {
+            leaf_of[j] = q;
+        }
+    }
+    invert_ranges(l.near_offset, l.near, groups, leaf_of, v.leaf.size(), v.near_offset, v.near);
+    invert_items(l.far_offset, l.far, groups, t.nodes, v.far_offset, v.far);
+    if (t.strip_nodes > 0) {
+        std::vector<std::uint32_t> strip(d.strips.size());
+        for (std::uint32_t w = 0; w < strip.size(); ++w) {
+            strip[w] = w;
+        }
+        invert_ranges(l.strip_near_offset, l.strip_near, groups, strip, strip.size(),
+                      v.strip_near_offset, v.strip_near);
+        invert_items(l.strip_far_offset, l.strip_far, groups, t.strip_nodes, v.strip_far_offset,
+                     v.strip_far);
+    }
+    return v;
+}
+template InverseLists invert_lists(const PanelData&, const TreeCode&, const TreeCode&,
+                                   std::size_t);
+template InverseLists invert_lists(const PanelData&, const TreeCode&, const FieldLists&,
+                                   std::size_t);
+
+void tree_moments_transposed(const PanelData& d, const TreeCode& t, double* L, int k,
+                             double* doublet, double* source) {
+    const auto kk = static_cast<std::size_t>(k);
+    const auto at = [&](std::size_t c, std::size_t a) {
+        return L + (c * t.nodes + a) * kTreeTerms;
+    };
+    auto centre = [&](std::size_t a) {
+        return Vec3d{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
+    };
+    top_down(t, [&](std::size_t a) {
+        if (t.left[a] < 0) {
+            for (std::uint32_t j = d.tree[a].begin; j < d.tree[a].end; ++j) {
+                for (double* z : {doublet, source}) {
+                    if (z == nullptr) {
+                        continue;
+                    }
+                    double layer[kTreeTerms];
+                    panel_layer(d, t, j, z == doublet, layer);
+                    for (std::size_t c = 0; c < kk; ++c) {
+                        const double* la = at(c, a);
+                        double v = 0;
+                        for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                            v += la[i] * layer[i];
+                        }
+                        z[c * d.n + j] += v;
+                    }
+                }
+            }
+            return;
+        }
+        for (const std::int32_t ch : {t.left[a], t.right[a]}) {
+            const auto cc = static_cast<std::size_t>(ch);
+            double la[6 * kTreeTerms], lc[6 * kTreeTerms];
+            for (std::size_t c0 = 0; c0 < kk; c0 += 6) {
+                const std::size_t c1 = std::min(kk, c0 + 6);
+                for (std::size_t c = c0; c < c1; ++c) {
+                    std::copy_n(at(c, a), kTreeTerms, la + (c - c0) * kTreeTerms);
+                    std::fill_n(lc + (c - c0) * kTreeTerms, kTreeTerms, 0.0);
+                }
+                shift_transposed(centre(cc) - centre(a), la, lc, c1 - c0);
+                for (std::size_t c = c0; c < c1; ++c) {
+                    double* out = at(c, cc);
+                    for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                        out[i] += lc[(c - c0) * kTreeTerms + i];
+                    }
+                }
+            }
+        }
+    });
+}
+
+void strip_moments_transposed(const PanelData& d, const TreeCode& t, const double* L, int k,
+                              double* zw) {
+    const std::size_t ns = d.strips.size();
+    for (std::size_t a = 0; a < t.strip_nodes; ++a) {
+        const std::uint32_t b0 = t.strip_range[2 * a], b1 = t.strip_range[2 * a + 1];
+        const float* rows = &t.strip_table[std::size_t{t.strip_table_offset[a]} * kTreeTerms];
+        for (std::size_t c = 0; c < static_cast<std::size_t>(k); ++c) {
+            const double* la = L + (c * t.strip_nodes + a) * kTreeTerms;
+            for (std::uint32_t j = b0; j < b1; ++j) {
+                const float* r = rows + std::size_t{j - b0} * kTreeTerms;
+                double v = 0;
+                for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                    v += la[i] * r[i];
+                }
+                zw[c * ns + j] += v;
+            }
+        }
+    }
+}
+
 void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, bool doublet,
                   float* moments, std::vector<double>& work) {
     const auto kk = static_cast<std::size_t>(k);
@@ -447,32 +665,11 @@ void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, 
     auto centre = [&](std::size_t a) {
         return Vec3d{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
     };
-    // A leaf's moments from its panels: a source layer's are sigma int h^k dA, and a doublet
-    // layer's mu sum_i n_i k_i int h^(k - e_i) dA, n the unit normal.
     auto leaf = [&](std::size_t a, double* ma) {
         std::fill(ma, ma + stride, 0.0);
         for (std::uint32_t j = d.tree[a].begin; j < d.tree[a].end; ++j) {
-            const float* bj = &t.basis[j * kTreeTerms];
             double layer[kTreeTerms];
-            if (doublet) {
-                const PanelRecord& p = d.panels[j];
-                const double inv = 1.0 / d.area[j];
-                const double n[3] = {p.area[0] * inv, p.area[1] * inv, p.area[2] * inv};
-                for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                    double v = 0;
-                    for (std::size_t x = 0; x < 3; ++x) {
-                        const int lower = kTerms.minus1[i][x];
-                        if (lower < kTreeTerms) {
-                            v += n[x] * kTerms.k[i][x] * bj[lower];
-                        }
-                    }
-                    layer[i] = v;
-                }
-            } else {
-                for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                    layer[i] = bj[i];
-                }
-            }
+            panel_layer(d, t, j, doublet, layer);
             for (std::size_t c = 0; c < kk; ++c) {
                 const double sj = s[c * d.n + j];
                 double* mc = ma + c * kTreeTerms;
