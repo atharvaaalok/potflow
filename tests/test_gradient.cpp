@@ -8,8 +8,12 @@
 #include <random>
 #include <vector>
 
+#include "core/geometry.hpp"
+#include "core/mesh_repair.hpp"
+#include "core/symmetry.hpp"
 #include "kernels/dual.hpp"
 #include "kernels/panel.hpp"
+#include "potflow/shapes.hpp"
 
 using pf::V3;
 
@@ -78,5 +82,50 @@ TEST_CASE("dual numbers through the panel kernels match finite differences") {
             x[11] += 1e-2;
         }
         check_pair(x);
+    }
+}
+
+TEST_CASE("repair, mirror and wakes keep the maps back to the given mesh") {
+    using namespace potflow;
+    // A wing whose vertices are each given twice, faces using either copy.
+    TriMesh given = shapes::naca_wing("2412", 1, 4, 8, 6);
+    const std::size_t nv = given.vertices.size();
+    given.vertices.insert(given.vertices.end(), given.vertices.begin(), given.vertices.end());
+    for (std::size_t f = 0; f < given.faces.size(); f += 2) {
+        for (auto& v : given.faces[f]) {
+            v += static_cast<std::uint32_t>(nv);
+        }
+    }
+    TriMesh m = given;
+    std::vector<std::uint32_t> source;
+    detail::repair(m, {}, source);
+    REQUIRE(source.size() == m.vertices.size());
+    for (std::size_t v = 0; v < m.vertices.size(); ++v) {
+        CHECK(norm(m.vertices[v] - given.vertices[source[v]]) == 0.0);
+        CHECK(source[v] < nv);  // the first of the copies welded
+    }
+
+    const Plane planes[1] = {{{0, 0, 0}, {0, 1, 0}}};
+    TriMesh half = shapes::naca_wing("2412", 1, 4, 8, 6);
+    for (Vec3d& v : half.vertices) {
+        v.y = std::abs(v.y);
+    }
+    const detail::Mirrored mr = detail::mirror(half, planes);
+    REQUIRE(mr.source.size() == mr.all.vertices.size());
+    for (std::size_t i = 0; i < mr.all.vertices.size(); ++i) {
+        Vec3d x = mr.own.vertices[mr.source[i]];
+        if (mr.copy[i] & 1) {
+            x.y = -x.y;
+        }
+        CHECK(norm(mr.all.vertices[i] - x) == 0.0);
+    }
+
+    detail::WakeOptions wo;
+    const detail::Geometry g = detail::build_geometry(m, true, wo);
+    REQUIRE(g.wake.count() > 0);
+    REQUIRE(g.wake.ends.size() == g.wake.count());
+    for (std::size_t s = 0; s < g.wake.edges.size(); ++s) {
+        CHECK(norm(g.wake.a[s] - (m.vertices[g.wake.ends[s][0]] - g.origin)) < 1e-15);
+        CHECK(norm(g.wake.b[s] - (m.vertices[g.wake.ends[s][1]] - g.origin)) < 1e-15);
     }
 }

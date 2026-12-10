@@ -195,12 +195,14 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     std::unordered_set<std::uint32_t> touched;
     // Adds a strip carrying strip s's wake edge from vertex p to vertex q, for a cut that leaves
     // strip s's end a (else b).
-    auto carry = [&](std::size_t s, bool at_a, const Vec3d& p, const Vec3d& q) {
+    auto carry = [&](std::size_t s, bool at_a, std::uint32_t pv, const Vec3d& p, std::uint32_t qv,
+                     const Vec3d& q) {
         if (norm(cross(q - p, d)) <= 1e-6 * norm(q - p)) {
             return;  // along the flow: no width
         }
         g.wake.a.push_back(at_a ? q : p);
         g.wake.b.push_back(at_a ? p : q);
+        g.wake.ends.push_back(at_a ? std::array{qv, pv} : std::array{pv, qv});
         g.wake.upper.push_back(g.wake.upper[s]);
         g.wake.lower.push_back(g.wake.lower[s]);
     };
@@ -523,7 +525,7 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
             const bool at_a = end == 0;
             for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
                 mark(chain[i], chain[i + 1]);
-                carry(s, at_a, at[i], at[i + 1]);
+                carry(s, at_a, chain[i], at[i], chain[i + 1], at[i + 1]);
             }
             if (chain.size() > 1) {
                 ends.push_back({s, at_a, chain.back(), norm(pos[chain.back()] - pj)});
@@ -577,7 +579,7 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
             for (std::uint32_t w = vj; w != vi;) {
                 const std::uint32_t v = best[w].second;
                 mark(v, w);
-                carry(ends[i].strip, ends[i].at_a, off(v), off(w));
+                carry(ends[i].strip, ends[i].at_a, v, off(v), w, off(w));
                 w = v;
             }
             ends[i].vertex = vj;
@@ -702,6 +704,7 @@ void shed_sheet_wakes(const TriMesh& mesh, const std::vector<Vec3d>& pos,
             // The face walks a -> b; the wake continues its surface, so it walks b -> a.
             g.wake.a.push_back(pos[ib]);
             g.wake.b.push_back(pos[ia]);
+            g.wake.ends.push_back({ib, ia});
             g.wake.upper.push_back(f);
             g.wake.lower.push_back(kNone);
             g.wake.edges.push_back({ia, ib});
@@ -881,6 +884,7 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
                 // f1 walks a -> b; the wake continues f1's surface, so it walks b -> a.
                 g.wake.a.push_back(b);
                 g.wake.b.push_back(a);
+                g.wake.ends.push_back({ib, ia});
                 g.wake.upper.push_back(f1);
                 g.wake.lower.push_back(f2);
                 g.wake.edges.push_back({ia, ib});

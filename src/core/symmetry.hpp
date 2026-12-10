@@ -2,7 +2,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
+#include <vector>
 
 #include "potflow/solver.hpp"
 
@@ -17,6 +19,12 @@ struct Mirrored {
     // a plane are shared with the images across it, so open edges there close.
     TriMesh all;
     std::size_t copies = 1;
+    // For gradients: each of all's vertices is own's vertex source[i] reflected across the planes
+    // whose bits copy[i] has; own's vertex v was moved onto the planes whose bits on[v] has (unit
+    // normals: normal).
+    std::vector<std::uint32_t> source;
+    std::vector<std::uint8_t> copy, on;
+    std::vector<Vec3d> normal;
 };
 
 // Throws std::invalid_argument for more than three planes, planes not at right angles to one

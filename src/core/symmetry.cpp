@@ -77,6 +77,8 @@ Mirrored mirror(const TriMesh& mesh, std::span<const Plane> planes) {
     if (m.own.faces.empty()) {
         throw std::invalid_argument("potflow: every face lies on a symmetry plane");
     }
+    m.on = on;
+    m.normal = normal;
 
     // Copy k reflects across the planes whose bits k has. A vertex's image across planes it lies
     // on is itself, so it takes the index of the copy without those reflections.
@@ -95,6 +97,8 @@ Mirrored mirror(const TriMesh& mesh, std::span<const Plane> planes) {
             }
             i = static_cast<std::uint32_t>(m.all.vertices.size());
             m.all.vertices.push_back(x);
+            m.source.push_back(v);
+            m.copy.push_back(static_cast<std::uint8_t>(c));
         }
         return i;
     };

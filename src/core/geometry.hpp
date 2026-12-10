@@ -48,6 +48,9 @@ struct Wake {
     std::vector<Vec3d> a, b;
     std::vector<std::uint32_t> upper, lower;
     std::vector<std::array<std::uint32_t, 2>> edges;  // the trailing edges as mesh vertex pairs
+    // Per strip, the mesh vertices at a and b (a strip joining a wake to a body may start just
+    // off them): where gradients with respect to a and b go.
+    std::vector<std::array<std::uint32_t, 2>> ends;
 
     [[nodiscard]] std::size_t count() const { return a.size(); }
 };

@@ -6,6 +6,7 @@
 #include <queue>
 
 #include "core/edge_sort.hpp"
+#include "core/mesh_repair.hpp"
 #include "potflow/mesh.hpp"
 
 namespace potflow {
@@ -203,12 +204,22 @@ struct UnionFind {
 }  // namespace
 
 RepairReport repair(TriMesh& mesh, const RepairOptions& options) {
+    std::vector<std::uint32_t> source;
+    return detail::repair(mesh, options, source);
+}
+
+RepairReport detail::repair(TriMesh& mesh, const RepairOptions& options,
+                            std::vector<std::uint32_t>& source) {
     RepairReport report;
 
     // 1. Weld coincident vertices.
     std::vector<std::uint32_t> remap;
     report.welded_vertices =
         weld(mesh.vertices, options.weld_tolerance * bbox_diagonal(mesh.vertices), remap);
+    std::vector<std::uint32_t> first(mesh.vertices.size(), kNone);  // welded -> given
+    for (std::uint32_t v = static_cast<std::uint32_t>(remap.size()); v-- > 0;) {
+        first[remap[v]] = v;
+    }
     for (Face& f : mesh.faces) {
         for (auto& i : f) {
             i = remap[i];
@@ -356,11 +367,13 @@ RepairReport repair(TriMesh& mesh, const RepairOptions& options) {
     std::vector<std::uint32_t> used(mesh.vertices.size(), kNone);
     std::vector<Vec3d> verts;
     verts.reserve(mesh.vertices.size());
+    source.clear();
     for (Face& f : faces) {
         for (auto& i : f) {
             if (used[i] == kNone) {
                 used[i] = static_cast<std::uint32_t>(verts.size());
                 verts.push_back(mesh.vertices[i]);
+                source.push_back(first[i]);
             }
             i = used[i];
         }
