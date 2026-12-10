@@ -375,6 +375,20 @@ TEST_CASE("treecode expansion: moment shifts and doublet layers") {
     for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
         CHECK(shifted.m[i] == doctest::Approx(direct.m[i]).epsilon(1e-12));
     }
+    // The transposed shift (gradients' downward pass): <S m, L> = <m, S^T L> for any L.
+    pf::Moments<double> L{};
+    for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+        L.m[i] = std::sin(1.0 + 0.7 * static_cast<double>(i));
+    }
+    const pf::Moments<double> m1 = moments(c1);
+    const pf::Moments<double> back = pf::shift_moments_transposed(c1 - c2, L);
+    double forward = 0, transposed = 0, scale = 0;
+    for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+        forward += shifted.m[i] * L.m[i];
+        transposed += m1.m[i] * back.m[i];
+        scale += std::abs(shifted.m[i] * L.m[i]);
+    }
+    CHECK(std::abs(forward - transposed) <= 1e-14 * scale);
     // A doublet layer's moments are n . grad_h(h^k) integrated: sum_i n_i k_i b_{k - e_i}.
     const pf::V3<double> n = pf::make_v3(0.6, 0.0, 0.8);
     const pf::Moments<double> b = moments(c1);
