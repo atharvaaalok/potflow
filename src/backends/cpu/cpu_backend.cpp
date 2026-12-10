@@ -91,8 +91,13 @@ public:
         to_sorted(mu, 1);
         sw_.resize(d_.strips.size() + 1);
         strip_strengths(d_, s_.data(), 1, sw_.data());
-        std::vector<float> sig(d_.n), pts(6 * m);
+        std::vector<float> sig(d_.n);
         gather_sorted(d_, sigma, 1, sig.data());
+        if (tree_) {
+            velocity_tree(points, m, sig, grad);
+            return;
+        }
+        std::vector<float> pts(6 * m);
         for (std::size_t i = 0; i < m; ++i) {
             split(points[i], &pts[6 * i], &pts[6 * i + 3]);
         }
@@ -104,6 +109,34 @@ public:
     }
 
 private:
+    // Field points in Morton order, in groups that share interaction lists, a chunk of groups at a
+    // time (to bound the lists' memory), against the clusters of the doublet layer less those of
+    // the source layer.
+    void velocity_tree(const Vec3d* points, std::size_t m, const std::vector<float>& sigma,
+                       Vec3d* grad) {
+        const FieldPoints p = sort_points(points, m);
+        const std::size_t size = tree_->nodes * kTreeTerms;
+        std::vector<float> mo(size), ms(size);
+        tree_moments(d_, *tree_, s_.data(), 1, true, mo.data(), work_);
+        tree_moments(d_, *tree_, sigma.data(), 1, false, ms.data(), work_);
+        for (std::size_t i = 0; i < size; ++i) {
+            mo[i] -= ms[i];
+        }
+        constexpr std::size_t kChunk = 1 << 15;  // groups: a million points
+        const std::size_t groups = p.mpad / kTreeGroup;
+        std::vector<double> g(3 * std::min(groups, kChunk) * kTreeGroup);
+        for (std::size_t g0 = 0; g0 < groups; g0 += kChunk) {
+            const std::size_t g1 = std::min(groups, g0 + kChunk);
+            const FieldLists l = field_lists(d_, *tree_, p, g0, g1);
+            k_.velocity_tree(d_, *tree_, mo.data(), p, l, g0, g1, s_.data(), sw_.data(),
+                             sigma.data(), g.data());
+            for (std::size_t s = g0 * kTreeGroup; s < std::min(g1 * kTreeGroup, m); ++s) {
+                const double* gs = &g[3 * (s - g0 * kTreeGroup)];
+                grad[p.order[s]] = {gs[0], gs[1], gs[2]};
+            }
+        }
+    }
+
     void to_sorted(const double* x, int k) {
         s_.resize(static_cast<std::size_t>(k) * d_.n);
         gather_sorted(d_, x, k, s_.data());

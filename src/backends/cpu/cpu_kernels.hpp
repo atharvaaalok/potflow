@@ -27,6 +27,13 @@ struct Kernels {
     // for one solution.
     void (*velocity)(const Data&, const float* points, std::size_t m, const float* mu,
                      const float* sw, const float* sigma, double* grad);
+    // The same with the treecode, for groups [g0, g1) of field points p and their lists l: far
+    // clusters by their moments (one vector: the doublet layer's less the source layer's),
+    // near panels and the strips directly. grad holds those groups' points, sorted.
+    void (*velocity_tree)(const Data&, const TreeCode&, const float* moments,
+                          const FieldPoints& p, const FieldLists& l, std::size_t g0,
+                          std::size_t g1, const float* mu, const float* sw, const float* sigma,
+                          double* grad);
 };
 
 const Kernels& kernels_generic();

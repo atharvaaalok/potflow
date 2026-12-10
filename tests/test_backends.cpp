@@ -256,6 +256,64 @@ TEST_CASE("the treecode solves like the dense sums") {
     CHECK(std::abs(r.force.z - dense.force.z) < 2e-3 * std::abs(dense.force.z));
 }
 
+TEST_CASE("the treecode's flow field matches the direct sums") {
+    // Field points around a wing and inside it, near its surface and its wake, with its centre
+    // plane as a symmetry plane or not: the velocity of one solution, by the treecode and by direct
+    // sums, the same backend's.
+    std::vector<potflow::Backend> backends = {potflow::Backend::Cpu};
+#if defined(POTFLOW_HAVE_METAL)
+    backends.push_back(potflow::Backend::Metal);
+#endif
+#if defined(POTFLOW_HAVE_CUDA)
+    backends.push_back(potflow::Backend::Cuda);
+#endif
+    const TriMesh whole = shapes::naca_wing("0012", 1, 6, 32, 48);
+    TriMesh half;
+    for (const auto& f : whole.faces) {
+        if (whole.vertices[f[0]].y + whole.vertices[f[1]].y + whole.vertices[f[2]].y > 0) {
+            half.faces.push_back(f);
+        }
+    }
+    half.vertices = whole.vertices;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> ux(-0.5, 2.5), uy(-4, 4), uz(-0.6, 0.6);
+    std::vector<Vec3d> pts(3000);
+    for (Vec3d& p : pts) {
+        p = {ux(rng), uy(rng), uz(rng)};
+    }
+    Conditions c;
+    c.velocity = {std::cos(0.07), 0, std::sin(0.07)};
+    for (const potflow::Backend be : backends) {
+        for (const bool sym : {false, true}) {
+            CAPTURE(static_cast<int>(be));
+            CAPTURE(sym);
+            SolverOptions o;
+            o.backend = be;
+            o.tree_theta = 0.4;
+            if (sym) {
+                o.symmetry_planes = {Plane{{0, 0, 0}, {0, 1, 0}}};
+            }
+            const TriMesh& m = sym ? half : whole;
+            Solver tree(m, o);
+            o.tree_theta = 0;
+            Solver direct(m, o);
+            const Result r = tree.solve(c);
+            REQUIRE(tree.stats().backend.ends_with("-tree"));
+            const std::vector<Vec3d> vt = tree.velocity_at(pts, r), vd = direct.velocity_at(pts, r);
+            double sq = 0, worst = 0;
+            for (std::size_t i = 0; i < pts.size(); ++i) {
+                const double e = norm(vt[i] - vd[i]);
+                sq += e * e;
+                worst = std::max(worst, e);
+            }
+            const double rms = std::sqrt(sq / static_cast<double>(pts.size()));
+            MESSAGE(tree.stats().backend, ": RMS ", rms, ", max ", worst);
+            CHECK(rms < 2e-4);
+            CHECK(worst < 3e-3);
+        }
+    }
+}
+
 TEST_CASE("fast backends: lift of a wing with sliver trailing-edge panels, far from the origin") {
     // The last panels are 1e-4 chord wide and 0.75 long, the surfaces there 1e-5 chord apart:
     // float positions measured from the mesh origin, or from 1000 chords away, made the lift 2%

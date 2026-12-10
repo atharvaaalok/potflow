@@ -566,9 +566,66 @@ void source_tree(const Data& d, const TreeCode& tc, const float* mo, const float
     }
 }
 
+// Panel j's velocity kernels at a batch of points t + tl, times its strengths: the point forms
+// beyond its near field, the exact ones within (lane by lane, as in source_kernels).
+V panel_velocity(const Data& d, std::size_t j, const V& t, const V& tl, const float* mu,
+                 const float* sigma) {
+    const PanelRecord& p = d.panels[j];
+    const float a = d.area[j];
+    const V area = broadcast(p.area);
+    const V r = t - broadcast(p.c);
+    const B r2 = pf::dot(r, r);
+    V g = pf::solid_angle_grad_far(t, broadcast(p.c), area) * B(mu[j]) -
+          pf::source_grad_far(t, broadcast(p.c), B(a)) * B(sigma[j]);
+    const auto near = r2 <= B(p.far2);
+    if (pf::pf_any(near)) {
+        const float inv_a = 1.0f / a;
+        const V normal =
+            pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a), B(p.area[2] * inv_a));
+        const Corners c = corners(p, offset(t, tl, p));
+        const auto k = pf::source_doublet_d(c.d0, c.d1, c.d2, normal, area);
+        const V e =
+            pf::solid_angle_grad_d(c.d0, c.d1, c.d2) * B(mu[j]) - k.source_grad * B(sigma[j]);
+        g = pf::make_v3(pf::pf_select(near, e.x, g.x), pf::pf_select(near, e.y, g.y),
+                        pf::pf_select(near, e.z, g.z));
+    }
+    return g;
+}
+
+// The wake strips' velocity at a batch of points, with strengths sw.
+V strips_velocity(const Data& d, const V& t, const V& tl, const float* sw) {
+    V part = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
+    const V e = broadcast(d.dir);
+    for (std::size_t w = 0; w < d.strips.size(); ++w) {
+        const StripRecord& st = d.strips[w];
+        const V da = (broadcast(st.a) - t) + (broadcast(st.a_lo) - tl);
+        part = part + pf::solid_angle_strip_grad_r(da, broadcast(st.l), e) * B(sw[w]);
+    }
+    return part;
+}
+
+// A batch's velocity in float partial sums, moved into double every kTile terms.
+struct VelocitySums {
+    double acc[3][W] = {};
+    V part = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
+    std::size_t count = 0;
+    void add(const V& g) {
+        part = part + g;
+        if (++count >= kTile) {
+            flush();
+        }
+    }
+    void flush() {
+        for (int l = 0; l < W; ++l) {
+            acc[0][l] += part.x[l], acc[1][l] += part.y[l], acc[2][l] += part.z[l];
+        }
+        part = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
+        count = 0;
+    }
+};
+
 void velocity(const Data& d, const float* points, std::size_t m, const float* mu, const float* sw,
               const float* sigma, double* grad) {
-    const std::size_t n = d.n, ns = d.strips.size();
     const std::size_t mpad = (m + W - 1) / W * W;
     std::vector<float> px(mpad), py(mpad), pz(mpad), lx(mpad), ly(mpad), lz(mpad);
     for (std::size_t i = 0; i < mpad; ++i) {
@@ -578,49 +635,55 @@ void velocity(const Data& d, const float* points, std::size_t m, const float* mu
     for_batches(mpad, [&](std::size_t i0) {
         const V t = pf::make_v3(B::load(&px[i0]), B::load(&py[i0]), B::load(&pz[i0]));
         const V tl = pf::make_v3(B::load(&lx[i0]), B::load(&ly[i0]), B::load(&lz[i0]));
-        double acc[3][W] = {};
-        for (std::size_t j0 = 0; j0 < n; j0 += kTile) {
-            V part = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
-            for (std::size_t j = j0, j1 = std::min(n, j0 + kTile); j < j1; ++j) {
-                const PanelRecord& p = d.panels[j];
-                const float a = std::sqrt(p.area[0] * p.area[0] + p.area[1] * p.area[1] +
-                                          p.area[2] * p.area[2]);
-                const V area = broadcast(p.area);
-                const V r = t - broadcast(p.c);
-                const B r2 = pf::dot(r, r);
-                V g = pf::solid_angle_grad_far(t, broadcast(p.c), area) * B(mu[j]) -
-                      pf::source_grad_far(t, broadcast(p.c), B(a)) * B(sigma[j]);
-                const auto near = r2 <= B(p.far2);  // lane by lane, as in source_kernels
-                if (pf::pf_any(near)) {
-                    const float inv_a = 1.0f / a;
-                    const V normal = pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a),
-                                                 B(p.area[2] * inv_a));
-                    const Corners c = corners(p, offset(t, tl, p));
-                    const auto k = pf::source_doublet_d(c.d0, c.d1, c.d2, normal, area);
-                    const V e = pf::solid_angle_grad_d(c.d0, c.d1, c.d2) * B(mu[j]) -
-                                k.source_grad * B(sigma[j]);
-                    g = pf::make_v3(pf::pf_select(near, e.x, g.x), pf::pf_select(near, e.y, g.y),
-                                    pf::pf_select(near, e.z, g.z));
-                }
-                part = part + g;
-            }
-            for (int l = 0; l < W; ++l) {
-                acc[0][l] += part.x[l], acc[1][l] += part.y[l], acc[2][l] += part.z[l];
-            }
+        VelocitySums sums;
+        for (std::size_t j = 0; j < d.n; ++j) {
+            sums.add(panel_velocity(d, j, t, tl, mu, sigma));
         }
-        V part = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
-        const V e = broadcast(d.dir);
-        for (std::size_t w = 0; w < ns; ++w) {
-            const StripRecord& st = d.strips[w];
-            const V da = (broadcast(st.a) - t) + (broadcast(st.a_lo) - tl);
-            part = part + pf::solid_angle_strip_grad_r(da, broadcast(st.l), e) * B(sw[w]);
-        }
+        sums.flush();
+        sums.part = strips_velocity(d, t, tl, sw);
+        sums.flush();
         for (int l = 0; l < W; ++l) {
             const std::size_t i = i0 + static_cast<std::size_t>(l);
             if (i < m) {
-                grad[3 * i] = acc[0][l] + part.x[l];
-                grad[3 * i + 1] = acc[1][l] + part.y[l];
-                grad[3 * i + 2] = acc[2][l] + part.z[l];
+                for (int c = 0; c < 3; ++c) {
+                    grad[3 * i + static_cast<std::size_t>(c)] = sums.acc[c][l];
+                }
+            }
+        }
+    });
+}
+
+// The treecode version, for groups [g0, g1) of sorted field points: each group's far clusters by
+// the gradient of their expansions (moments mo: the doublet layer's less the source layer's), its
+// near leaves panel by panel, and every strip.
+void velocity_tree(const Data& d, const TreeCode& tc, const float* mo, const FieldPoints& p,
+                   const FieldLists& l, std::size_t g0, std::size_t g1, const float* mu,
+                   const float* sw, const float* sigma, double* grad) {
+    parallel_for(g1 - g0, [&](std::size_t q) {
+        const std::size_t base = (g0 + q) * kTreeGroup;
+        for (std::size_t i0 = base; i0 < base + kTreeGroup; i0 += W) {
+            const V t = pf::make_v3(B::load(&p.x[i0]), B::load(&p.y[i0]), B::load(&p.z[i0]));
+            const V tl = pf::make_v3(B::load(&p.lx[i0]), B::load(&p.ly[i0]), B::load(&p.lz[i0]));
+            VelocitySums sums;
+            for (std::uint32_t f = l.far_offset[q]; f < l.far_offset[q + 1]; ++f) {
+                const std::size_t a = l.far[f];
+                const V r = t - broadcast(&tc.center[4 * a]);
+                sums.add(pf::expansion_gradient(r, pf::pf_rsqrt(pf::dot(r, r)),
+                                                mo + a * kTreeTerms));
+            }
+            for (std::uint32_t k = l.near_offset[q]; k < l.near_offset[q + 1]; k += 2) {
+                for (std::size_t j = l.near[k]; j < l.near[k + 1]; ++j) {
+                    sums.add(panel_velocity(d, j, t, tl, mu, sigma));
+                }
+            }
+            sums.flush();
+            sums.part = strips_velocity(d, t, tl, sw);
+            sums.flush();
+            for (int ln = 0; ln < W; ++ln) {
+                const std::size_t s = i0 + static_cast<std::size_t>(ln) - g0 * kTreeGroup;
+                for (int c = 0; c < 3; ++c) {
+                    grad[3 * s + static_cast<std::size_t>(c)] = sums.acc[c][ln];
+                }
             }
         }
     });
@@ -635,11 +698,11 @@ void velocity(const Data& d, const float* points, std::size_t m, const float* mu
 
 const Kernels& POTFLOW_CAT(kernels_, POTFLOW_ISA)() {
 #if defined(__aarch64__)
-    static const Kernels k{"neon",     W,      apply, source, apply_tree,
-                           source_tree, velocity};  // NEON is baseline on arm64
+    static const Kernels k{"neon",      W,        apply,        source, apply_tree,
+                           source_tree, velocity, velocity_tree};  // NEON is baseline on arm64
 #else
-    static const Kernels k{POTFLOW_STR(POTFLOW_ISA), W, apply, source, apply_tree, source_tree,
-                           velocity};
+    static const Kernels k{POTFLOW_STR(POTFLOW_ISA), W,        apply,        source, apply_tree,
+                           source_tree,              velocity, velocity_tree};
 #endif
     return k;
 }
