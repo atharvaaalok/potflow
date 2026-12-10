@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,6 +78,15 @@ int main(int argc, char** argv) {
             std::printf(
                 "  k=%d apply %8.2f ms (%6.1f G pairs/s)  source %8.2f ms (%6.1f G pairs/s)\n", k,
                 ta * 1e3, pairs / ta * 1e-9, ts * 1e3, pairs / ts * 1e-9);
+            // The transposes, for gradients' adjoint solves, where the backend has them.
+            try {
+                const double tat = best_of(10, [&] { b->apply_transposed(x.data(), y.data(), k); });
+                const double tst =
+                    best_of(10, [&] { b->source_transposed(x.data(), y.data(), k); });
+                std::printf("      transposed %8.2f ms (%4.2fx)           %8.2f ms (%4.2fx)\n",
+                            tat * 1e3, tat / ta, tst * 1e3, tst / ts);
+            } catch (const std::exception&) {
+            }
         }
     }
 }
