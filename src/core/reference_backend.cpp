@@ -181,6 +181,7 @@ public:
     }
 
     [[nodiscard]] std::string name() const override { return "reference"; }
+    [[nodiscard]] bool has_gradients() const override { return true; }
 
     void apply(const double* mu, double* y, int k) override { gemv(a_, mu, y, k); }
     void source(const double* sigma, double* b, int k) override { gemv(s_, sigma, b, k); }

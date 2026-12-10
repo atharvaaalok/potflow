@@ -191,6 +191,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     const bool sheets = g.sheet_panels > 0;
     const bool compressible = mach > 0;
     const double pi4 = 4 * std::numbers::pi;
+    detail::Backend& adjoint = gradient_backend();
 
     // Each condition's state between the passes.
     struct State {
@@ -356,7 +357,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         pw.insert(pw.end(), st.at_b.begin(), st.at_b.end());
         st.sigmab.assign(n, 0.0);
         if (!pts.empty()) {
-            backend->velocity_transposed(pts.data(), pts.size(), pw.data(), st.mub.data(),
+            adjoint.velocity_transposed(pts.data(), pts.size(), pw.data(), st.mub.data(),
                                          st.sigmab.data());
         }
         std::copy(st.mub.begin(), st.mub.end(), rhs.begin() + static_cast<std::ptrdiff_t>(q * n));
@@ -366,8 +367,8 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     std::vector<double> lambda(kk * n, 0.0);
     std::function<detail::BlockOperator()> make;
     if (radius > 0) {
-        make = [this] {
-            if (detail::BlockOperator m = backend->preconditioner_transposed(radius)) {
+        make = [this, &adjoint] {
+            if (detail::BlockOperator m = adjoint.preconditioner_transposed(radius)) {
                 return m;
             }
             if (!preconditioner) {
@@ -380,12 +381,12 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     }
     const std::unique_ptr<detail::Krylov> kr = detail::make_host_krylov(
         n, static_cast<int>(kk), detail::GmresOptions{}.restart,
-        [this](const double* x, double* y, int k) { backend->apply_transposed(x, y, k); },
+        [&adjoint](const double* x, double* y, int k) { adjoint.apply_transposed(x, y, k); },
         rhs.data(), lambda.data(), std::move(make));
     const detail::GmresStats stats = run(*kr, static_cast<int>(kk));
     kr->solution(lambda.data());
     std::vector<double> st_lambda(kk * n);
-    backend->source_transposed(lambda.data(), st_lambda.data(), static_cast<int>(kk));
+    adjoint.source_transposed(lambda.data(), st_lambda.data(), static_cast<int>(kk));
 
     for (std::size_t q = 0; q < kk; ++q) {
         const Conditions& c = results[q]->conditions;
@@ -408,7 +409,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         sg.panel.assign(3 * all, Vec3d{});
         sg.strip.assign(2 * strips, Vec3d{});
         sg.points.assign(st.at.size(), Vec3d{});
-        backend->shape(seeds, sg);
+        adjoint.shape(seeds, sg);
 
         // The sources, sigma = -n . to_solved(onset), and sheets' rows' onset terms,
         // -4 pi q . to_solved(onset): both -v . to_solved(onset) for a vector v of the problem

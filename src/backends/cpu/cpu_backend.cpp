@@ -71,6 +71,7 @@ public:
     [[nodiscard]] std::string name() const override {
         return std::string("cpu-") + k_.isa + (tree_ ? "-tree" : "");
     }
+    [[nodiscard]] bool has_gradients() const override { return true; }
 
     void apply(const double* mu, double* y, int k) override {
         to_sorted(mu, k);

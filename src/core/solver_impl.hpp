@@ -45,6 +45,9 @@ struct Solver::Impl {
     Vec3d wake_dir{};
     detail::Geometry geo;
     std::unique_ptr<detail::Backend> backend;
+    // For gradients on backends without them yet (gradient_backend): a CPU backend, made when
+    // needed.
+    std::unique_ptr<detail::Backend> adjoint_backend;
     std::unique_ptr<detail::Preconditioner> preconditioner;  // the host's, built when needed
     double radius = 0;  // preconditioner radius for this backend
     // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
@@ -70,6 +73,7 @@ struct Solver::Impl {
         geo = detail::build_geometry(mesh, options.wakes, w, options.feature_angle);
         geo.copies = copies;
         backend.reset();
+        adjoint_backend.reset();
         preconditioner.reset();
         mach = 0, beta = 1;
         flow = {};
@@ -80,12 +84,17 @@ struct Solver::Impl {
         wake_dir = dir;
     }
 
-    // The backend for the geometry solved.
-    void make_backend() {
-        const detail::Geometry& g = solving();
+    [[nodiscard]] detail::BackendOptions backend_options() const {
         detail::BackendOptions bo;
         bo.far_field_ratio = options.far_field;
         bo.tree_theta = options.tree_theta;
+        return bo;
+    }
+
+    // The backend for the geometry solved.
+    void make_backend() {
+        const detail::Geometry& g = solving();
+        const detail::BackendOptions bo = backend_options();
         switch (options.backend) {
         case Backend::Reference:
             backend = detail::make_reference_backend(g);
@@ -141,6 +150,18 @@ struct Solver::Impl {
         radius = options.preconditioner_radius.value_or(blocks ? 1.0 : 2.0);
     }
 
+    // The backend gradients take their adjoint operators and shape derivatives from: the solver's
+    // own, or (GPUs, for now) a CPU backend for the same geometry, which discretizes it alike.
+    detail::Backend& gradient_backend() {
+        if (backend->has_gradients()) {
+            return *backend;
+        }
+        if (!adjoint_backend) {
+            adjoint_backend = detail::make_cpu_backend(solving(), backend_options());
+        }
+        return *adjoint_backend;
+    }
+
     // Whether the geometry (its wakes) depends on the freestream direction.
     [[nodiscard]] bool direction_dependent() const {
         return options.wakes && !options.wake_direction && geo.sharp_edges > 0;
@@ -173,6 +194,7 @@ struct Solver::Impl {
         }
         if (solving && (m != mach || (m > 0 && norm(dir - axis) > 1e-9))) {
             backend.reset();
+            adjoint_backend.reset();
             preconditioner.reset();
             mach = m;
             beta = std::sqrt(1 - m * m);

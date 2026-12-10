@@ -1029,3 +1029,24 @@ TEST_CASE("gradients on the CPU backend match the reference backend's") {
         compare_gradients(shapes::plate(1, 2, 12, 10), opt, c, 2e-4);
     }
 }
+
+#if defined(POTFLOW_HAVE_METAL)
+TEST_CASE("gradients on Metal (through a CPU backend) match the CPU backend's") {
+    const TriMesh wing = shapes::naca_wing("2412", 1, 4, 16, 12);
+    Conditions c;
+    c.velocity = {1, 0, 0.08};
+    Cotangents ct;
+    ct.force = {0, 0, 1};
+    ct.moment = {0, 0.3, 0};
+    std::vector<Gradient> g;
+    for (const Backend b : {Backend::Cpu, Backend::Metal}) {
+        SolverOptions opt;
+        opt.backend = b;
+        Solver solver(wing, opt);
+        const Result r = solver.solve(c);
+        g.push_back(solver.gradient({&r, 1}, {&ct, 1})[0]);
+    }
+    CHECK(relative(g[0].vertices, g[1].vertices) <= 1e-3);
+    CHECK(norm(g[0].velocity - g[1].velocity) <= 1e-3 * norm(g[0].velocity));
+}
+#endif

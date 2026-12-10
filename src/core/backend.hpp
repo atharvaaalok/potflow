@@ -98,8 +98,10 @@ public:
     // panel sizes, built by this call. Empty if the backend has none: the host's ILU then.
     virtual BlockOperator preconditioner(double /*radius*/) { return {}; }
 
-    // For gradients (Solver::gradient). The adjoint operators z = A^T lambda and z = S^T lambda,
+    // For gradients (Solver::gradient), where has_gradients (else the Solver takes a CPU
+    // backend's for the same geometry). The adjoint operators z = A^T lambda and z = S^T lambda,
     // as apply and source take k vectors.
+    [[nodiscard]] virtual bool has_gradients() const { return false; }
     virtual void apply_transposed(const double* /*lambda*/, double* /*z*/, int /*k*/) {
         unsupported();
     }
