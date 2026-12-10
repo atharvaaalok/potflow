@@ -9,9 +9,7 @@
 #include <numbers>
 #include <stdexcept>
 
-#include "core/row_scale.hpp"
 #include "core/solver_impl.hpp"
-#include "kernels/dual.hpp"
 
 namespace potflow {
 namespace {
@@ -39,19 +37,6 @@ void panel_back(const PanelSet& b, std::size_t j, const PanelBar& p, Vec3d* vb) 
     vb[0] += cb - e1b - e2b;
     vb[1] += cb + e1b;
     vb[2] += cb + e2b;
-}
-
-// Adds to vb[k] the derivatives of qb . row_scale for panel j's vertices.
-void row_scale_back(const PanelSet& b, std::size_t j, const Vec3d& qb, Vec3d* vb) {
-    using D = pf::Dual<double, 9>;
-    const auto vary = [](const Vec3d& x, int i) {
-        return pf::make_v3(D::variable(x.x, i), D::variable(x.y, i + 1), D::variable(x.z, i + 2));
-    };
-    const pf::V3<D> q = detail::row_scale(vary(b.v0[j], 0), vary(b.v1[j], 3), vary(b.v2[j], 6));
-    const D t = q.x * qb.x + q.y * qb.y + q.z * qb.z;
-    for (int k = 0; k < 3; ++k) {
-        vb[k] += Vec3d{t.d[3 * k], t.d[3 * k + 1], t.d[3 * k + 2]};
-    }
 }
 
 // y = c1 x + c2 a (a . x): compressible flow's maps (Impl::to_solved, to_physical and the stretch)
@@ -427,10 +412,20 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         for (std::size_t i = 0; i < n; ++i) {
             st.sigmab[i] += st_lambda[q * n + i];
         }
+        // Sheets' rows' onset terms, -4 pi q . to_solved(onset), weigh their scales q: the shape
+        // pass takes them with the operators' own terms in q.
+        const Vec3d ref = c.reference_point - g.origin;
+        std::vector<Vec3d> q_b(sheets ? n : 0);
+        for (std::size_t i = 0; i < q_b.size(); ++i) {
+            if (s.is_sheet(i)) {
+                q_b[i] = to_solved(onset(c, b.centroid[i], ref)) * (-pi4 * lam[i]);
+            }
+        }
         // The operators' part, lambda . (dS sigma - dA mu), and the flow's velocities'.
         detail::AdjointSeeds seeds;
         seeds.lambda = lam;
         seeds.g = sheets ? st.induced_b.data() : nullptr;
+        seeds.q = sheets ? q_b.data() : nullptr;
         seeds.mu = st.mu.data();
         seeds.sigma = st.sigma.data();
         seeds.points = st.at.data();
@@ -451,26 +446,23 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
             shapes.shape(seeds, sg);
             if (field.g != nullptr || field.m > 0) {
                 field.lambda = nullptr;
+                field.q = nullptr;
                 gradient_backend().shape(field, sg);
             }
         }
 
         // The sources, sigma = -n . to_solved(onset), and sheets' rows' onset terms,
         // -4 pi q . to_solved(onset): both -v . to_solved(onset) for a vector v of the problem
-        // solved's panel.
-        const Vec3d ref = c.reference_point - g.origin;
+        // solved's panel (the shape pass took q's derivatives, above).
         std::vector<Vec3d>& solved_corner = sg.panel;
         for (std::size_t i = 0; i < n; ++i) {
             const Vec3d on = onset(c, b.centroid[i], ref);
-            const Vec3d ts = to_solved(on);
             Vec3d on_b;
             if (s.is_sheet(i)) {
-                const Vec3d v = s.sheet[i] * pi4;
-                row_scale_back(s.body, i, ts * (-pi4 * lam[i]), &solved_corner[3 * i]);
-                on_b = st.solved.back(on, v * -lam[i]);
+                on_b = st.solved.back(on, s.sheet[i] * (-pi4 * lam[i]));
             } else {
                 PanelBar nb;
-                nb.normal = ts * -st.sigmab[i];
+                nb.normal = to_solved(on) * -st.sigmab[i];
                 panel_back(s.body, i, nb, &solved_corner[3 * i]);
                 on_b = st.solved.back(on, s.body.normal[i] * -st.sigmab[i]);
             }

@@ -250,7 +250,7 @@ public:
             }
             const Tri<D9> ti = varied_tri<D9>(b, i);
             const Row<D9> r = make_row(ti, g_.is_neumann(i), s.lambda[i], g_of(i));
-            D9 sum(0.0);
+            D9 sum = r.neumann && s.q != nullptr ? weigh(s.q[i], r.q) : D9(0.0);
             for (std::size_t j = 0; j < all_; ++j) {
                 const double mu = s.mu[j % n_], sigma = s.sigma[j % n_];
                 if (mu != 0 || sigma != 0) {

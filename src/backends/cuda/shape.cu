@@ -708,13 +708,15 @@ extern "C" __global__ void __launch_bounds__(kGroup)
 // moving with its panel's centroid (a third of d/dt, gt's first three rows, to each vertex), a
 // Neumann row's scale q moving with it (d/dq, gt's next three, its cotangent), its own source's
 // term, at its centroid or at a Neumann row its limit 2 pi q.n, and at a thin sheet's centroid
-// its own doublet's velocity weighted by own (mu g; null: none). gv gains them (9 per panel). A
-// thread per target and vertex coordinate, on dual numbers.
+// its own doublet's velocity weighted by own (mu g; null: none). qb is a further cotangent of q
+// (AdjointSeeds::q; null: none). gv gains them (9 per panel). A thread per target and vertex
+// coordinate, on dual numbers.
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_target_terms(const PanelRecord* __restrict__ panels, const float4* __restrict__ qn,
                     const float* __restrict__ lambda, const float* __restrict__ sigma,
-                    const float4* __restrict__ own, const double* __restrict__ gt,
-                    double* __restrict__ gv, unsigned m, unsigned npad) {
+                    const float4* __restrict__ own, const float4* __restrict__ qb,
+                    const double* __restrict__ gt, double* __restrict__ gv, unsigned m,
+                    unsigned npad) {
     const unsigned t = blockIdx.x * kGroup + threadIdx.x, s = t / 9, c = t % 9;
     if (s >= m) {
         return;
@@ -733,9 +735,10 @@ extern "C" __global__ void __launch_bounds__(kGroup)
         D1 f(0.0f);
         if (neumann) {
             const V3<D1> q = row_scale(x[0], x[1], x[2]);
-            const V3<D1> g = fixed3<D1>(make_v3(static_cast<float>(gt[3 * npad + s]),
-                                                static_cast<float>(gt[4 * npad + s]),
-                                                static_cast<float>(gt[5 * npad + s])));
+            const float4 b = qb != nullptr ? qb[s] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const V3<D1> g = fixed3<D1>(make_v3(static_cast<float>(gt[3 * npad + s]) + b.x,
+                                                static_cast<float>(gt[4 * npad + s]) + b.y,
+                                                static_cast<float>(gt[5 * npad + s]) + b.z));
             f = pf::dot(g, q);
             if (ls != 0.0f) {
                 f = f + D1(ls * 6.28318530717958648f) * pf::dot(q, normal);

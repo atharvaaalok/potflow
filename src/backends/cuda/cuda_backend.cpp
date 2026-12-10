@@ -709,21 +709,26 @@ public:
         // own panels' terms pf_target_terms', from mu g), and the field points.
         std::vector<Vec3d> sheet_at, sheet_g;
         std::vector<std::int32_t> sheet_self;
-        std::vector<float> own_g;  // pf_target_terms' own: mu g at sheets' centroids
-        if (seeds.g != nullptr && !d_.reach.empty()) {
-            own_g.assign(4 * npad, 0.0f);
-            for (std::size_t s = 0; s < m; ++s) {
-                const std::size_t i = d_.order[s];
-                if (d_.reach[s] > 1.0f && dot(seeds.g[i], seeds.g[i]) > 0) {
-                    sheet_at.push_back({double(d_.tx[s]) + d_.lx[s], double(d_.ty[s]) + d_.ly[s],
-                                        double(d_.tz[s]) + d_.lz[s]});
-                    sheet_g.push_back(seeds.g[i]);
-                    sheet_self.push_back(static_cast<std::int32_t>(s));
-                    const Vec3d v = seeds.g[i] * seeds.mu[i];
-                    own_g[4 * s] = static_cast<float>(v.x);
-                    own_g[4 * s + 1] = static_cast<float>(v.y);
-                    own_g[4 * s + 2] = static_cast<float>(v.z);
-                }
+        // pf_target_terms' own and qb: npad float4s each, own's mu g at sheets' centroids.
+        const bool sheets = seeds.g != nullptr && !d_.reach.empty();
+        const bool qb = seeds.q != nullptr && !d_.qx.empty();
+        std::vector<float> own_q(sheets || qb ? 8 * npad : 0, 0.0f);
+        const auto put4 = [&](std::size_t at, const Vec3d& v) {
+            own_q[4 * at] = static_cast<float>(v.x);
+            own_q[4 * at + 1] = static_cast<float>(v.y);
+            own_q[4 * at + 2] = static_cast<float>(v.z);
+        };
+        for (std::size_t s = 0; s < m && !own_q.empty(); ++s) {
+            const std::size_t i = d_.order[s];
+            if (sheets && d_.reach[s] > 1.0f && dot(seeds.g[i], seeds.g[i]) > 0) {
+                sheet_at.push_back({double(d_.tx[s]) + d_.lx[s], double(d_.ty[s]) + d_.ly[s],
+                                    double(d_.tz[s]) + d_.lz[s]});
+                sheet_g.push_back(seeds.g[i]);
+                sheet_self.push_back(static_cast<std::int32_t>(s));
+                put4(s, seeds.g[i] * seeds.mu[i]);
+            }
+            if (qb) {
+                put4(npad + s, seeds.q[i]);
             }
         }
         const bool field = !sheet_at.empty() || seeds.m > 0;
@@ -810,9 +815,11 @@ public:
             run(dev_.leaf_shape, groups(tc->leaves.size() * kLeafSize * 9), 1, args);
         }
         {
-            CUdeviceptr own = own_g.empty() ? 0 : a.fw.upload(own_g);
+            CUdeviceptr own = own_q.empty() ? 0 : a.fw.upload(own_q);
+            CUdeviceptr q = qb ? own + 4 * npad * sizeof(float) : 0;
+            own = sheets ? own : 0;
             auto mm = static_cast<std::uint32_t>(m), np = static_cast<std::uint32_t>(npad);
-            void* args[] = {&dp, &dq_, &x.lambda, &x.sigma, &own, &gt, &gv, &mm, &np};
+            void* args[] = {&dp, &dq_, &x.lambda, &x.sigma, &own, &q, &gt, &gv, &mm, &np};
             run(dev_.target_terms, groups(9 * m), 1, args);
         }
 

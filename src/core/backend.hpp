@@ -41,6 +41,8 @@ struct AdjointSeeds {
     const double* lambda = nullptr;  // n: each row's weight (null: none, the field's terms alone)
     const Vec3d* g = nullptr;        // n or null: the weight of Backend::velocity's g at each
                                      // panel's centroid (the panel's own term included)
+    const Vec3d* q = nullptr;        // n or null: a further weight of each Neumann row's scale
+                                     // (Geometry::neumann), as of thin sheets' rows' onset terms
     const double* mu = nullptr;      // n
     const double* sigma = nullptr;   // n
     const Vec3d* points = nullptr;   // m field points, as Backend::velocity takes them (q)

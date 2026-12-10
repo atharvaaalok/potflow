@@ -48,8 +48,10 @@ void add_target_terms(const PanelData& d, const AdjointSeeds& seeds, const doubl
         D9 f(0.0);
         if (neumann) {
             const pf::V3<D9> q = row_scale(v[0], v[1], v[2]);
-            const Vec3d g =
-                gq != nullptr ? Vec3d{gq[3 * s], gq[3 * s + 1], gq[3 * s + 2]} : Vec3d{};
+            Vec3d g = gq != nullptr ? Vec3d{gq[3 * s], gq[3 * s + 1], gq[3 * s + 2]} : Vec3d{};
+            if (seeds.q != nullptr) {
+                g += seeds.q[i];
+            }
             f = f + D9(g.x) * q.x + D9(g.y) * q.y + D9(g.z) * q.z;
             // Its own source's limit, 2 pi q.n; its own doublet's, q.grad Omega, is -2 pi.
             if (li != 0 && si != 0) {
