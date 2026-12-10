@@ -716,8 +716,8 @@ void strip_moments_transposed(const PanelData& d, const TreeCode& t, const doubl
     }
 }
 
-void strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL, const float* sw,
-                         double* gs) {
+Vec3d strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL,
+                          const float* sw, double* gs) {
     using D6 = pf::Dual<double, 6>;
     const auto lift = [](const Vec3d& x) { return pf::make_v3(D6(x.x), D6(x.y), D6(x.z)); };
     Vec3d f[3];
@@ -727,6 +727,7 @@ void strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL
     const auto rot = [&](const pf::V3<D6>& v) {
         return pf::make_v3(pf::dot(lift(f[0]), v), pf::dot(lift(f[1]), v), pf::dot(lift(f[2]), v));
     };
+    std::vector<Vec3d> torque(d.strips.size());
     parallel_for(d.strips.size(), [&](std::size_t j) {
         if (sw[j] == 0) {
             return;
@@ -753,14 +754,24 @@ void strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL
             const Vec3d ctr{t.strip_center[4 * c], t.strip_center[4 * c + 1],
                             t.strip_center[4 * c + 2]};
             const pf::Moments<D6> m = pf::strip_moments(rot(av - lift(ctr)), rot(bv - av));
+            D6 part(0.0);
             for (std::size_t i = 1; i < kTreeTerms; ++i) {
-                sum = sum + D6(la[i]) * m.m[i];
+                part = part + D6(la[i]) * m.m[i];
             }
+            const double w = -double(sw[j]);
+            torque[j] += cross(a - ctr, Vec3d{part.d[0], part.d[1], part.d[2]} * w) +
+                         cross(b - ctr, Vec3d{part.d[3], part.d[4], part.d[5]} * w);
+            sum = sum + part;
         }
         for (int q = 0; q < 6; ++q) {
             gs[6 * j + static_cast<std::size_t>(q)] -= double(sw[j]) * sum.d[q];
         }
     });
+    Vec3d total{};
+    for (const Vec3d& x : torque) {
+        total += x;
+    }
+    return total;
 }
 
 void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, bool doublet,

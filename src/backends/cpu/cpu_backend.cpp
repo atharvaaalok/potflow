@@ -230,8 +230,17 @@ public:
         strip_strengths(d_, mu.data(), 1, sw.data());
         cpu::ShapeSeeds base{lam.data(), mu.data(), sigma.data(), sw.data()};
 
+        // The wake direction's derivative comes from the rotation identity, interaction by
+        // interaction: turning everything about any point leaves a term unchanged, so turning all
+        // but the wake direction changes a strip's term as turning that direction back would,
+        // and a panel's not at all. With `moment` the sum over the strips' terms of each one's
+        // derivatives' moments about a point of its own (a strip's end a, a cluster's centre) and
+        // of w x v at the field's points, its derivative across e is e x moment.
+        Vec3d moment{};
+
         // The operators.
         std::vector<double> gt(3 * m, 0.0), gq(3 * m, 0.0), gv(9 * n, 0.0), gs(6 * ns + 1, 0.0);
+        std::vector<double> tq(3 * m, 0.0);
         std::vector<double> L, SL;
         std::vector<float> mo, smo;
         cpu::ShapeSeeds op = base;
@@ -246,7 +255,11 @@ public:
             L.assign(tree_->nodes * kTreeTerms, 0.0);
             SL.assign(tree_->strip_nodes * kTreeTerms, 0.0);
         }
-        sk.targets(d_, tree_.get(), op, gt.data(), d_.qx.empty() ? nullptr : gq.data());
+        sk.targets(d_, tree_.get(), op, gt.data(), d_.qx.empty() ? nullptr : gq.data(),
+                   tq.data());
+        for (std::size_t s = 0; s < m; ++s) {
+            moment += Vec3d{tq[3 * s], tq[3 * s + 1], tq[3 * s + 2]};
+        }
         sk.sources(d_, tree_.get(), inverse_.get(), op, gv.data(), gs.data(), L.data(),
                    SL.data());
 
@@ -284,11 +297,19 @@ public:
         }
         if (!sheets.empty()) {
             field_shape(ft, at.data(), at.size(), wt.data(), self.data(), field, gx_sheets, gv,
-                        gs, Lf, SLf);
+                        gs, Lf, SLf, moment);
         }
         if (seeds.m > 0) {
             field_shape(ft, seeds.points, seeds.m, seeds.points_g, nullptr, field, gx_points, gv,
-                        gs, Lf, SLf);
+                        gs, Lf, SLf, moment);
+        }
+
+        // The strips' ends' parts so far, of pairs: their moments about a, (b - a) x d/db.
+        for (std::size_t w = 0; w < ns; ++w) {
+            const StripRecord& r = d_.strips[w];
+            const Vec3d l{r.l[0] + double(r.l_lo[0]), r.l[1] + double(r.l_lo[1]),
+                          r.l[2] + double(r.l_lo[2])};
+            moment += cross(l, Vec3d{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]});
         }
 
         // The far field, through the moments: the operators' L weighs lambda's S sigma - A mu,
@@ -308,11 +329,11 @@ public:
                 x = -x;
             }
             tree_moments_shape(d_, *ft, Lf.data(), mu.data(), sigma.data(), gv.data());
-            strip_moments_shape(d_, *ft, SLf.data(), sw.data(), gs.data());
+            moment += strip_moments_shape(d_, *ft, SLf.data(), sw.data(), gs.data());
         }
         if (tree_) {
             tree_moments_shape(d_, *tree_, L.data(), mu.data(), sigma.data(), gv.data());
-            strip_moments_shape(d_, *tree_, SL.data(), sw.data(), gs.data());
+            moment += strip_moments_shape(d_, *tree_, SL.data(), sw.data(), gs.data());
         }
 
         // Per sorted panel's vertices: the sources' side, each target (its panel's centroid) and
@@ -374,53 +395,23 @@ public:
             }
         });
 
-        // Into the geometry's order, and the wake direction's.
-        Vec3d torque{};  // sum_x (x - x0) x g_x - sum_p v_p x w_p
-        Vec3d x0{};
-        for (std::size_t s = 0; s < m; ++s) {
-            x0 += target(s) * (1.0 / static_cast<double>(m));
-        }
+        // Into the geometry's order.
         for (std::size_t s = 0; s < n; ++s) {
-            for (int k = 0; k < 3; ++k) {
-                const Vec3d& g = grad[3 * s + static_cast<std::size_t>(k)];
-                out.panel[3 * d_.order[s] + static_cast<std::size_t>(k)] += g;
-                torque += cross(vertex(s, k) - x0, g);
+            for (std::size_t k = 0; k < 3; ++k) {
+                out.panel[3 * d_.order[s] + k] += grad[3 * s + k];
             }
         }
         for (std::size_t w = 0; w < ns; ++w) {
-            const StripRecord& r = d_.strips[w];
-            const Vec3d a{r.a[0] + double(r.a_lo[0]), r.a[1] + double(r.a_lo[1]),
-                          r.a[2] + double(r.a_lo[2])};
-            const Vec3d b = a + Vec3d{r.l[0] + double(r.l_lo[0]), r.l[1] + double(r.l_lo[1]),
-                                      r.l[2] + double(r.l_lo[2])};
-            const Vec3d ga{gs[6 * w], gs[6 * w + 1], gs[6 * w + 2]};
-            const Vec3d gb{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]};
-            out.strip[2 * d_.strip_order[w]] += ga;
-            out.strip[2 * d_.strip_order[w] + 1] += gb;
-            torque += cross(a - x0, ga) + cross(b - x0, gb);
+            out.strip[2 * d_.strip_order[w]] += {gs[6 * w], gs[6 * w + 1], gs[6 * w + 2]};
+            out.strip[2 * d_.strip_order[w] + 1] += {gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]};
         }
         for (std::size_t p = 0; p < seeds.m; ++p) {
             out.points[p] += gx_points[p];
-            torque += cross(seeds.points[p] - x0, gx_points[p]);
         }
-        if (ns == 0 || !seeds.direction) {
-            return;
+        if (ns > 0 && seeds.direction) {
+            Vec3d e{d_.dir[0], d_.dir[1], d_.dir[2]};
+            out.direction += cross(e * (1 / norm(e)), moment);
         }
-        std::vector<Vec3d> v(std::max(at.size(), seeds.m));
-        const auto turn = [&](const Vec3d* pts, std::size_t count, const Vec3d* w) {
-            if (count == 0) {
-                return;
-            }
-            velocity(pts, count, seeds.mu, seeds.sigma, {}, v.data());
-            for (std::size_t p = 0; p < count; ++p) {
-                torque -= cross(v[p], w[p]);
-            }
-        };
-        turn(at.data(), at.size(), wt.data());
-        turn(seeds.points, seeds.m, seeds.points_g);
-        Vec3d e{d_.dir[0], d_.dir[1], d_.dir[2]};
-        e = e * (1 / norm(e));
-        out.direction += cross(e, torque);
     }
 
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
@@ -533,7 +524,7 @@ private:
     void field_shape(const TreeCode* t, const Vec3d* points, std::size_t count, const Vec3d* w,
                      const std::int32_t* self, const cpu::ShapeSeeds& seeds,
                      std::vector<Vec3d>& gx, std::vector<double>& gv, std::vector<double>& gs,
-                     std::vector<double>& Lf, std::vector<double>& SLf) {
+                     std::vector<double>& Lf, std::vector<double>& SLf, Vec3d& moment) {
         const cpu::ShapeKernels& sk = k_.shape();
         gx.assign(count, Vec3d{});
         if (t == nullptr) {
@@ -557,10 +548,11 @@ private:
                 }
             }
             const cpu::FieldChunk f{xyz.data(), wf.data(), sf.data(), pad};
-            std::vector<double> g(3 * pad, 0.0);
-            sk.field_points(d_, nullptr, nullptr, f, seeds, g.data());
+            std::vector<double> g(3 * pad, 0.0), tq(3 * pad, 0.0);
+            sk.field_points(d_, nullptr, nullptr, f, seeds, g.data(), tq.data());
             for (std::size_t i = 0; i < count; ++i) {
                 gx[i] = {g[3 * i], g[3 * i + 1], g[3 * i + 2]};
+                moment += {tq[3 * i], tq[3 * i + 1], tq[3 * i + 2]};
             }
             sk.field_sources(d_, nullptr, nullptr, f, seeds, gv.data(), gs.data(), nullptr,
                              nullptr);
@@ -588,11 +580,12 @@ private:
                 sf[s - first] = self != nullptr ? self[o] : -1;
             }
             const cpu::FieldChunk f{xyz.data(), wf.data(), sf.data(), cnt};
-            std::vector<double> g(3 * cnt, 0.0);
-            sk.field_points(d_, t, &l, f, seeds, g.data());
+            std::vector<double> g(3 * cnt, 0.0), tq(3 * cnt, 0.0);
+            sk.field_points(d_, t, &l, f, seeds, g.data(), tq.data());
             for (std::size_t s = first; s < last; ++s) {
                 const std::size_t k = s - first;
                 gx[p.order[s]] = {g[3 * k], g[3 * k + 1], g[3 * k + 2]};
+                moment += {tq[3 * k], tq[3 * k + 1], tq[3 * k + 2]};
             }
             sk.field_sources(d_, t, &v, f, seeds, gv.data(), gs.data(), Lf.data(), SLf.data());
         }

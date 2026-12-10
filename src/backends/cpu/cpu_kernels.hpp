@@ -79,8 +79,11 @@ struct FieldChunk {
 };
 struct ShapeKernels {
     // The targets' parts: gt (3 per sorted target, d/dt) and gq (3, d/dq, at Neumann rows), with
-    // the operators' lists (tc; dense if null).
-    void (*targets)(const Data&, const TreeCode* tc, const ShapeSeeds&, double* gt, double* gq);
+    // the operators' lists (tc; dense if null). tq (3 per sorted target) gains the moment about
+    // each wake strip's end a (cluster of strips: centre) of the target's part of the pair's
+    // derivatives, (t - a) x d/dt + q x d/dq: the rotation identity's terms, pair by pair.
+    void (*targets)(const Data&, const TreeCode* tc, const ShapeSeeds&, double* gt, double* gq,
+                    double* tq);
     // The sources': gv (9 per sorted panel, d/dv_k) and gs (6 per strip, d/da and d/db) from the
     // near field, and the cotangents of the moments of the far field's clusters, L and SL (as the
     // transposes form them, weighted by lambda), by the lists turned around (v).
@@ -88,8 +91,9 @@ struct ShapeKernels {
                     double* gv, double* gs, double* L, double* SL);
     // The field's, a chunk at a time: the points' (gx, 3 per point of the chunk) by its lists l,
     // and the sources' (gv, gs, and the clusters' L and SL weighted by w) by them turned around.
+    // tq (3 per point) gains, as targets', the strips' (x - a) x d/dx + w x v_strip.
     void (*field_points)(const Data&, const TreeCode* tc, const FieldLists* l,
-                         const FieldChunk& f, const ShapeSeeds&, double* gx);
+                         const FieldChunk& f, const ShapeSeeds&, double* gx, double* tq);
     void (*field_sources)(const Data&, const TreeCode* tc, const InverseLists* v,
                           const FieldChunk& f, const ShapeSeeds&, double* gv, double* gs,
                           double* L, double* SL);

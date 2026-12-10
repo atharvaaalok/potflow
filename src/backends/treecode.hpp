@@ -212,10 +212,11 @@ void strip_moments_transposed(const PanelData& d, const TreeCode& t, const doubl
 // vector's moments (per node; changed: pushed down to the leaves), gv (9 per sorted panel) gains
 // each panel's d/dv_k of L_leaf . (sigma_j source layer - mu_j doublet layer), its integrals about
 // its leaf's centre differentiated (pf::panel_integrals). Given the strip clusters' SL, gs (6 per
-// strip) gains d/da and d/db of -sw_j SL_a . (strip j's moments about a) for each cluster a.
+// strip) gains d/da and d/db of -sw_j SL_a . (strip j's moments about a) for each cluster a, and
+// the result is the sum of their moments about a's centre, (a_j - c) x d/da + (b_j - c) x d/db.
 void tree_moments_shape(const PanelData& d, const TreeCode& t, double* L, const float* mu,
                         const float* sigma, double* gv);
-void strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL, const float* sw,
-                         double* gs);
+Vec3d strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL,
+                          const float* sw, double* gs);
 
 }  // namespace potflow::detail
