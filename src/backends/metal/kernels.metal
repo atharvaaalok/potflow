@@ -647,7 +647,7 @@ struct MomentParams {
     uint n;
     uint nodes;
     uint k;
-    uint doublet;
+    uint doublet;  // 0: sources, 1: doublets, 2 (k = 1): doublets of s less sources of sigma
 };
 
 inline pf::Moments<float> load_moments(device const float* p) {
@@ -664,37 +664,46 @@ inline void store_moments(device float* p, pf::Moments<float> m) {
     }
 }
 
-// The leaves' moments from their panels' integrals of h^k (basis, n x terms): one thread per leaf
-// and vector.
+// The leaves' moments from their panels' integrals of h^k about the leaf's centre
+// (pf::panel_integrals): one thread per leaf and vector.
 kernel void pf_leaf_moments(device const uint* leaves [[buffer(0)]],
                             device const uint2* range [[buffer(1)]],
-                            device const float* basis [[buffer(2)]],
+                            device const float4* centre [[buffer(2)]],
                             device const PanelRecord* panels [[buffer(3)]],
                             device const float* area [[buffer(4)]],
                             device const float* s [[buffer(5)]],
                             device float* moments [[buffer(6)]],
                             constant MomentParams& mp [[buffer(7)]],
+                            device const float* sigma [[buffer(8)]],
                             uint idx [[thread_position_in_grid]]) {
     if (idx >= mp.count * mp.k) {
         return;
     }
     const uint q = idx / mp.k, c = idx % mp.k, a = leaves[q];
     const uint2 r = range[q];
+    const float4 cc = centre[a];
     pf::Moments<float> acc;
     for (uint i = 0; i < pf::kExpansionTerms; ++i) {
         acc.m[i] = 0.0f;
     }
     for (uint j = r.x; j < r.y; ++j) {
-        pf::Moments<float> layer = load_moments(basis + j * pf::kExpansionTerms);
-        if (mp.doublet != 0) {
-            const float inv = 1.0f / area[j];
-            device const PanelRecord& p = panels[j];
-            layer = pf::doublet_moments(make_v3(p.area[0] * inv, p.area[1] * inv, p.area[2] * inv),
-                                        layer);
-        }
+        device const PanelRecord& p = panels[j];
+        const float aj = area[j];
+        const pf::Moments<float> b = pf::panel_integrals(
+            make_v3(p.c[0] - cc.x, p.c[1] - cc.y, p.c[2] - cc.z), v3(p.o0), v3(p.o1), v3(p.o2), aj);
         const float sj = s[c * mp.n + j];
-        for (uint i = 0; i < pf::kExpansionTerms; ++i) {
-            acc.m[i] = metal::fma(sj, layer.m[i], acc.m[i]);
+        if (mp.doublet == 0) {
+            for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+                acc.m[i] = metal::fma(sj, b.m[i], acc.m[i]);
+            }
+        } else {
+            const float inv = 1.0f / aj;
+            const pf::Moments<float> layer =
+                pf::doublet_moments(make_v3(p.area[0] * inv, p.area[1] * inv, p.area[2] * inv), b);
+            const float sg = mp.doublet == 2 ? sigma[j] : 0.0f;
+            for (uint i = 0; i < pf::kExpansionTerms; ++i) {
+                acc.m[i] = metal::fma(sj, layer.m[i], metal::fma(-sg, b.m[i], acc.m[i]));
+            }
         }
     }
     store_moments(moments + (c * mp.nodes + a) * pf::kExpansionTerms, acc);

@@ -168,7 +168,7 @@ public:
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)),
           neumann_from_(d_.npad), field_theta_(field_theta(options)) {
         if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
-            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
+            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta, kTreeLists));
             const TreeCode& t = *tree_;
             upload_clusters(t);
             far_offset_ = buffer(t.far_offset.data(), t.far_offset.size() * sizeof(std::uint32_t));
@@ -176,10 +176,6 @@ public:
             near_offset_ =
                 buffer(t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
             near_ = buffer(t.near.data(), t.near.size() * sizeof(std::uint32_t));
-            basis_ = buffer(t.basis.data(), t.basis.size() * sizeof(float));
-            leaves_ = buffer(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
-            leaf_range_ = buffer(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
-            level_ = buffer(t.level.data(), t.level.size() * sizeof(std::uint32_t));
             params_.nodes = static_cast<std::uint32_t>(t.nodes);
             // The strip lists as one array: far offsets, near offsets, far, near.
             const std::size_t groups = t.strip_far_offset.size() - 1;
@@ -332,16 +328,9 @@ private:
     // sigma_, into out_ in the points' order: the points sorted in Morton order, as six arrays.
     void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m) {
         const FieldPoints fp = sort_points(points, m, floats(points_, 6 * field_padded(m)));
-        const std::size_t size = t.nodes * kTreeTerms;
-        std::vector<float> ms(size);
-        float* mo = floats(field_moments_, size);
-        tree_moments(d_, t, static_cast<const float*>(s_.contents), 1, true, mo, work_);
-        tree_moments(d_, t, static_cast<const float*>(sigma_.contents), 1, false, ms.data(), work_);
+        ensure(field_moments_, t.nodes * kTreeTerms * sizeof(float));
         ensure(field_order_, fp.m * sizeof(std::uint32_t));
         std::memcpy(field_order_.contents, fp.order.data(), fp.m * sizeof(std::uint32_t));
-        for (std::size_t i = 0; i < size; ++i) {
-            mo[i] -= ms[i];
-        }
         ensure(field_part_, fp.mpad);
         std::memcpy(field_part_.contents, fp.part.data(), fp.mpad);
         strip_moments(d_, t, static_cast<const float*>(sw_.contents), 1,
@@ -352,13 +341,20 @@ private:
         run(dev_.velocity_tree, nullptr, static_cast<int>(fp.mpad), 1,
             {panels_, points_, s_, sigma_, sw_, strips_, area_, out_, nil, centre_, left_, right_,
              range_, field_order_, field_moments_, nil, nil, nil, field_part_, strip_centre_,
-             strip_child_, strip_range_, strip_moments_});  // 15-17: the targets' (run)
+             strip_child_, strip_range_, strip_moments_},  // 15-17: the targets' (run)
+            [&](id<MTLComputeCommandEncoder> enc) {
+                encode_moments(enc, t, 1, 2, field_moments_);  // doublets less sources
+            });
     }
 
-    // The clusters on the GPU, for the operators' kernels and the flow field's tree walk: centres
-    // and radii, children and panel ranges; and the panels' areas.
+    // The clusters on the GPU, for the operators' kernels, the upward pass and the flow field's
+    // tree walk: centres and radii, children, panel ranges, leaves and levels; and the panels'
+    // areas.
     void upload_clusters(const TreeCode& t) {
         centre_ = buffer(t.center.data(), t.center.size() * sizeof(float));
+        leaves_ = buffer(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
+        leaf_range_ = buffer(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
+        level_ = buffer(t.level.data(), t.level.size() * sizeof(std::uint32_t));
         left_ = buffer(t.left.data(), t.left.size() * sizeof(std::int32_t));
         right_ = buffer(t.right.data(), t.right.size() * sizeof(std::int32_t));
         std::vector<std::uint32_t> range(2 * t.nodes);
@@ -392,7 +388,7 @@ private:
             return tree_.get();
         }
         if (!field_tree_) {
-            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, kTreeBasis));
+            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, 0));
             upload_clusters(*field_tree_);
         }
         return field_tree_.get();
@@ -472,12 +468,14 @@ private:
     // Encodes kernel ps over n x splits threads, or with ps nil operator kernel `which` for n
     // vectors (dispatch), with the buffers at their indices in the list (nil: none) and the
     // parameters at 8, and waits for it.
+    template <class Before>
     void run(id<MTLComputePipelineState> ps, Kernels which, int n, std::size_t splits,
-             std::initializer_list<id<MTLBuffer>> buffers) {
+             std::initializer_list<id<MTLBuffer>> buffers, Before&& before) {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc =
                 [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            before(enc);
             NSUInteger index = 0;
             for (id<MTLBuffer> b : buffers) {
                 if (b != nil) {
@@ -503,65 +501,57 @@ private:
             }
         }
     }
+    void run(id<MTLComputePipelineState> ps, Kernels which, int n, std::size_t splits,
+             std::initializer_list<id<MTLBuffer>> buffers) {
+        run(ps, which, n, splits, buffers, [](id<MTLComputeCommandEncoder>) {});
+    }
 
-    // Encodes in one command buffer the treecode's upward pass for the k strength vectors in s_
-    // (the leaves' moments, then the other nodes a level at a time from the deepest) and then tree
-    // kernel `which` (dispatch), with the buffers at their indices in the list; and waits.
+    // Encodes the treecode's upward pass for tree t (the clusters upload_clusters put on the GPU)
+    // into moments (vector, node, term): for the k strength vectors in s_, sources (mode 0) or
+    // doublets (1), or for the flow field doublets of s_ less sources of sigma_ (2, k = 1); the
+    // leaves', then the other nodes' a level at a time from the deepest.
+    void encode_moments(id<MTLComputeCommandEncoder> enc, const TreeCode& t, int k,
+                        std::uint32_t mode, id<MTLBuffer> moments) {
+        struct MomentParams {
+            std::uint32_t count, n, nodes, k, doublet;
+        } mp{static_cast<std::uint32_t>(t.leaves.size()), static_cast<std::uint32_t>(d_.n),
+             static_cast<std::uint32_t>(t.nodes), static_cast<std::uint32_t>(k), mode};
+        [enc setComputePipelineState:dev_.leaf_moments];
+        NSUInteger index = 0;
+        for (id<MTLBuffer> b : {leaves_, leaf_range_, centre_, panels_, area_, s_, moments}) {
+            [enc setBuffer:b offset:0 atIndex:index++];
+        }
+        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+        [enc setBuffer:(mode == 2 ? sigma_ : s_) offset:0 atIndex:8];
+        [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:dev_.shift_moments];
+        index = 0;
+        for (id<MTLBuffer> b : {level_, left_, right_, centre_, moments}) {
+            [enc setBuffer:b offset:0 atIndex:index++];
+        }
+        for (std::size_t lv = 0; lv + 1 < t.level_offset.size(); ++lv) {
+            mp.count = t.level_offset[lv + 1] - t.level_offset[lv];
+            [enc setBufferOffset:t.level_offset[lv] * sizeof(std::uint32_t) atIndex:0];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+    }
+
+    // Runs, in one command buffer, the upward pass for the k strength vectors in s_ into moments_
+    // and then tree kernel `which` (dispatch), with the buffers at their indices in the list.
     // The moments buffer must be large enough already (ensure_moments): the list holds it.
     void ensure_moments(int k) {
         ensure(moments_, static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms * sizeof(float));
     }
     void run_tree(Kernels which, int k, bool doublet,
                   std::initializer_list<id<MTLBuffer>> buffers) {
-        const TreeCode& t = *tree_;
-        struct MomentParams {
-            std::uint32_t count, n, nodes, k, doublet;
-        } mp{static_cast<std::uint32_t>(t.leaves.size()), static_cast<std::uint32_t>(d_.n),
-             static_cast<std::uint32_t>(t.nodes), static_cast<std::uint32_t>(k),
-             static_cast<std::uint32_t>(doublet)};
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc =
-                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            [enc setComputePipelineState:dev_.leaf_moments];
-            NSUInteger index = 0;
-            for (id<MTLBuffer> b : {leaves_, leaf_range_, basis_, panels_, area_, s_, moments_}) {
-                [enc setBuffer:b offset:0 atIndex:index++];
-            }
-            [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-            [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:dev_.shift_moments];
-            index = 0;
-            for (id<MTLBuffer> b : {level_, left_, right_, centre_, moments_}) {
-                [enc setBuffer:b offset:0 atIndex:index++];
-            }
-            for (std::size_t lv = 0; lv + 1 < t.level_offset.size(); ++lv) {
-                mp.count = t.level_offset[lv + 1] - t.level_offset[lv];
-                [enc setBufferOffset:t.level_offset[lv] * sizeof(std::uint32_t) atIndex:0];
-                [enc setBytes:&mp length:sizeof(mp) atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(mp.count * mp.k, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            }
-            index = 0;
-            for (id<MTLBuffer> b : buffers) {
-                if (b != nil) {
-                    [enc setBuffer:b offset:0 atIndex:index];
-                }
-                ++index;
-            }
-            bind_targets(enc);
-            dispatch(enc, which, k, tree_splits_);
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) {
-                throw std::runtime_error(std::string("potflow: Metal kernel failed: ") +
-                                         cb.error.localizedDescription.UTF8String);
-            }
-        }
+        run(nil, which, k, tree_splits_, buffers, [&](id<MTLComputeCommandEncoder> enc) {
+            encode_moments(enc, *tree_, k, doublet ? 1 : 0, moments_);
+        });
     }
 
     // y (k x m, original order) <- the sums over splits of the float-float results (sorted, laid
@@ -602,12 +592,10 @@ private:
     std::unique_ptr<TreeCode> tree_, field_tree_;
     id<MTLBuffer> centre_ = nil, far_offset_ = nil, far_ = nil, near_offset_ = nil, near_ = nil;
     id<MTLBuffer> area_ = nil, moments_ = nil;
-    id<MTLBuffer> basis_ = nil, leaves_ = nil, leaf_range_ = nil, left_ = nil, right_ = nil;
-    id<MTLBuffer> level_ = nil;
+    id<MTLBuffer> leaves_ = nil, leaf_range_ = nil, left_ = nil, right_ = nil, level_ = nil;
     id<MTLBuffer> range_ = nil, field_order_ = nil, field_moments_ = nil, field_part_ = nil;
     id<MTLBuffer> strip_centre_ = nil, strip_child_ = nil, strip_range_ = nil, strip_lists_ = nil;
     id<MTLBuffer> strip_moments_ = nil;
-    std::vector<double> work_;  // tree_moments' scratch
 };
 
 } // namespace
