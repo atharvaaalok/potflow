@@ -384,11 +384,15 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
 
     // The adjoint: A^T lambda = mubar, all conditions together.
     std::vector<double> lambda(kk * n, 0.0);
-    if (inherited.k == kk && inherited.lambda.size() == lambda.size()) {
+    const bool warm = inherited.k == kk && inherited.lambda.size() == lambda.size();
+    if (warm) {
         lambda = inherited.lambda;
     }
+    std::unique_ptr<detail::Krylov> kr =
+        operators.krylov_transposed(rhs.data(), warm ? lambda.data() : nullptr,
+                                    static_cast<int>(kk), detail::GmresOptions{}.restart, radius);
     std::function<detail::BlockOperator()> make;
-    if (radius > 0) {
+    if (!kr && radius > 0) {
         make = [this, &operators] {
             if (detail::BlockOperator m = operators.preconditioner_transposed(radius)) {
                 return m;
@@ -401,10 +405,14 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
             });
         };
     }
-    const std::unique_ptr<detail::Krylov> kr = detail::make_host_krylov(
-        n, static_cast<int>(kk), detail::GmresOptions{}.restart,
-        [&operators](const double* x, double* y, int k) { operators.apply_transposed(x, y, k); },
-        rhs.data(), lambda.data(), std::move(make));
+    if (!kr) {
+        kr = detail::make_host_krylov(
+            n, static_cast<int>(kk), detail::GmresOptions{}.restart,
+            [&operators](const double* x, double* y, int k) {
+                operators.apply_transposed(x, y, k);
+            },
+            rhs.data(), lambda.data(), std::move(make));
+    }
     const detail::GmresStats stats = run(*kr, static_cast<int>(kk));
     kr->solution(lambda.data());
     last.lambda = lambda;

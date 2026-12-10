@@ -124,6 +124,13 @@ public:
     // A preconditioner for A^T, as preconditioner's for A (built by that call if need be). Empty:
     // the host's ILU, transposed.
     virtual BlockOperator preconditioner_transposed(double /*radius*/) { return {}; }
+    // As krylov, for the adjoint systems A^T x = b from x0 (k vectors; null: zero), preconditioned
+    // by M^-T. Null if the backend has none: GMRES then runs on the host.
+    virtual std::unique_ptr<Krylov> krylov_transposed(const double* /*b*/, const double* /*x0*/,
+                                                      int /*k*/, int /*restart*/,
+                                                      double /*radius*/) {
+        return nullptr;
+    }
     // Adds to out the derivatives of the sum AdjointSeeds describes (out sized by the caller).
     virtual void shape(const AdjointSeeds& /*seeds*/, ShapeGradient& /*out*/) { unsupported(); }
 
