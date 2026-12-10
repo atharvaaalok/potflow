@@ -157,6 +157,12 @@ struct FieldPoints {
 // The padded count for m points, and the points sorted, their coordinates into `into` (6 x the
 // padded count floats) if given: a GPU's own buffer, saving a copy.
 std::size_t field_padded(std::size_t m);
+// The bits of sort_points' keys for m points: each point's index in the lowest `index`, above
+// them its Morton code at `axis` bits an axis.
+struct MortonBits {
+    int index, axis;
+};
+MortonBits morton_bits(std::size_t m);
 FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into = nullptr);
 
 // Interaction lists for groups [g0, g1) of field points, as TreeCode's for its targets and with

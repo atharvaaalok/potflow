@@ -852,6 +852,247 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     g[3 * i + 2] = acc[2] + part.z;
 }
 
+// ---- Field points sorted on the GPU as sort_points (src/backends/treecode.cpp) sorts them on the
+// host: Morton keys across the points' bounding box, each above its point's index in one word,
+// sorted by least-significant-digit radix sort a byte at a time; then the sorted points as float
+// pairs, their order, and their parts of their groups.
+
+namespace {
+
+constexpr unsigned kBoxBlocks = 64;          // blocks of the bounding box's first pass
+constexpr unsigned kDigits = 256;            // a pass's buckets: kGroup, a thread each
+constexpr unsigned kSortTile = 8 * kGroup;   // keys a block counts and scatters in a pass
+static_assert(kDigits == kGroup);
+
+// x's lowest 21 bits spread to every third bit.
+__device__ __forceinline__ unsigned long long spread(unsigned long long x) {
+    x &= 0x1fffffull;
+    x = (x | x << 32) & 0x1f00000000ffffull;
+    x = (x | x << 16) & 0x1f0000ff0000ffull;
+    x = (x | x << 8) & 0x100f00f00f00f00full;
+    x = (x | x << 4) & 0x10c30c30c30c30c3ull;
+    x = (x | x << 2) & 0x1249249249249249ull;
+    return x;
+}
+
+// The exclusive prefix sum of x over the block's kGroup threads, and in total their sum.
+__device__ __forceinline__ unsigned block_scan(unsigned x, unsigned& total) {
+    __shared__ unsigned warps[kGroup / 32];
+    const unsigned lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    unsigned v = x;
+    for (unsigned o = 1; o < 32; o <<= 1) {
+        const unsigned y = __shfl_up_sync(0xffffffffu, v, o);
+        v += lane >= o ? y : 0u;
+    }
+    if (lane == 31) {
+        warps[w] = v;
+    }
+    __syncthreads();
+    unsigned before = 0;
+    total = 0;
+    for (unsigned q = 0; q < kGroup / 32; ++q) {
+        const unsigned s = warps[q];
+        before += q < w ? s : 0u;
+        total += s;
+    }
+    __syncthreads();  // warps may be written again
+    return before + v - x;
+}
+
+}  // namespace
+
+// The bounding boxes of shares of the m points p (x, y, z): block b's low and high corners at
+// box[6 b ..]. Grid: kBoxBlocks.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_points_box(const double* __restrict__ p, unsigned m, double* __restrict__ box) {
+    double v[6] = {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < m; i += gridDim.x * blockDim.x) {
+#pragma unroll
+        for (unsigned k = 0; k < 3; ++k) {
+            const double x = p[3 * i + k];
+            v[k] = fmin(v[k], x);
+            v[k + 3] = fmax(v[k + 3], x);
+        }
+    }
+    __shared__ double part[kGroup / 32][6];
+#pragma unroll
+    for (unsigned k = 0; k < 6; ++k) {
+        for (int o = 16; o > 0; o >>= 1) {
+            const double x = __shfl_xor_sync(0xffffffffu, v[k], o);
+            v[k] = k < 3 ? fmin(v[k], x) : fmax(v[k], x);
+        }
+        if ((threadIdx.x & 31) == 0) {
+            part[threadIdx.x >> 5][k] = v[k];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 6) {
+        const unsigned k = threadIdx.x;
+        double x = part[0][k];
+        for (unsigned w = 1; w < kGroup / 32; ++w) {
+            x = k < 3 ? fmin(x, part[w][k]) : fmax(x, part[w][k]);
+        }
+        box[6 * blockIdx.x + k] = x;
+    }
+}
+
+// Each point's key: its Morton code at `bits` bits an axis across the box (box's kBoxBlocks
+// shares'), above its index's index_bits bits.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_points_keys(const double* __restrict__ p, unsigned m, const double* __restrict__ box,
+                   unsigned bits, unsigned index_bits, unsigned long long* __restrict__ key) {
+    static_assert(kBoxBlocks == 64);
+    __shared__ double b[6];
+    if (threadIdx.x < 32) {  // a warp: two of the shares a lane
+#pragma unroll
+        for (unsigned k = 0; k < 6; ++k) {
+            const double x0 = box[6 * threadIdx.x + k], x1 = box[6 * (threadIdx.x + 32) + k];
+            double x = k < 3 ? fmin(x0, x1) : fmax(x0, x1);
+            for (int o = 16; o > 0; o >>= 1) {
+                const double y = __shfl_xor_sync(0xffffffffu, x, o);
+                x = k < 3 ? fmin(x, y) : fmax(x, y);
+            }
+            b[k] = x;
+        }
+    }
+    __syncthreads();
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) {
+        return;
+    }
+    const double span = fmax(fmax(b[3] - b[0], b[4] - b[1]), fmax(b[5] - b[2], 1e-300));
+    const double scale = ldexp(1.0, static_cast<int>(bits)) / span * (1 - 1e-12);
+    const auto q = [&](unsigned k) {
+        return spread(static_cast<unsigned long long>((p[3 * i + k] - b[k]) * scale));
+    };
+    key[i] = (q(0) << 2 | q(1) << 1 | q(2)) << index_bits | i;
+}
+
+// Each tile of kSortTile keys' count of each digit, (key >> shift) & 255, at
+// count[digit * tiles + tile]. Grid: the tiles.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_sort_count(const unsigned long long* __restrict__ key, unsigned m, unsigned shift,
+                  unsigned* __restrict__ count) {
+    __shared__ unsigned h[kDigits];
+    h[threadIdx.x] = 0;
+    __syncthreads();
+    const unsigned b = blockIdx.x * kSortTile, e = min(b + kSortTile, m);
+    for (unsigned i = b + threadIdx.x; i < e; i += kGroup) {
+        atomicAdd(&h[static_cast<unsigned>(key[i] >> shift) & (kDigits - 1)], 1u);
+    }
+    __syncthreads();
+    count[threadIdx.x * gridDim.x + blockIdx.x] = h[threadIdx.x];
+}
+
+// Each digit's row of count (tiles long) <- its exclusive prefix sums, and total[digit] <- its
+// sum. Grid: kDigits.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_sort_scan(unsigned* __restrict__ count, unsigned tiles, unsigned* __restrict__ total) {
+    unsigned* __restrict__ row = count + blockIdx.x * tiles;
+    unsigned carry = 0;
+    for (unsigned c = 0; c < tiles; c += kGroup) {
+        const unsigned i = c + threadIdx.x;
+        const unsigned x = i < tiles ? row[i] : 0u;
+        unsigned sum;
+        const unsigned before = block_scan(x, sum);
+        if (i < tiles) {
+            row[i] = carry + before;
+        }
+        carry += sum;
+    }
+    if (threadIdx.x == 0) {
+        total[blockIdx.x] = carry;
+    }
+}
+
+// The keys of each tile to their places (the keys of lower digits, then of the digit in earlier
+// tiles: pf_sort_scan's total and offset), in their order: each warp ranks its keys among those
+// of its digit (__match_any_sync), after the earlier warps' and chunks' of the tile. Grid: the
+// tiles.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_sort_scatter(const unsigned long long* __restrict__ key, unsigned m, unsigned shift,
+                    const unsigned* __restrict__ offset, const unsigned* __restrict__ total,
+                    unsigned long long* __restrict__ out) {
+    constexpr unsigned W = kGroup / 32;
+    __shared__ unsigned run[kDigits];        // where the tile's next key of each digit goes
+    __shared__ unsigned count[W][kDigits];  // the chunk's keys of each digit, by warp
+    const unsigned lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    unsigned all;
+    run[threadIdx.x] =
+        block_scan(total[threadIdx.x], all) + offset[threadIdx.x * gridDim.x + blockIdx.x];
+    for (unsigned q = 0; q < W; ++q) {
+        count[q][threadIdx.x] = 0;
+    }
+    __syncthreads();
+    const unsigned b = blockIdx.x * kSortTile;
+    for (unsigned c = b; c < min(b + kSortTile, m); c += kGroup) {
+        const unsigned i = c + threadIdx.x;
+        const bool in = i < m;
+        const unsigned long long k = in ? key[i] : 0;
+        const unsigned d = in ? static_cast<unsigned>(k >> shift) & (kDigits - 1) : kDigits;
+        const unsigned peers = __match_any_sync(0xffffffffu, d);
+        const auto rank = static_cast<unsigned>(__popc(peers & ((1u << lane) - 1)));
+        if (in && rank == 0) {
+            count[w][d] = static_cast<unsigned>(__popc(peers));
+        }
+        __syncthreads();
+        if (in) {
+            unsigned at = run[d] + rank;
+            for (unsigned q = 0; q < w; ++q) {
+                at += count[q][d];
+            }
+            out[at] = k;
+        }
+        __syncthreads();
+        unsigned t = 0;
+        for (unsigned q = 0; q < W; ++q) {
+            t += count[q][threadIdx.x];
+            count[q][threadIdx.x] = 0;
+        }
+        run[threadIdx.x] += t;
+        __syncthreads();
+    }
+}
+
+// From the sorted keys: the S (a multiple of 32) sorted points, the last repeated, as six float
+// arrays (x, y, z, then their rounding errors); the order (sorted position -> point) of the m;
+// and each one's part of its group of 32: the runs in the same child of the smallest octree cell
+// that holds the group.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_points_finish(const double* __restrict__ p, const unsigned long long* __restrict__ key,
+                     unsigned m, unsigned S, unsigned index_bits, float* __restrict__ xyz,
+                     unsigned* __restrict__ order, unsigned char* __restrict__ part) {
+    const unsigned s = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
+    if (s >= S) {
+        return;  // whole warps
+    }
+    const unsigned long long k = key[min(s, m - 1)];
+    const auto o = static_cast<unsigned>(k & ((1ull << index_bits) - 1));
+    if (s < m) {
+        order[s] = o;
+    }
+#pragma unroll
+    for (unsigned a = 0; a < 3; ++a) {
+        const double x = p[3 * o + a];
+        const float hi = static_cast<float>(x);
+        xyz[a * S + s] = hi;
+        xyz[(a + 3) * S + s] = static_cast<float>(x - hi);
+    }
+    const unsigned long long z = k >> index_bits;
+    const unsigned last = min(s - lane + 32, m) - 1 - (s - lane);
+    const unsigned long long diff =
+        __shfl_sync(0xffffffffu, z, 0) ^ __shfl_sync(0xffffffffu, z, static_cast<int>(last));
+    unsigned q = 0;
+    if (diff != 0) {
+        const unsigned shift = static_cast<unsigned>(63 - __clzll(static_cast<long long>(diff)))
+                               / 3 * 3;
+        const unsigned long long prev = __shfl_up_sync(0xffffffffu, z, 1);
+        const bool step = lane > 0 && s < m && (z >> shift) != (prev >> shift);
+        q = static_cast<unsigned>(__popc(__ballot_sync(0xffffffffu, step) & ((2u << lane) - 1)));
+    }
+    part[s] = static_cast<unsigned char>(q);
+}
+
 // ---- The velocity at field points by the treecode, as Metal's pf_velocity_tree: one thread per
 // point, the points sorted in Morton order so that the 32 of a warp lie close together. The warp
 // walks the tree itself, with no interaction lists, and takes the same path in every lane: a

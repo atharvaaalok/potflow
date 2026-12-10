@@ -578,6 +578,13 @@ void radix_sort(std::vector<std::uint64_t>& key, int lo, int hi) {
 
 std::size_t field_padded(std::size_t m) { return (m + kTreeGroup - 1) / kTreeGroup * kTreeGroup; }
 
+// A cell per point and three levels finer: groups come out as compact as with 21 bits an axis, in
+// fewer passes of the sort (a million points: 10 bits, three passes for six).
+MortonBits morton_bits(std::size_t m) {
+    const int index = std::max(1, static_cast<int>(std::bit_width(m - 1)));
+    return {index, std::min(std::clamp((index + 2) / 3 + 3, 4, 21), (64 - index) / 3)};
+}
+
 FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
     FieldPoints p;
     p.m = m;
@@ -602,12 +609,10 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
         lo = {std::min(lo.x, clo[c].x), std::min(lo.y, clo[c].y), std::min(lo.z, clo[c].z)};
         hi = {std::max(hi.x, chi[c].x), std::max(hi.y, chi[c].y), std::max(hi.z, chi[c].z)};
     }
-    // Morton (Z-order) keys of the points quantised across their bounding box, to about a cell per
-    // point and three levels finer: groups come out as compact as with 21 bits an axis, in fewer
-    // passes of the sort (a million points: 10 bits, three passes for six). Each above its point's
-    // index, in one word: the sort moves 8 bytes a point, and equal keys keep the points' order.
-    const int index_bits = std::max(1, static_cast<int>(std::bit_width(m - 1)));
-    const int bits = std::min(std::clamp((index_bits + 2) / 3 + 3, 4, 21), (64 - index_bits) / 3);
+    // Morton (Z-order) keys of the points quantised across their bounding box (morton_bits), each
+    // above its point's index, in one word: the sort moves 8 bytes a point, and equal keys keep
+    // the points' order.
+    const auto [index_bits, bits] = morton_bits(m);
     const double span = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-300});
     const double scale = std::ldexp(1.0, bits) / span * (1 - 1e-12);
     std::vector<std::uint64_t> key(m);

@@ -43,6 +43,9 @@ constexpr int kMaxBasis = 64;              // GMRES's restart + 1, at most, as i
 constexpr std::size_t kPanelWidth = 16;    // columns the block LU factors at a time, as there
 // The block preconditioner's cores and cap (src/backends/blocks.hpp); the cap keeps the LU's
 // staging within the 48 KB of shared memory every GPU gives a block.
+// Sorting field points (kernels.cu's): partial bounding boxes, buckets of a pass of the radix
+// sort, and keys a block counts and scatters.
+constexpr std::size_t kBoxBlocks = 64, kDigits = 256, kSortTile = 8 * kGroup;
 constexpr std::size_t kBlockCore = 256;
 constexpr std::size_t kBlockCap = 384;
 static_assert((2 * kBlockCap - kPanelWidth) * kPanelWidth * sizeof(float) + 256 <= 48 * 1024);
@@ -136,6 +139,8 @@ struct Device {
     Operators plain, sheets;  // without and with Neumann rows
     CUfunction leaf_moments = nullptr, shift_moments = nullptr, strip_moments = nullptr;
     CUfunction velocity = nullptr, velocity_tree = nullptr;
+    CUfunction points_box = nullptr, points_keys = nullptr, points_finish = nullptr;
+    CUfunction sort_count = nullptr, sort_scan = nullptr, sort_scatter = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
     CUfunction to_float = nullptr, strip_strengths = nullptr, pair_omega = nullptr,
                correct = nullptr;
@@ -208,6 +213,12 @@ struct Device {
         const std::pair<CUfunction*, const char*> named[] = {
             {&velocity, "pf_velocity"},
             {&velocity_tree, "pf_velocity_tree"},
+            {&points_box, "pf_points_box"},
+            {&points_keys, "pf_points_keys"},
+            {&points_finish, "pf_points_finish"},
+            {&sort_count, "pf_sort_count"},
+            {&sort_scan, "pf_sort_scan"},
+            {&sort_scatter, "pf_sort_scatter"},
             {&leaf_moments, "pf_leaf_moments"},
             {&shift_moments, "pf_shift_moments"},
             {&strip_moments, "pf_strip_moments"},
@@ -381,10 +392,11 @@ public:
           fix_col_(dev), fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev),
           near_offset_(dev), near_(dev), area_(dev), moments_(dev), leaves_(dev),
           leaf_range_(dev), left_(dev), right_(dev), level_(dev), range_(dev), field_points_(dev),
-          field_order_(dev), field_part_(dev), field_source_(dev), strip_upper_(dev),
+          field_order_(dev), field_part_(dev), field_source_(dev), field_raw_(dev),
+          field_box_(dev), field_key_(dev), field_key2_(dev), field_count_(dev), strip_upper_(dev),
           strip_lower_(dev), strip_centre_(dev), strip_lists_(dev), strip_child_(dev),
           strip_range_(dev), strip_table_offset_(dev), strip_table_(dev), strip_moments_(dev),
-          hs_(dev), hsw_(dev), hpts_(dev), hout_(dev) {
+          hs_(dev), hsw_(dev), hout_(dev) {
         // Small problems split each target's panel sum over several blocks, so that the GPU has
         // about twice the threads it can hold resident.
         splits_ = std::clamp<std::size_t>(2 * dev.threads / d_.npad, 1,
@@ -558,11 +570,11 @@ private:
     // the points in Morton order, as six arrays, and the clusters' moments of both layers.
     FieldArgs field_args(const TreeCode& t, const Vec3d* points, std::size_t m, CUdeviceptr mu,
                          CUdeviceptr sigma, CUdeviceptr sw) {
-        const FieldPoints fp = sort_points(points, m, hpts_.ensure(6 * field_padded(m)));
         FieldArgs fa{};
-        fa.points = field_points_.upload(fp.xyz, 6 * fp.mpad * sizeof(float));
-        fa.order = field_order_.upload(fp.order);
-        fa.part = field_part_.upload(fp.part);
+        const std::size_t S = sort_field_points(points, m);
+        fa.points = field_points_.get();
+        fa.order = field_order_.get();
+        fa.part = field_part_.get();
         fa.centre = tree_args_.centre;
         fa.left = left_.get();
         fa.right = right_.get();
@@ -572,7 +584,7 @@ private:
         compute_moments(t, mu, 1, true, moments_);
         fa.doublet = moments_.get();
         fa.area = area_.get();
-        fa.stride = static_cast<std::uint32_t>(fp.mpad);
+        fa.stride = static_cast<std::uint32_t>(S);
         fa.theta = static_cast<float>(t.theta);
         compute_strip_moments(t, sw, 1);
         fa.strip_centre = tree_args_.strip_centre;
@@ -583,6 +595,46 @@ private:
         fa.strip_theta = static_cast<float>(t.theta * kStripTheta);
         std::memcpy(fa.frame, t.frame, sizeof(fa.frame));
         return fa;
+    }
+
+    // The m field points sorted on the GPU as sort_points sorts them on the host (pf_points_box,
+    // pf_points_keys, a pass of pf_sort_count, pf_sort_scan and pf_sort_scatter a byte of the keys,
+    // and pf_points_finish), into field_points_ (six float arrays), field_order_ and field_part_.
+    // Returns their padded count. (L40S, a million points: 0.3 ms, against 23 to 27 on the 4
+    // vCPUs of a g6e.xlarge.)
+    std::size_t sort_field_points(const Vec3d* points, std::size_t m) {
+        static_assert(sizeof(Vec3d) == 3 * sizeof(double));
+        const std::size_t S = field_padded(m), tiles = (m + kSortTile - 1) / kSortTile;
+        const MortonBits mb = morton_bits(m);
+        auto mm = static_cast<std::uint32_t>(m), SS = static_cast<std::uint32_t>(S);
+        auto index_bits = static_cast<std::uint32_t>(mb.index);
+        auto bits = static_cast<std::uint32_t>(mb.axis);
+        auto nt = static_cast<std::uint32_t>(tiles);
+        CUdeviceptr p = field_raw_.upload(points, m * sizeof(Vec3d));
+        CUdeviceptr box = field_box_.ensure(6 * kBoxBlocks * sizeof(double));
+        CUdeviceptr key = field_key_.ensure(m * sizeof(std::uint64_t));
+        CUdeviceptr out = field_key2_.ensure(m * sizeof(std::uint64_t));
+        CUdeviceptr count = field_count_.ensure(kDigits * (tiles + 1) * sizeof(std::uint32_t));
+        CUdeviceptr total = count + kDigits * tiles * sizeof(std::uint32_t);
+        void* box_args[] = {&p, &mm, &box};
+        run(dev_.points_box, kBoxBlocks, 1, box_args);
+        void* key_args[] = {&p, &mm, &box, &bits, &index_bits, &key};
+        run(dev_.points_keys, groups(m), 1, key_args);
+        for (std::uint32_t shift = index_bits; shift < index_bits + 3 * bits; shift += 8) {
+            void* count_args[] = {&key, &mm, &shift, &count};
+            run(dev_.sort_count, tiles, 1, count_args);
+            void* scan_args[] = {&count, &nt, &total};
+            run(dev_.sort_scan, kDigits, 1, scan_args);
+            void* scatter_args[] = {&key, &mm, &shift, &count, &total, &out};
+            run(dev_.sort_scatter, tiles, 1, scatter_args);
+            std::swap(key, out);
+        }
+        CUdeviceptr xyz = field_points_.ensure(6 * S * sizeof(float));
+        CUdeviceptr order = field_order_.ensure(m * sizeof(std::uint32_t));
+        CUdeviceptr part = field_part_.ensure(S);
+        void* finish_args[] = {&p, &key, &mm, &SS, &index_bits, &xyz, &order, &part};
+        run(dev_.points_finish, groups(S), 1, finish_args);
+        return S;
     }
 
     void set_current() const { dev_.check(dev_.api.cuCtxSetCurrent(dev_.ctx), "context"); }
@@ -890,11 +942,12 @@ private:
     DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;
     DeviceBuffer leaves_, leaf_range_, left_, right_, level_, range_;
     DeviceBuffer field_points_, field_order_, field_part_, field_source_;
+    DeviceBuffer field_raw_, field_box_, field_key_, field_key2_, field_count_;
     DeviceBuffer strip_upper_, strip_lower_;
     DeviceBuffer strip_centre_, strip_lists_, strip_child_, strip_range_, strip_table_offset_;
     DeviceBuffer strip_table_, strip_moments_;
     std::unique_ptr<Blocks> blocks_;
-    HostBuffer<float> hs_, hsw_, hpts_;
+    HostBuffer<float> hs_, hsw_;
     HostBuffer<double> hout_;
     std::mutex mutex_;  // one operation at a time: the buffers are shared
 };
