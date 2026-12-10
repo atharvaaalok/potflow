@@ -152,8 +152,9 @@ def _cp_bar(fig, rect, suction, label=CP_LABEL):
     cb.ax.tick_params(length=0, labelsize=9.5)
 
 
-def _figure(img, path, title, subtitle, suction, note=None):
-    """Puts a rendered image under a title, subtitle and note, with a cp colour bar below."""
+def _figure(img, path, title, subtitle, suction, note=None, bar=None):
+    """Puts a rendered image under a title, subtitle and note, with a cp colour bar below (or
+    bar(fig, rect)'s)."""
     h, w = img.shape[:2]
     width = 12.0
     head = 0.95 if note else 0.72
@@ -168,7 +169,8 @@ def _figure(img, path, title, subtitle, suction, note=None):
     fig.text(0.02, 1 - 0.48 / total, subtitle, fontsize=10.5, color=INK_2, va="top")
     if note:
         fig.text(0.02, 1 - 0.70 / total, note, fontsize=10.5, color=INK_2, va="top")
-    _cp_bar(fig, (0.28, 0.45 / total, 0.44, 0.13 / total), suction)
+    rect = (0.28, 0.45 / total, 0.44, 0.13 / total)
+    bar(fig, rect) if bar else _cp_bar(fig, rect, suction)
     fig.savefig(path, dpi=200, facecolor="white")
     plt.close(fig)
     print("wrote", path.relative_to(OUT.parent), flush=True)

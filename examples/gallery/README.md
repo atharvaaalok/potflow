@@ -27,6 +27,14 @@ beside gmsh's mesh: CL 0.25 and -3.4 against 0.55, with 24% and 11% of the surfa
 panels, which `potflow` warns of above 5%. It needs `pip install cadquery-ocp` and `run.py aircraft`
 first, and writes `output/aircraft_cad/`.
 
+`gradients.py` computes, for every case, the gradient of its lift coefficient with respect to every
+vertex of its mesh (one adjoint solve), checks it against finite differences along a smooth random
+deformation, and draws its size per unit area on the surface (`output/<case>/gradient.png`), and
+for the aircraft, its outward part across the wing against thin-airfoil theory
+(`gradient_section.png`). Bodies on the ground are solved alone above a symmetry plane, so that CL
+is their own lift. About four minutes on an M4 Max: the pictures integrate every panel pair exactly
+(see the script's notes); `python gradients.py --draw` redraws them from the files it wrote.
+
 ## What each case writes
 
 `output/<case>/`:
@@ -37,6 +45,8 @@ first, and writes `output/aircraft_cad/`.
   ratio to it and `cp = 1 - speed^2`.
 - `ground.vti` (buildings only): the wind 2 m above the ground, every metre.
 - `mesh.stl`, `summary.json` (panels, iterations, timings, forces).
+- From `gradients.py`: `gradient.vtp` (per vertex: `dCL_dx`, `dCL_dx_area`, `dCL_dn`) and
+  `gradient.json` (CL, timings, the finite-difference check).
 
 The flow fields come from `Solver.velocity_at(points, result)`, which evaluates the solved panels
 anywhere in the flow (73 billion panel-point pairs a second on the M4 Max GPU).
