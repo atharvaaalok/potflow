@@ -41,13 +41,9 @@ constexpr std::size_t kMaxNeumannSplits = 256;  // see CudaBackend::launch
 constexpr std::size_t kChunk = 8 * kGroup;  // elements per block in kernels.cu's reductions
 constexpr int kMaxBasis = 64;              // GMRES's restart + 1, at most, as in kernels.cu
 constexpr std::size_t kPanelWidth = 16;    // columns the block LU factors at a time, as there
-// The block preconditioner's cores and cap (src/backends/blocks.hpp); the cap keeps the LU's
-// staging within the 48 KB of shared memory every GPU gives a block.
 // Sorting field points (kernels.cu's): partial bounding boxes, buckets of a pass of the radix
 // sort, and keys a block counts and scatters.
 constexpr std::size_t kBoxBlocks = 64, kDigits = 256, kSortTile = 8 * kGroup;
-constexpr std::size_t kBlockCore = 256;
-constexpr std::size_t kBlockCap = 384;
 static_assert((2 * kBlockCap - kPanelWidth) * kPanelWidth * sizeof(float) + 256 <= 48 * 1024);
 
 struct Params {

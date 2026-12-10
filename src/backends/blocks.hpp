@@ -4,10 +4,10 @@
 // as trailing edges, where the upper and lower surfaces and the wake almost touch. Each block is a
 // cluster of the panels' k-d tree (its core) together with the panels near its panels; M^-1 r
 // solves the dense operator restricted to each block and keeps the solution on the block's core.
-// Batched dense algebra suits GPUs, and it needs fewer iterations than the near-field ILU(0) the
-// host uses (GMRES iterations, ILU(0) at radius 1 and 2 against blocks of at most 256 core
-// panels, reach 1, capped at 384: a 37k-panel wing 28 and 21 against 18, a light aircraft 42 and
-// 33 against 25, a 129k-panel wing 32 and 27 against 23). Without the cap, a wing tip's large
+// Batched dense algebra suits GPUs, and it needs fewer iterations than the near-field ILU(0) CPUs
+// use (GMRES iterations, ILU(0) at radius 1 and 2 against blocks of at most 256 core panels, reach
+// 1, capped at 384: a 37k-panel wing 28 and 21 against 18, a light aircraft 42 and 33 against 25, a
+// 129k-panel wing 32 and 27 against 23). Without the cap, a wing tip's large
 // panels reach thousands of small ones. The factors take 4 cap^2 bytes per block: 300 MB for the
 // 129k-panel wing's 500 blocks.
 #pragma once
@@ -19,6 +19,11 @@
 #include "backends/panel_data.hpp"
 
 namespace potflow::detail {
+
+// The GPUs' blocks: cores of at most kBlockCore panels, at most kBlockCap panels in all, which
+// keeps the CUDA LU's staging within the 48 KB of shared memory every GPU gives a block.
+constexpr std::size_t kBlockCore = 256;
+constexpr std::size_t kBlockCap = 384;
 
 struct BlockLayout {
     // Block b's panels are panel[offset[b] .. offset[b + 1]), sorted positions: its core, the
