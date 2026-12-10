@@ -4,14 +4,15 @@
 //
 // Each term is differentiated as the operators' kernels evaluate it, pair by pair: the same lists,
 // the same choice of exact kernel or point form. Dirichlet rows take closed forms (the gradient
-// kernels for targets, kernels/shape.hpp for vertices); Neumann rows take dual numbers through the
-// kernels themselves, in the pipelines with them compiled in. The targets' side gathers each
-// target's sources as the operators do, a thread per target; the sources' side gathers the
-// groups listing each leaf or strip as their transposes do (adjoint.metal), a SIMD-group per
-// chunk. Neither needs atomics. A target's own panel is left out (its terms are the host's).
+// kernels for targets, kernels/shape.hpp for vertices); Neumann rows, whose terms are derivatives
+// of those along q, take them on dual numbers with q their one tangent, in the pipelines with them
+// compiled in (the strips' few pairs, dual numbers through the kernels). The targets' side
+// gathers each target's sources as the operators do, a thread per target; the sources' side
+// gathers the groups listing each leaf or strip as their transposes do (adjoint.metal), a
+// SIMD-group per chunk. Neither needs atomics. A target's own panel is left out (its terms are
+// the host's).
 
 using D6 = pf::Dual<float, 6>;
-using D9 = pf::Dual<float, 9>;
 
 template <class T>
 inline V3<T> fixed3(V3<float> x) {
@@ -28,43 +29,6 @@ inline float3 derivative3(T x, int first) {
     return float3(x.d[first], x.d[first + 1], x.d[first + 2]);
 }
 inline float3 to3(V3<float> v) { return float3(v.x, v.y, v.z); }
-
-// A Neumann row's kernels from a panel whose vertices are at o0, o1, o2 from its reference point,
-// the target at dd from it: the derivatives along q of the doublet's and (source) the source's,
-// the exact kernels if near, else the point forms, as near_doublet, near_source, dipole and
-// point_source evaluate them.
-template <class T>
-struct PairT {
-    T doublet, source;
-};
-
-template <class T>
-inline PairT<T> neumann_pair(V3<T> dd, V3<T> q, V3<T> o0, V3<T> o1, V3<T> o2, bool near,
-                             bool source) {
-    const V3<T> area = pf::cross(o1 - o0, o2 - o0) * T(0.5f);
-    const V3<T> r = dd - (o0 + o1 + o2) * (T(1.0f) / T(3.0f));
-    const V3<T> d0 = o0 - dd, d1 = o1 - dd, d2 = o2 - dd;
-    const T inv = pf::pf_rsqrt(pf::dot(r, r));
-    const T inv3 = inv * inv * inv;
-    PairT<T> k;
-    if (near) {
-        k.doublet = pf::dot(q, pf::solid_angle_grad_d(d0, d1, d2));
-    } else {
-        k.doublet =
-            (pf::dot(q, area) - T(3.0f) * pf::dot(area, r) * pf::dot(q, r) * (inv * inv)) * inv3;
-    }
-    k.source = T(0.0f);
-    if (source) {
-        const T inv_a = pf::pf_rsqrt(pf::dot(area, area));
-        if (near) {
-            k.source =
-                pf::dot(q, pf::source_doublet_d(d0, d1, d2, area * inv_a, area).source_grad);
-        } else {
-            k.source = T(0.0f) - pf::dot(area, area) * inv_a * pf::dot(q, r) * inv3;
-        }
-    }
-    return k;
-}
 
 // ---- The targets' side: d/dt (st), d/dq at Neumann rows (sq), and the strips' terms' moments
 // about their own points (sm, for the wake direction's derivative), times lambda.
@@ -322,6 +286,63 @@ kernel void pf_shape_targets(device const PanelRecord* panels [[buffer(0)]],
 // each strip c.item (6), from the chunk's targets, times lambda. Out per chunk slot, as the
 // transposes'.
 
+// x moving along v: on D1 its tangent, on floats x alone.
+template <class T>
+inline V3<T> moving(float3 x, float3 v);
+template <>
+inline V3<float> moving<float>(float3 x, float3) {
+    return v3(x);
+}
+template <>
+inline V3<D1> moving<D1>(float3 x, float3 v) {
+    return along(x, v);
+}
+
+// d/dv_k of panel p's potentials times the strengths, sigma S - mu Omega, at target t (r = t - c;
+// the exact kernels if near, else the point forms, as the operators choose; aj its area as they
+// take it), kernels/shape.hpp's closed forms. On D1 with t moving along u, their derivatives
+// along u are the tangents: the d/dv_k of a Neumann row's term, u . grad (sigma S - mu Omega), for
+// u = q.
+template <class T>
+inline pf::VertexGrad<T> vertex_terms(device const PanelRecord& p, Target t, float3 r, float3 u,
+                                      float aj, bool near, float mu, float sigma) {
+    const float3 a = f3(p.area), z = float3(0.0f);
+    const V3<T> rv = moving<T>(r, u), av = moving<T>(a, z), normal = moving<T>(a * (1.0f / aj), z);
+    const V3<T> o0 = moving<T>(f3(p.o0), z), o1 = moving<T>(f3(p.o1), z),
+                o2 = moving<T>(f3(p.o2), z);
+    pf::VertexGrad<T> gd, gs;
+    if (mu != 0.0f) {
+        gd = pf::point_doublet_vertex_grad(rv, av, o0, o1, o2);
+    }
+    if (sigma != 0.0f) {
+        gs = pf::point_source_vertex_grad(rv, T(aj), normal, o0, o1, o2);
+    }
+    if (metal::simd_any(near)) {
+        if (near) {
+            // The vertices relative to the target, which moves along u.
+            const float3 dd = offset(t.t, t.tl, p);
+            const V3<T> d0 = moving<T>(f3(p.o0) - dd, -u), d1 = moving<T>(f3(p.o1) - dd, -u),
+                        d2 = moving<T>(f3(p.o2) - dd, -u);
+            if (mu != 0.0f) {
+                gd = pf::solid_angle_vertex_grad(d0, d1, d2);
+            }
+            if (sigma != 0.0f) {
+                gs = pf::source_vertex_grad(d0, d1, d2, normal, av);
+            }
+        }
+    }
+    pf::VertexGrad<T> g;
+    g.v0 = g.v1 = g.v2 = moving<T>(z, z);
+    if (mu != 0.0f) {
+        g.v0 = gd.v0 * T(-mu), g.v1 = gd.v1 * T(-mu), g.v2 = gd.v2 * T(-mu);
+    }
+    if (sigma != 0.0f) {
+        g.v0 = g.v0 + gs.v0 * T(sigma), g.v1 = g.v1 + gs.v1 * T(sigma);
+        g.v2 = g.v2 + gs.v2 * T(sigma);
+    }
+    return g;
+}
+
 kernel void pf_shape_sources(device const Chunk* chunks [[buffer(0)]],
                              device const uint* list [[buffer(1)]],
                              device const uint2* range [[buffer(2)]],
@@ -352,8 +373,6 @@ kernel void pf_shape_sources(device const Chunk* chunks [[buffer(0)]],
             device const PanelRecord& p = panels[j];
             const float3 a = f3(p.area);
             const float aj = prm.dense != 0 ? metal::precise::sqrt(metal::dot(a, a)) : area[j];
-            const V3<float> o0 = v3(f3(p.o0)), o1 = v3(f3(p.o1)), o2 = v3(f3(p.o2));
-            const V3<float> normal = v3(a) * (1.0f / aj);
             for (uint e = c.begin; e < c.end; ++e) {
                 const uint i = list[e] * 32 + lane;
                 const float lam = lambda[i];
@@ -364,40 +383,15 @@ kernel void pf_shape_sources(device const Chunk* chunks [[buffer(0)]],
                 const float3 rr = t.t - f3(p.c);
                 const bool near = metal::dot(rr, rr) <= p.far2 * t.far_scale;
                 if (kSheets && t.neumann) {
-                    const PairT<D9> k = neumann_pair(
-                        fixed3<D9>(v3(offset(t.t, t.tl, p))), fixed3<D9>(v3(t.q)),
-                        variable3<D9>(o0, 0), variable3<D9>(o1, 3), variable3<D9>(o2, 6), near,
-                        sj != 0.0f);
-                    const D9 f = k.source * D9(sj) - k.doublet * D9(mj);
-                    g0 += derivative3(f, 0) * lam;
-                    g1 += derivative3(f, 3) * lam;
-                    g2 += derivative3(f, 6) * lam;
-                    continue;
+                    const pf::VertexGrad<D1> v =
+                        vertex_terms<D1>(p, t, rr, t.q, aj, near, mj, sj);
+                    g0 += tangent3(v.v0) * lam, g1 += tangent3(v.v1) * lam;
+                    g2 += tangent3(v.v2) * lam;
+                } else {
+                    const pf::VertexGrad<float> v =
+                        vertex_terms<float>(p, t, rr, float3(0.0f), aj, near, mj, sj);
+                    g0 += to3(v.v0) * lam, g1 += to3(v.v1) * lam, g2 += to3(v.v2) * lam;
                 }
-                float3 h0 = float3(0.0f), h1 = float3(0.0f), h2 = float3(0.0f);
-                if (mj != 0.0f) {
-                    pf::VertexGrad<float> v =
-                        pf::point_doublet_vertex_grad(v3(rr), v3(a), o0, o1, o2);
-                    if (metal::simd_any(near)) {
-                        if (near) {
-                            const Corners k = corners(p, offset(t.t, t.tl, p));
-                            v = pf::solid_angle_vertex_grad(k.d0, k.d1, k.d2);
-                        }
-                    }
-                    h0 = to3(v.v0) * -mj, h1 = to3(v.v1) * -mj, h2 = to3(v.v2) * -mj;
-                }
-                if (sj != 0.0f) {
-                    pf::VertexGrad<float> v =
-                        pf::point_source_vertex_grad(v3(rr), aj, normal, o0, o1, o2);
-                    if (metal::simd_any(near)) {
-                        if (near) {
-                            const Corners k = corners(p, offset(t.t, t.tl, p));
-                            v = pf::source_vertex_grad(k.d0, k.d1, k.d2, normal, v3(a));
-                        }
-                    }
-                    h0 += to3(v.v0) * sj, h1 += to3(v.v1) * sj, h2 += to3(v.v2) * sj;
-                }
-                g0 += h0 * lam, g1 += h1 * lam, g2 += h2 * lam;
             }
         }
         const float g[9] = {g0.x, g0.y, g0.z, g1.x, g1.y, g1.z, g2.x, g2.y, g2.z};
