@@ -76,6 +76,48 @@ PF_FN VertexGrad<T> point_doublet_vertex_grad(V3<T> r, V3<T> area, V3<T> o0, V3<
     return {cross(o1 - o2, x) + c, cross(o2 - o0, x) + c, cross(o0 - o1, x) + c};
 }
 
+// d S / d v_k of a triangle's source potential S = int_T 1/R dA (source_doublet_d's), from its
+// vertices relative to p, its unit normal n and area vector A n. With N_k vertex k's hat function,
+// moving v_k by dv moves the points of T by N_k dv, so dS = int_T N_k dv . grad_x (1/R) dA. Its
+// part in the plane, by parts, is the boundary's int N_k nu / R ds less int (1/R) grad N_k dA,
+// which the area's own change cancels; its part along n is h int_T N_k / R^3 dA. On edge e from a
+// to b (F its int 1/R ds, l its length, la = t.(a - p)), int (s / l) / R ds = (rb - ra - la F) /
+// l; over T, with p' p's foot on the plane and the edge opposite v_k (length l, nu . d = a),
+// N_k(p') = a l / 2A and grad N_k = -nu l / 2A, and int_T h (x - p') / R^3 dA = -h sum nu F.
+template <class T>
+PF_FN VertexGrad<T> source_vertex_grad(V3<T> d0, V3<T> d1, V3<T> d2, V3<T> normal, V3<T> area) {
+    const V3<T> d[3] = {d0, d1, d2};
+    const T r[3] = {pf_sqrt(dot(d[0], d[0])), pf_sqrt(dot(d[1], d[1])), pf_sqrt(dot(d[2], d[2]))};
+    const T h = T(0.0f) - dot(normal, d[0]);
+    const T omega = solid_angle_r(d[0], d[1], d[2], r[0], r[1], r[2], area);
+    V3<T> nu[3];
+    T a[3], len[3], from[3], to[3];  // each edge's a and length, and its ends' shares of F
+    V3<T> sum_nuF = make_v3(T(0.0f), T(0.0f), T(0.0f));
+    for (int k = 0; k < 3; ++k) {
+        const int k1 = k == 2 ? 0 : k + 1;
+        const V3<T> e = d[k1] - d[k];
+        const T len2 = dot(e, e);
+        const T inv_len = pf_rsqrt(len2);
+        const V3<T> t = e * inv_len;
+        nu[k] = cross(t, normal);
+        a[k] = dot(nu[k], d[k]);
+        len[k] = len2 * inv_len;
+        const T la = dot(t, d[k]);
+        const T F = edge_log(r[k], r[k1], la, dot(t, d[k1]), a[k] * a[k] + h * h, len[k]);
+        to[k] = (r[k1] - r[k] - la * F) * inv_len;
+        from[k] = F - to[k];
+        sum_nuF = sum_nuF + nu[k] * F;
+    }
+    const T inv_2a = pf_rsqrt(dot(area, area)) * T(0.5f);
+    V3<T> g[3];
+    for (int k = 0; k < 3; ++k) {
+        const int k1 = k == 2 ? 0 : k + 1, k2 = k == 0 ? 2 : k - 1;
+        const T tilt = len[k1] * inv_2a * (a[k1] * omega + h * dot(nu[k1], sum_nuF));
+        g[k] = nu[k] * from[k] + nu[k2] * to[k2] + normal * tilt;
+    }
+    return {g[0], g[1], g[2]};
+}
+
 template <class T>
 PF_FN VertexGrad<T> point_source_vertex_grad(V3<T> r, T area, V3<T> normal, V3<T> o0, V3<T> o1,
                                              V3<T> o2) {

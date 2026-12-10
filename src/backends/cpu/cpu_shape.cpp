@@ -107,14 +107,6 @@ Pair<T> neumann_pair(const pf::V3<T>& dd, const pf::V3<T>& q, const pf::V3<T> o[
     return k;
 }
 
-// A triangle's exact source potential, its normal and area from its vertices.
-template <class T>
-T exact_source(const pf::V3<T>& dd, const pf::V3<T> o[3]) {
-    const pf::V3<T> area = pf::cross(o[1] - o[0], o[2] - o[0]) * T(0.5f);
-    const pf::V3<T> normal = area * pf::pf_rsqrt(pf::dot(area, area));
-    return pf::source_doublet_d(o[0] - dd, o[1] - dd, o[2] - dd, normal, area).source;
-}
-
 // The flow field's velocity kernel times the strengths (panel_velocity_kernels): the point forms,
 // the exact kernels at the near lanes.
 template <class T>
@@ -377,14 +369,14 @@ void source_panel(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, I
     const V o[3] = {vertex(p, 0), vertex(p, 1), vertex(p, 2)};
     if constexpr (R != Rows::Neumann) {
         V h[3] = {zero(), zero(), zero()};
+        Corners k{};
+        if (c.exact || (sigma != 0 && pf::pf_any(c.near))) {
+            k = corners(p, offset(b.t, b.tl, p));
+        }
         if (mu != 0) {
-            pf::VertexGrad<B> v;
-            if (c.exact) {
-                const Corners k = corners(p, offset(b.t, b.tl, p));
-                v = pf::solid_angle_vertex_grad(k.d0, k.d1, k.d2);
-            } else {
-                v = pf::point_doublet_vertex_grad(c.r, broadcast(p.area), o[0], o[1], o[2]);
-            }
+            const pf::VertexGrad<B> v =
+                c.exact ? pf::solid_angle_vertex_grad(k.d0, k.d1, k.d2)
+                        : pf::point_doublet_vertex_grad(c.r, broadcast(p.area), o[0], o[1], o[2]);
             h[0] = v.v0 * B(-mu), h[1] = v.v1 * B(-mu), h[2] = v.v2 * B(-mu);
         }
         if (sigma != 0) {
@@ -395,12 +387,11 @@ void source_panel(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, I
                 pf::point_source_vertex_grad(c.r, B(d.area[j]), normal, o[0], o[1], o[2]);
             V e[3] = {v.v0, v.v1, v.v2};
             if (pf::pf_any(c.near)) {
-                const pf::V3<D9> ov[3] = {variable<D9>(o[0], 0), variable<D9>(o[1], 3),
-                                          variable<D9>(o[2], 6)};
-                const D9 x = exact_source(constant<D9>(offset(b.t, b.tl, p)), ov);
-                for (int k = 0; k < 3; ++k) {
-                    e[k] = select(c.near, derivative(x, 3 * k), e[k]);
-                }
+                const pf::VertexGrad<B> x =
+                    pf::source_vertex_grad(k.d0, k.d1, k.d2, normal, broadcast(p.area));
+                e[0] = select(c.near, x.v0, e[0]);
+                e[1] = select(c.near, x.v1, e[1]);
+                e[2] = select(c.near, x.v2, e[2]);
             }
             for (int k = 0; k < 3; ++k) {
                 h[k] = h[k] + e[k] * B(sigma);

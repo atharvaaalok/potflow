@@ -131,14 +131,21 @@ TEST_CASE("the closed-form vertex derivatives match dual numbers") {
         CHECK(std::abs(g.y - x.d[first + 1]) <= 1e-9 * scale);
         CHECK(std::abs(g.z - x.d[first + 2]) <= 1e-9 * scale);
     };
-    for (int trial = 0; trial < 60; ++trial) {
+    for (int trial = 0; trial < 90; ++trial) {
         INFO("trial ", trial);
         pf::V3<double> v[3], p = pf::make_v3(u(rng), u(rng), u(rng)) * 1.5;
         for (auto& x : v) {
             x = pf::make_v3(u(rng), u(rng), u(rng));
         }
-        if (trial % 3 == 0) {  // near the panel's plane
-            p = (v[0] + v[1] + v[2]) * (1.0 / 3.0) + pf::make_v3(u(rng), u(rng), u(rng)) * 0.3;
+        const pf::V3<double> mid = (v[0] + v[1] + v[2]) * (1.0 / 3.0);
+        if (trial % 6 == 0) {  // near the panel's plane
+            p = mid + pf::make_v3(u(rng), u(rng), u(rng)) * 0.3;
+        } else if (trial % 6 == 1) {  // in its plane, outside it (a neighbour's centroid)
+            p = v[0] + (v[0] - mid) * (0.2 + std::abs(u(rng)));
+        } else if (trial % 6 == 2) {  // close to an edge
+            p = (v[0] + v[1]) * 0.5 + pf::make_v3(u(rng), u(rng), u(rng)) * 1e-3;
+        } else if (trial % 6 == 3) {  // over a vertex
+            p = v[2] + pf::cross(v[1] - v[0], v[2] - v[0]) * (0.3 * u(rng));
         }
         const pf::V3<D9> w0 = vary(v[0], 0), w1 = vary(v[1], 3), w2 = vary(v[2], 6);
         const pf::V3<D9> area = pf::cross(w1 - w0, w2 - w0) * D9(0.5);
@@ -161,6 +168,12 @@ TEST_CASE("the closed-form vertex derivatives match dual numbers") {
             pf::point_source_vertex_grad(p - cv, a, av * (1 / a), v[0] - cv, v[1] - cv, v[2] - cv);
         what = "point source";
         close(gs.v0, ps, 0), close(gs.v1, ps, 3), close(gs.v2, ps, 6);
+        // The exact source.
+        const pf::V3<D9> nv = area * pf::pf_rsqrt(pf::dot(area, area));
+        const D9 es = pf::source_doublet(lift(p), w0, w1, w2, nv, area).source;
+        const auto ge0 = pf::source_vertex_grad(v[0] - p, v[1] - p, v[2] - p, av * (1 / a), av);
+        what = "exact source";
+        close(ge0.v0, es, 0), close(ge0.v1, es, 3), close(ge0.v2, es, 6);
         // A strip from v0 to v1 along e.
         const pf::V3<double> e = pf::make_v3(1.0, 0.2 * u(rng), 0.2 * u(rng));
         const pf::V3<double> en = e * (1 / std::sqrt(pf::dot(e, e)));
