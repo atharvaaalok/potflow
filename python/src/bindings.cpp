@@ -144,6 +144,9 @@ std::vector<Field> fields(const nb::dict& d, std::size_t count, const char* what
 
 NB_MODULE(_core, m) {
     m.doc() = "potflow: fast 3D potential-flow solver (compiled core)";
+    // Solvers that autograd graphs (potflow.torch, potflow.jax) or module globals still hold at
+    // interpreter exit outlive this module's teardown; nanobind would report them as leaks.
+    nb::set_leak_warnings(false);
     m.attr("__version__") = POTFLOW_VERSION;
 
     nb::class_<RepairReport>(m, "RepairReport", "What mesh repair found and changed.")
