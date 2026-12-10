@@ -1,6 +1,7 @@
 #include "backends/treecode.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <utility>
@@ -421,6 +422,146 @@ void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, 
     for (const std::uint32_t a : t.top) {
         node(a);
     }
+}
+
+namespace {
+
+// x's lowest 21 bits spread to every third bit.
+std::uint64_t spread(std::uint64_t x) {
+    x &= 0x1fffff;
+    x = (x | x << 32) & 0x1f00000000ffff;
+    x = (x | x << 16) & 0x1f0000ff0000ff;
+    x = (x | x << 8) & 0x100f00f00f00f00f;
+    x = (x | x << 4) & 0x10c30c30c30c30c3;
+    x = (x | x << 2) & 0x1249249249249249;
+    return x;
+}
+
+// Sorts keys and their values together, stably, by least-significant-digit radix sort: 11 bits a
+// pass, each pass's histogram and scatter split over threads, and passes whose digit all keys share
+// skipped.
+void radix_sort(std::vector<std::uint64_t>& key, std::vector<std::uint32_t>& value) {
+    constexpr int kBits = 11;
+    constexpr std::size_t kBuckets = std::size_t{1} << kBits;
+    const std::size_t n = key.size();
+    const std::size_t chunks =
+        std::max<std::size_t>(1, std::min(static_cast<std::size_t>(num_threads()), n / 65536));
+    const std::size_t per = (n + chunks - 1) / chunks;
+    std::vector<std::uint64_t> key2(n);
+    std::vector<std::uint32_t> value2(n);
+    std::vector<std::size_t> count(chunks * kBuckets);
+    for (int shift = 0; shift < 64; shift += kBits) {
+        std::fill(count.begin(), count.end(), 0);
+        parallel_for(chunks, [&](std::size_t c) {
+            std::size_t* h = &count[c * kBuckets];
+            for (std::size_t i = c * per, e = std::min(n, i + per); i < e; ++i) {
+                ++h[(key[i] >> shift) & (kBuckets - 1)];
+            }
+        });
+        // Offsets: by bucket, then by chunk; a pass with one bucket in use changes nothing.
+        std::size_t used = 0, at = 0;
+        for (std::size_t b = 0; b < kBuckets; ++b) {
+            std::size_t total = 0;
+            for (std::size_t c = 0; c < chunks; ++c) {
+                const std::size_t k = count[c * kBuckets + b];
+                count[c * kBuckets + b] = at;
+                at += k;
+                total += k;
+            }
+            used += total > 0 ? 1 : 0;
+        }
+        if (used <= 1) {
+            continue;
+        }
+        parallel_for(chunks, [&](std::size_t c) {
+            std::size_t* o = &count[c * kBuckets];
+            for (std::size_t i = c * per, e = std::min(n, i + per); i < e; ++i) {
+                const std::size_t to = o[(key[i] >> shift) & (kBuckets - 1)]++;
+                key2[to] = key[i];
+                value2[to] = value[i];
+            }
+        });
+        key.swap(key2);
+        value.swap(value2);
+    }
+}
+
+}  // namespace
+
+FieldPoints sort_points(const Vec3d* points, std::size_t m) {
+    FieldPoints p;
+    p.m = m;
+    p.mpad = (m + kTreeGroup - 1) / kTreeGroup * kTreeGroup;
+    // Morton (Z-order) keys of the points quantised to 2^21 steps across their bounding box.
+    Vec3d lo = points[0], hi = lo;
+    for (std::size_t i = 1; i < m; ++i) {
+        const Vec3d q = points[i];
+        lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+        hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+    }
+    const double span = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-300});
+    const double scale = (1 << 21) / span * (1 - 1e-12);
+    std::vector<std::uint64_t> key(m);
+    p.order.resize(m);
+    parallel_for(m, [&](std::size_t i) {
+        const Vec3d q = (points[i] - lo) * scale;
+        key[i] = spread(static_cast<std::uint64_t>(q.x)) << 2 |
+                 spread(static_cast<std::uint64_t>(q.y)) << 1 |
+                 spread(static_cast<std::uint64_t>(q.z));
+        p.order[i] = static_cast<std::uint32_t>(i);
+    });
+    radix_sort(key, p.order);
+    // Each group's parts: the runs of points in the same child of the smallest octree cell that
+    // holds the group (a group may straddle a jump of the curve).
+    const std::size_t groups = p.mpad / kTreeGroup;
+    std::vector<std::vector<std::uint32_t>> cuts(groups);
+    parallel_for(groups, [&](std::size_t g) {
+        const std::size_t b = g * kTreeGroup, e = std::min(b + kTreeGroup, m);
+        const std::uint64_t diff = key[b] ^ key[e - 1];
+        if (diff == 0) {
+            return;
+        }
+        const int shift = (63 - std::countl_zero(diff)) / 3 * 3;
+        for (std::size_t s = b + 1; s < e; ++s) {
+            if ((key[s] >> shift) != (key[s - 1] >> shift)) {
+                cuts[g].push_back(static_cast<std::uint32_t>(s));
+            }
+        }
+    });
+    for (const auto& c : cuts) {
+        p.cuts.insert(p.cuts.end(), c.begin(), c.end());
+    }
+    for (auto* v : {&p.x, &p.y, &p.z, &p.lx, &p.ly, &p.lz}) {
+        v->resize(p.mpad);
+    }
+    parallel_for(p.mpad, [&](std::size_t s) {
+        float h[3], l[3];
+        split(points[p.order[std::min(s, m - 1)]], h, l);
+        p.x[s] = h[0], p.y[s] = h[1], p.z[s] = h[2];
+        p.lx[s] = l[0], p.ly[s] = l[1], p.lz[s] = l[2];
+    });
+    return p;
+}
+
+FieldLists field_lists(const PanelData& d, const TreeCode& t, const FieldPoints& p,
+                       std::size_t g0, std::size_t g1) {
+    std::vector<std::vector<std::uint32_t>> far(g1 - g0), near(g1 - g0);
+    parallel_for(g1 - g0, [&](std::size_t q) {
+        const std::size_t begin = (g0 + q) * kTreeGroup;
+        group_lists(d, t, p.x.data(), p.y.data(), p.z.data(), begin,
+                    std::min(begin + kTreeGroup, p.m), p.cuts, t.theta, far[q],
+                    near[q]);
+    });
+    FieldLists l;
+    l.far_offset.assign(1, 0);
+    l.near_offset.assign(1, 0);
+    for (std::size_t q = 0; q < g1 - g0; ++q) {
+        l.far.insert(l.far.end(), far[q].begin(), far[q].end());
+        l.near.insert(l.near.end(), near[q].begin(), near[q].end());
+        l.far_offset.push_back(static_cast<std::uint32_t>(l.far.size()));
+        l.near_offset.push_back(static_cast<std::uint32_t>(l.near.size()));
+    }
+    return l;
 }
 
 }  // namespace potflow::detail

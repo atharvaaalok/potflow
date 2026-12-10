@@ -102,6 +102,27 @@ struct TreeCode {
 // The clusters and interaction lists for d's tree; d.npad must be a multiple of kTreeGroup.
 TreeCode make_treecode(const PanelData& d, double theta);
 
+// Field points for the velocity, in Morton (Z-curve) order, so that each group of
+// kTreeGroup consecutive ones is compact and shares interaction lists. As two floats each (to
+// about 48 bits, as targets are), padded to a multiple of kTreeGroup with the last point.
+struct FieldPoints {
+    std::size_t m = 0, mpad = 0;
+    std::vector<std::uint32_t> order;        // sorted position -> original point
+    std::vector<float> x, y, z, lx, ly, lz;  // sorted, mpad each
+    std::vector<std::uint32_t> cuts;         // where parts of groups begin (group_lists)
+};
+FieldPoints sort_points(const Vec3d* points, std::size_t m);
+
+// Interaction lists for groups [g0, g1) of field points, as TreeCode's for its targets and with
+// its theta. The gradient's error is an order of theta larger than the potential's, but on a
+// million points about spheres, wings and an aircraft the velocity's RMS stays within 1.4e-4 of
+// the freestream's, and that mostly the far field's point panels', which direct sums share.
+struct FieldLists {
+    std::vector<std::uint32_t> far_offset, far, near_offset, near;
+};
+FieldLists field_lists(const PanelData& d, const TreeCode& t, const FieldPoints& p,
+                       std::size_t g0, std::size_t g1);
+
 // Moments of k strength vectors s (k x n, sorted) for every cluster, as (vector, node, term)
 // floats (k nodes kTreeTerms of them): of doublet layers if doublet, else of source layers. work
 // is scratch space, kept between calls.
