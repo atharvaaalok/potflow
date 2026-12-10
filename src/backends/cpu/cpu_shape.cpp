@@ -7,8 +7,10 @@
 // choices of point forms and exact kernels. The targets' side gathers each batch's sources, as the
 // operators do; the sources' side gathers the batches listing each panel, strip or cluster, as
 // their transposes do (cpu_adjoint.cpp): neither needs atomics. Dirichlet rows take closed forms
-// (the gradient kernels for targets, kernels/shape.hpp for vertices); the sources' exact kernels,
-// thin sheets' Neumann rows and the flow field take dual numbers through the kernels themselves.
+// (the gradient kernels for targets, kernels/shape.hpp for vertices); thin sheets' Neumann rows
+// and the flow field, whose terms are derivatives along a vector of those, take them on dual
+// numbers with that vector their one tangent (along, below), and the strips' few pairs there
+// dual numbers through the kernels themselves.
 #include "backends/cpu/cpu_common.hpp"
 #include "kernels/dual.hpp"
 #include "kernels/shape.hpp"
@@ -19,7 +21,6 @@ namespace {
 using M = pf::Mask<W>;
 using D1 = pf::Dual<B, 1>;
 using D6 = pf::Dual<B, 6>;
-using D9 = pf::Dual<B, 9>;
 
 V zero() { return pf::make_v3(B(0.0f), B(0.0f), B(0.0f)); }
 V select(M m, const V& a, const V& b) {
@@ -84,45 +85,10 @@ Choice choose(const Targets& b, const PanelRecord& p) {
     return {pf::pf_any(near), near, r};
 }
 
-// Panel kernels on dual numbers, from the targets' offsets dd from the panel's reference point and
-// its vertices' o from it, as the CPU kernels take them.
-template <class T>
-struct Pair {
-    T doublet, source;
-};
-
-// A Neumann row's: the kernels' derivatives along q (near_doublet<Neumann>, near_source<Neumann>
-// and the point forms).
-template <class T>
-Pair<T> neumann_pair(const pf::V3<T>& dd, const pf::V3<T>& q, const pf::V3<T> o[3],
-                     const Choice& c, bool source) {
-    const pf::V3<T> area = pf::cross(o[1] - o[0], o[2] - o[0]) * T(0.5f);
-    const pf::V3<T> r = dd - (o[0] + o[1] + o[2]) * (T(1.0f) / T(3.0f));
-    const T inv = pf::pf_rsqrt(pf::dot(r, r));
-    const T inv3 = inv * inv * inv;
-    const pf::V3<T> d0 = o[0] - dd, d1 = o[1] - dd, d2 = o[2] - dd;
-    Pair<T> k;
-    if (c.exact) {
-        k.doublet = pf::dot(q, pf::solid_angle_grad_d(d0, d1, d2));
-    } else {
-        k.doublet =
-            (pf::dot(q, area) - T(3.0f) * pf::dot(area, r) * pf::dot(q, r) * (inv * inv)) * inv3;
-    }
-    k.source = T(0.0f);
-    if (source) {
-        const T inv_a = pf::pf_rsqrt(pf::dot(area, area));
-        const T a = pf::dot(area, area) * inv_a;
-        k.source = T(0.0f) - a * pf::dot(q, r) * inv3;
-        if (pf::pf_any(c.near)) {
-            const auto e = pf::source_doublet_d(d0, d1, d2, area * inv_a, area);
-            k.source = pf::pf_select(c.near, pf::dot(q, e.source_grad), k.source);
-        }
-    }
-    return k;
-}
-
-// Its kernels' gradient times the strengths, sigma G_source - mu G_doublet (q . G the row's
-// term), as neumann_pair chooses them, for the targets moving along q (dd's tangent).
+// A Neumann row's kernels' gradient times the strengths, sigma G_source - mu G_doublet (q . G
+// the row's term; near_doublet<Neumann>, near_source<Neumann> and the point forms), for the
+// targets moving along q (dd's tangent), from the targets' offsets dd from the panel's reference
+// point and its vertices' o from it, as the CPU kernels take them.
 pf::V3<D1> neumann_gradient(const pf::V3<D1>& dd, const V o[3], const Choice& c, float mu,
                             float sigma) {
     const pf::V3<D1> ov[3] = {constant<D1>(o[0]), constant<D1>(o[1]), constant<D1>(o[2])};
@@ -141,6 +107,45 @@ pf::V3<D1> neumann_gradient(const pf::V3<D1>& dd, const V o[3], const Choice& c,
             gs = pick(c.near, pf::source_doublet_d(d0, d1, d2, area * inv_a, area).source_grad, gs);
         }
         g = g + gs * D1(sigma);
+    }
+    return g;
+}
+
+// d/dv_k of panel p's potential kernels times the strengths, sigma S - mu Omega, at a batch whose
+// targets move along u: their values at the targets, and (the tangents) their derivatives along u,
+// which are the d/dv_k of u . grad (sigma S - mu Omega), a Neumann row's term for u = q and the
+// flow field's velocity's for u its weight (kernels/shape.hpp's closed forms, along one tangent).
+// The exact doublet at the lanes `exact`, the exact source at the near ones; r = t - c.
+pf::VertexGrad<D1> moving_vertex_grad(const Targets& b, const PanelRecord& p, float area,
+                                      const V& r, M exact, M near, const V& u, float mu,
+                                      float sigma) {
+    const V o[3] = {vertex(p, 0), vertex(p, 1), vertex(p, 2)};
+    const pf::V3<D1> ov[3] = {constant<D1>(o[0]), constant<D1>(o[1]), constant<D1>(o[2])};
+    const pf::V3<D1> rv = along(r, u), av = constant<D1>(broadcast(p.area));
+    const V dd = offset(b.t, b.tl, p), back = zero() - u;
+    const pf::V3<D1> d0 = along(o[0] - dd, back), d1 = along(o[1] - dd, back),
+                     d2 = along(o[2] - dd, back);
+    const auto pick3 = [](M m, const pf::VertexGrad<D1>& x, const pf::VertexGrad<D1>& y) {
+        return pf::VertexGrad<D1>{pick(m, x.v0, y.v0), pick(m, x.v1, y.v1), pick(m, x.v2, y.v2)};
+    };
+    pf::VertexGrad<D1> g{};
+    if (mu != 0) {
+        g = pf::point_doublet_vertex_grad(rv, av, ov[0], ov[1], ov[2]);
+        if (pf::pf_any(exact)) {
+            g = pick3(exact, pf::solid_angle_vertex_grad(d0, d1, d2), g);
+        }
+        g = {g.v0 * D1(-mu), g.v1 * D1(-mu), g.v2 * D1(-mu)};
+    } else {
+        g.v0 = g.v1 = g.v2 = constant<D1>(zero());
+    }
+    if (sigma != 0) {
+        const pf::V3<D1> normal = av * D1(1.0f / area);
+        pf::VertexGrad<D1> s =
+            pf::point_source_vertex_grad(rv, D1(area), normal, ov[0], ov[1], ov[2]);
+        if (pf::pf_any(near)) {
+            s = pick3(near, pf::source_vertex_grad(d0, d1, d2, normal, av), s);
+        }
+        g = {g.v0 + s.v0 * D1(sigma), g.v1 + s.v1 * D1(sigma), g.v2 + s.v2 * D1(sigma)};
     }
     return g;
 }
@@ -441,15 +446,13 @@ void source_panel(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, I
         }
     }
     if constexpr (R != Rows::Dirichlet) {
-        const pf::V3<D9> ov[3] = {variable<D9>(o[0], 0), variable<D9>(o[1], 3),
-                                  variable<D9>(o[2], 6)};
-        const Pair<D9> k = neumann_pair(constant<D9>(offset(b.t, b.tl, p)), constant<D9>(b.q), ov,
-                                        c, sigma != 0);
-        const D9 f = k.source * D9(sigma) - k.doublet * D9(mu);
+        const M all = B(0.0f) <= B(0.0f);
+        const pf::VertexGrad<D1> v =
+            moving_vertex_grad(b, p, d.area[j], c.r, c.exact ? all : !all, c.near, b.q, mu, sigma);
         const M lanes = other & nonzero(lam) & b.neumann;
-        for (int v = 0; v < 3; ++v) {
-            g[v] = g[v] + select(lanes, derivative(f, 3 * v) * lam, zero());
-        }
+        g[0] = g[0] + select(lanes, tangent(v.v0) * lam, zero());
+        g[1] = g[1] + select(lanes, tangent(v.v1) * lam, zero());
+        g[2] = g[2] + select(lanes, tangent(v.v2) * lam, zero());
     }
 }
 
@@ -705,15 +708,15 @@ void field_panels(const Data& d, const FieldChunk& f, const ShapeSeeds& s, std::
                 const PanelRecord& p = d.panels[j];
                 const V r = t - broadcast(p.c);
                 const M near = pf::dot(r, r) <= B(p.far2);
-                const pf::V3<D9> ov[3] = {variable<D9>(vertex(p, 0), 0),
-                                          variable<D9>(vertex(p, 1), 3),
-                                          variable<D9>(vertex(p, 2), 6)};
-                const D9 x = pf::dot(constant<D9>(w), field_velocity(constant<D9>(offset(t, tl, p)),
-                                                                     ov, near, mu, sigma));
+                // w . (mu grad Omega - sigma grad S): its d/dv_k, along w, of mu Omega - sigma S's.
+                Targets at;
+                at.t = t, at.tl = tl;
+                const pf::VertexGrad<D1> v =
+                    moving_vertex_grad(at, p, d.area[j], r, near, near, w, -mu, -sigma);
                 const M lanes = weighted(w) & !(self == IB(static_cast<std::int32_t>(j)));
-                for (int k = 0; k < 3; ++k) {
-                    part[j - j0][k] = part[j - j0][k] + select(lanes, derivative(x, 3 * k), zero());
-                }
+                part[j - j0][0] = part[j - j0][0] + select(lanes, tangent(v.v0), zero());
+                part[j - j0][1] = part[j - j0][1] + select(lanes, tangent(v.v1), zero());
+                part[j - j0][2] = part[j - j0][2] + select(lanes, tangent(v.v2), zero());
             }
         }
         for (std::size_t j = j0; j < j1; ++j) {
