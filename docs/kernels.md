@@ -128,6 +128,17 @@ command line's `--accuracy high`) costs about 40% more on CPUs and 36-55% on the
 5 (56 terms) cuts the treecode's error about threefold for 39% more time per operator on CPUs and
 22% on Apple GPUs; order 4 stays the default.
 
+Field points (`velocity_at`) take the treecode at any mesh size, as they far outnumber the panels:
+below the solve's threshold the backend builds a tree for them alone. They are sorted along a
+Z-curve (Morton keys about one cell per point and three levels finer, by a parallel radix sort) and
+taken in groups of 32. A group's parts are its runs of points within one cell of the curve's
+octree, and a cluster acts on the group when the test above holds for the ball about the group or
+about each of its parts. The CPU builds each group's list as for targets. GPUs walk the tree per
+warp or SIMD-group instead, each lane finding its part's ball by warp reductions, so all lanes take
+the same branch and the results match the CPU's. A cluster's moments for the field are its doublet
+layer's less its source layer's, and the velocity is the gradient of the expansion. Wake strips
+are summed directly.
+
 ## Neumann rows: thin sheets and trailing edges
 
 A thin sheet's panel has flow on both sides, so its condition is zero normal velocity at its

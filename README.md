@@ -170,6 +170,24 @@ The default backend, `auto`, picks a GPU from 5,000 panels. Sweeps with fixed wa
 three solves (six with body rotation) however many conditions they hold. The benchmarks are in
 [`bench/`](bench).
 
+Velocities at field points (`velocity_at`) go through the treecode at any mesh size: the points
+sorted along a Z-curve, each group of 32 walking the tree together. A million points in a box a
+body length beyond the body on every side, in milliseconds, the better of two runs
+([`bench/flow_times.cpp`](bench/flow_times.cpp)); with direct sums the M4 Max GPU took 221 ms about
+the 20,480-panel sphere and 1,350 ms about the 128,636-panel wing, and the L40S 102 ms and 437 ms.
+The RMS error against exact integrals of every panel is 2e-6 of the freestream speed about the
+wings and at most 1.4e-4 about the spheres. Most of the L40S's time is its 4 vCPUs sorting the
+points.
+
+| Case | Panels | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
+|---|---:|---:|---:|---:|---:|
+| Sphere | 20,480 | 30 | 10 | 62 | 39 |
+| Sphere | 81,920 | 36 | 13 | 71 | 39 |
+| Sphere | 327,680 | 56 | 30 | 88 | 46 |
+| Wing | 37,244 | 41 | 13 | 53 | 32 |
+| Wing | 128,636 | 62 | 24 | 72 | 49 |
+| Wing | 328,700 | 99 | 48 | 118 | 61 |
+
 ## Accuracy
 
 Sphere against the exact solution: Cp RMS error 0.0067, 0.0029 and 0.0014 at 1,280, 5,120 and
