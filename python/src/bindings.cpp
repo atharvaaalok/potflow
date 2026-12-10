@@ -325,9 +325,9 @@ NB_MODULE(_core, m) {
         .def_ro("moment", &Result::moment, "Moment about the reference point.")
         .def_ro("dynamic_pressure", &Result::dynamic_pressure, "0.5 * density * |velocity|**2.")
         .def_ro("induced_drag", &Result::induced_drag,
-                "Induced drag from the wakes' far field (the Trefftz plane), which converges "
-                "quickly with the mesh, unlike the pressure force along the freestream; 0 without "
-                "wakes.")
+                "Induced drag from the wakes' far field (the Trefftz plane): on practical meshes "
+                "much nearer its converged value than the pressure force along the freestream; 0 "
+                "without wakes.")
         .def_ro("supersonic_fraction", &Result::supersonic_fraction,
                 "Fraction of the surface's area (both sides of thin sheets) where compressible "
                 "flow is locally supersonic, which the compressibility correction does not hold "

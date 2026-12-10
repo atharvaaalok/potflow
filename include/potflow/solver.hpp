@@ -110,9 +110,9 @@ struct Result {
     Vec3d moment{};                 // about the reference point
     double dynamic_pressure = 0;    // 0.5 * density * |velocity|^2
     // Induced drag from the wakes' far field (the Trefftz plane, normal to the wakes' direction):
-    // the kinetic energy their crossflow leaves behind. Unlike the pressure force's component
-    // along the freestream, which suffers from discretization error at the leading edges, it
-    // converges quickly as the mesh is refined. Zero without wakes.
+    // the kinetic energy their crossflow leaves behind. On practical meshes it is much nearer its
+    // converged value than the pressure force's component along the freestream, which suffers
+    // from discretization error at the leading edges. Zero without wakes.
     double induced_drag = 0;
     // Fraction of the surface's area (counting both sides of thin sheets) where compressible flow
     // is locally supersonic, which the compressibility correction does not hold for; 0 for
