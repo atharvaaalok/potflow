@@ -6,8 +6,11 @@
 // source panel when every lane is far from it, and the exact kernels otherwise. Thin sheets'
 // targets (Neumann rows) take each kernel's derivative along their scaled normal q instead of its
 // value; a batch holding both kinds (where sheets and bodies meet in the sort) evaluates both.
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numbers>
+#include <vector>
 
 #include "backends/cpu/batch.hpp"
 #include "backends/cpu/cpu_kernels.hpp"
@@ -142,12 +145,13 @@ struct Precise {
     }
 };
 
-// The exact kernels for one source panel and a batch of targets. Needed only when some lane is in
-// the panel's near field, so kept out of line: the far-field loop keeps its registers. A Neumann
-// lane's own panel needs no special case: its vortex ring's velocity at its centroid is finite.
+// The exact kernels for one source panel (j) and a batch of targets (the panels self). Needed only
+// when some lane is in the panel's near field, so kept out of line: the far-field loop keeps its
+// registers. A Neumann lane's own panel needs no special case: its vortex ring's velocity at its
+// centroid is finite.
 template <Rows R>
 [[gnu::noinline]] B near_doublet(const Targets& b, const PanelRecord& p, const PanelLo& lo,
-                                 std::size_t i0, std::size_t j) {
+                                 IB self, std::size_t j) {
     const Corners k = corners(p, offset(b.t, b.tl, p));
     return by_rows<R>(
         b,
@@ -156,7 +160,7 @@ template <Rows R>
                 k.d0, k.d1, k.d2, pf::pf_sqrt(pf::dot(k.d0, k.d0)),
                 pf::pf_sqrt(pf::dot(k.d1, k.d1)), pf::pf_sqrt(pf::dot(k.d2, k.d2)),
                 broadcast(p.area), Precise{b.t, b.tl, p, lo});
-            return pf::pf_select(lane_index(i0) == IB(static_cast<std::int32_t>(j)),
+            return pf::pf_select(self == IB(static_cast<std::int32_t>(j)),
                                  B(-2.0f * std::numbers::pi_v<float>), om);
         },
         [&] { return pf::dot(b.q, pf::solid_angle_grad_d(k.d0, k.d1, k.d2)); });
@@ -334,8 +338,8 @@ auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
         k = point_doublet<R>(b, p, r, r2);
         return false;
     };
-    auto near = [&d, &b, i0](std::size_t j) {
-        return near_doublet<R>(b, d.panels[j], d.lo[j], i0, j);
+    auto near = [&d, &b, self = lane_index(i0)](std::size_t j) {
+        return near_doublet<R>(b, d.panels[j], d.lo[j], self, j);
     };
     return std::make_pair(far, near);
 }
@@ -363,6 +367,20 @@ auto source_kernels(const Data& d, const Targets& b, std::size_t i0) {
     return std::make_pair(far, near);
 }
 
+// A wake strip's kernel at a batch of targets, e the wake's direction.
+template <Rows R>
+B strip_kernel(const Targets& b, const StripRecord& st, const V& e) {
+    const V da = (broadcast(st.a) - b.t) + (broadcast(st.a_lo) - b.tl);
+    const V l = broadcast(st.l);
+    return by_rows<R>(
+        b,
+        [&] {
+            return pf::solid_angle_strip_r(broadcast(st.a), broadcast(st.a_lo), l,
+                                           broadcast(st.l_lo), B(st.inv_l2), b.t, b.tl, e);
+        },
+        [&] { return pf::dot(b.q, pf::solid_angle_strip_grad_r(da, l, e)); });
+}
+
 // Adds the wake strips [w0, w1) with strengths sw (K x strips), without flushing.
 template <int K, Rows R>
 void add_strip_range(Sums<K>& sums, const Data& d, const Targets& b, const float* sw,
@@ -370,16 +388,7 @@ void add_strip_range(Sums<K>& sums, const Data& d, const Targets& b, const float
     const std::size_t ns = d.strips.size();
     const V e = broadcast(d.dir);
     for (std::size_t w = w0; w < w1; ++w) {
-        const StripRecord& st = d.strips[w];
-        const V da = (broadcast(st.a) - b.t) + (broadcast(st.a_lo) - b.tl);
-        const V l = broadcast(st.l);
-        const B om = by_rows<R>(
-            b,
-            [&] {
-                return pf::solid_angle_strip_r(broadcast(st.a), broadcast(st.a_lo), l,
-                                               broadcast(st.l_lo), B(st.inv_l2), b.t, b.tl, e);
-            },
-            [&] { return pf::dot(b.q, pf::solid_angle_strip_grad_r(da, l, e)); });
+        const B om = strip_kernel<R>(b, d.strips[w], e);
         for (int c = 0; c < K; ++c) {
             sums.part[c] = sums.part[c] + om * B(sw[static_cast<std::size_t>(c) * ns + w]);
         }
@@ -759,6 +768,255 @@ void velocity_tree(const Data& d, const TreeCode& tc, const float* mo, const flo
     });
 }
 
+// ---- The block preconditioner (src/backends/blocks.hpp) ----------------------------------------
+
+using Factors = BlockFactors;
+constexpr std::size_t kRows = Factors::kRows;  // the LU's panel width too
+static_assert(kRows % W == 0);
+
+// Block b's matrix into A (column-major, ld rows): entry (r, c) the exact doublet kernel of its
+// panel c at its panel r's collocation point, with the wake strips panel c feeds; zero below its
+// size. A batch of its rows at a time against every column, the targets gathered.
+void assemble_block(const Data& d, const BlockLayout& L, std::size_t b, float* A) {
+    const std::uint32_t* P = L.panel.data() + L.offset[b];
+    const std::size_t s = L.offset[b + 1] - L.offset[b], ld = Factors::rows(s);
+    const bool sheets = !d.qx.empty();
+    std::vector<float> g((sheets ? 10 : 6) * ld);  // the rows' targets; past s, the last's
+    for (std::size_t r = 0; r < ld; ++r) {
+        const std::uint32_t i = P[std::min(r, s - 1)];
+        const float* from[10] = {&d.tx[i], &d.ty[i], &d.tz[i], &d.lx[i], &d.ly[i], &d.lz[i],
+                                 nullptr,  nullptr,  nullptr,  nullptr};
+        if (sheets) {
+            from[6] = &d.qx[i], from[7] = &d.qy[i], from[8] = &d.qz[i], from[9] = &d.reach[i];
+        }
+        for (std::size_t f = 0; f < (sheets ? 10u : 6u); ++f) {
+            g[f * ld + r] = *from[f];
+        }
+    }
+    const V e = broadcast(d.dir);
+    for (std::size_t r0 = 0; r0 < ld; r0 += W) {
+        Targets t;
+        auto at = [&](std::size_t f) { return B::load(&g[f * ld + r0]); };
+        t.t = pf::make_v3(at(0), at(1), at(2));
+        t.tl = pf::make_v3(at(3), at(4), at(5));
+        t.q = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
+        t.reach = B(1.0f);
+        t.neumann = B(0.0f) > B(0.0f);
+        if (sheets) {
+            t.q = pf::make_v3(at(6), at(7), at(8));
+            t.reach = at(9);
+            t.neumann = pf::dot(t.q, t.q) > B(0.0f);
+            t.rows = !pf::pf_any(t.neumann)    ? Rows::Dirichlet
+                     : !pf::pf_any(!t.neumann) ? Rows::Neumann
+                                               : Rows::Mixed;
+        }
+        IB self;
+        for (int l = 0; l < W; ++l) {
+            const std::size_t r = std::min(r0 + static_cast<std::size_t>(l), s - 1);
+            self.v[l] = static_cast<std::int32_t>(P[r]);
+        }
+        with_rows(t.rows, [&]<Rows R>() {
+            for (std::size_t c = 0; c < s; ++c) {
+                const std::size_t j = P[c];
+                B a = near_doublet<R>(t, d.panels[j], d.lo[j], self, j);
+                for (std::uint32_t w = L.strip_offset[j]; w < L.strip_offset[j + 1]; ++w) {
+                    const std::int32_t id = L.strip_of[w];
+                    const auto strip = static_cast<std::size_t>(std::abs(id)) - 1;
+                    const B om = strip_kernel<R>(t, d.strips[strip], e);
+                    a = id > 0 ? a + om : a - om;
+                }
+                a.store(A + c * ld + r0);
+            }
+        });
+    }
+    for (std::size_t c = 0; c < s; ++c) {
+        std::fill(A + c * ld + s, A + (c + 1) * ld, 0.0f);
+    }
+}
+
+// A[r, c) -= L U over rows [r0, ld) and columns [c0, c0 + C), for the panel's columns of L and
+// rows of U [k0, k1): RB batches of rows by C columns in registers.
+template <int RB, int C>
+void update_tile(float* A, std::size_t ld, std::size_t k0, std::size_t k1, std::size_t r,
+                 std::size_t c0) {
+    B acc[RB][C];
+    for (int i = 0; i < RB; ++i) {
+        for (int j = 0; j < C; ++j) {
+            acc[i][j] = B::load(A + (c0 + j) * ld + r + i * W);
+        }
+    }
+    for (std::size_t k = k0; k < k1; ++k) {
+        B l[RB];
+        for (int i = 0; i < RB; ++i) {
+            l[i] = B::load(A + k * ld + r + i * W);
+        }
+        for (int j = 0; j < C; ++j) {
+            const B u(A[(c0 + j) * ld + k]);
+            for (int i = 0; i < RB; ++i) {
+                acc[i][j] = acc[i][j] - l[i] * u;
+            }
+        }
+    }
+    for (int i = 0; i < RB; ++i) {
+        for (int j = 0; j < C; ++j) {
+            acc[i][j].store(A + (c0 + j) * ld + r + i * W);
+        }
+    }
+}
+
+template <int C>
+void update_columns(float* A, std::size_t ld, std::size_t k0, std::size_t k1, std::size_t c0) {
+    std::size_t r = k1;
+    for (; r + 2 * W <= ld; r += 2 * W) {
+        update_tile<2, C>(A, ld, k0, k1, r, c0);
+    }
+    for (; r < ld; r += W) {
+        update_tile<1, C>(A, ld, k0, k1, r, c0);
+    }
+}
+
+// LU with partial pivoting of the s x s matrix A (column-major, ld rows, zeros below s), in place,
+// right-looking by panels of kRows columns: each panel factored column by column (rows swapped
+// whole), its rows of U solved, and the rest updated by the panel's product, a tile at a time.
+// Row q of the factors is A's row perm[q].
+void factor(float* A, std::size_t s, std::size_t ld, std::uint16_t* perm) {
+    for (std::size_t q = 0; q < s; ++q) {
+        perm[q] = static_cast<std::uint16_t>(q);
+    }
+    for (std::size_t k0 = 0; k0 < s; k0 += kRows) {
+        const std::size_t k1 = std::min(s, k0 + kRows);
+        for (std::size_t k = k0; k < k1; ++k) {
+            float* ak = A + k * ld;
+            std::size_t p = k;
+            for (std::size_t r = k + 1; r < s; ++r) {
+                if (std::abs(ak[r]) > std::abs(ak[p])) {
+                    p = r;
+                }
+            }
+            if (p != k) {
+                for (std::size_t c = 0; c < s; ++c) {
+                    std::swap(A[c * ld + k], A[c * ld + p]);
+                }
+                std::swap(perm[k], perm[p]);
+            }
+            const float inv = ak[k] != 0.0f ? 1.0f / ak[k] : 0.0f;
+            for (std::size_t r = k + 1; r < ld; ++r) {
+                ak[r] *= inv;
+            }
+            for (std::size_t c = k + 1; c < k1; ++c) {
+                float* ac = A + c * ld;
+                const float u = ac[k];
+                for (std::size_t r = k + 1; r < ld; ++r) {
+                    ac[r] -= ak[r] * u;
+                }
+            }
+        }
+        if (k1 == s) {
+            break;
+        }
+        for (std::size_t c = k1; c < s; ++c) {  // U's rows [k0, k1): L11 is unit lower
+            float* ac = A + c * ld;
+            for (std::size_t k = k0; k < k1; ++k) {
+                const float* ak = A + k * ld;
+                for (std::size_t r = k + 1; r < k1; ++r) {
+                    ac[r] -= ak[r] * ac[k];
+                }
+            }
+        }
+        std::size_t c = k1;
+        for (; c + 4 <= s; c += 4) {
+            update_columns<4>(A, ld, k0, k1, c);
+        }
+        for (; c < s; ++c) {
+            update_columns<1>(A, ld, k0, k1, c);
+        }
+    }
+}
+
+// Every block assembled and factored where it lies, the largest first (dynamic scheduling then
+// ends evenly).
+void factor_blocks(const Data& d, Factors& f) {
+    const BlockLayout& L = f.layout;
+    std::vector<std::uint32_t> by_size(L.blocks());
+    for (std::size_t b = 0; b < by_size.size(); ++b) {
+        by_size[b] = static_cast<std::uint32_t>(b);
+    }
+    std::ranges::stable_sort(by_size, [&](std::uint32_t a, std::uint32_t b) {
+        return L.offset[a + 1] - L.offset[a] > L.offset[b + 1] - L.offset[b];
+    });
+    parallel_for_chunks(by_size.size(), 1, [&](std::size_t q0, std::size_t q1) {
+        for (std::size_t q = q0; q < q1; ++q) {
+            const std::size_t b = by_size[q], s = L.offset[b + 1] - L.offset[b];
+            float* A = f.values.get() + f.at[b];
+            assemble_block(d, L, b, A);
+            factor(A, s, Factors::rows(s), f.perm.data() + L.offset[b]);
+        }
+    });
+}
+
+// x -= A[rows [r0, ld), columns [c0, c1)) x[c0, c1), a batch of rows at a time.
+void subtract_columns(const float* A, std::size_t ld, std::size_t c0, std::size_t c1,
+                      std::size_t r0, std::size_t r1, float* x) {
+    for (std::size_t r = r0; r < r1; r += W) {
+        B acc = B::load(x + r);
+        for (std::size_t c = c0; c < c1; ++c) {
+            acc = acc - B::load(A + c * ld + r) * B(x[c]);
+        }
+        acc.store(x + r);
+    }
+}
+
+// Each block's rows of r (its panels' unknowns', an image taking its original's), through its
+// factors, kept on its core: in panels of kRows columns, each's triangle then the rows past it.
+void solve_blocks(const Data& d, const Factors& f, const double* r, double* z, int k) {
+    const BlockLayout& L = f.layout;
+    const std::size_t m = d.m;
+    parallel_for_chunks(L.blocks(), 1, [&](std::size_t b0, std::size_t b1) {
+        std::vector<float> x;
+        for (std::size_t b = b0; b < b1; ++b) {
+            const std::uint32_t* P = L.panel.data() + L.offset[b];
+            const std::uint16_t* pm = f.perm.data() + L.offset[b];
+            const std::size_t s = L.offset[b + 1] - L.offset[b], ld = Factors::rows(s);
+            const float* A = f.values.get() + f.at[b];
+            x.assign(ld, 0.0f);
+            for (int q = 0; q < k; ++q) {
+                const double* rq = r + static_cast<std::size_t>(q) * m;
+                for (std::size_t i = 0; i < s; ++i) {
+                    x[i] = static_cast<float>(rq[d.order[P[pm[i]]] % m]);
+                }
+                // L, unit lower, from the top.
+                for (std::size_t c0 = 0; c0 < s; c0 += kRows) {
+                    const std::size_t c1 = std::min(s, c0 + kRows);
+                    for (std::size_t c = c0; c < c1; ++c) {
+                        for (std::size_t i = c + 1; i < c1; ++i) {
+                            x[i] -= A[c * ld + i] * x[c];
+                        }
+                    }
+                    subtract_columns(A, ld, c0, c1, c0 + kRows, ld, x.data());
+                }
+                // U, from the bottom.
+                for (std::size_t c0 = (s - 1) / kRows * kRows;; c0 -= kRows) {
+                    const std::size_t c1 = std::min(s, c0 + kRows);
+                    for (std::size_t c = c1; c-- > c0;) {
+                        x[c] /= A[c * ld + c];
+                        for (std::size_t i = c0; i < c; ++i) {
+                            x[i] -= A[c * ld + i] * x[c];
+                        }
+                    }
+                    subtract_columns(A, ld, c0, c1, 0, c0, x.data());
+                    if (c0 == 0) {
+                        break;
+                    }
+                }
+                double* zq = z + static_cast<std::size_t>(q) * m;
+                for (std::size_t i = 0; i < L.core_size[b]; ++i) {
+                    zq[d.order[P[i]]] = x[i];
+                }
+            }
+        }
+    });
+}
+
 }  // namespace
 
 #define POTFLOW_CAT2(a, b) a##b
@@ -768,11 +1026,13 @@ void velocity_tree(const Data& d, const TreeCode& tc, const float* mo, const flo
 
 const Kernels& POTFLOW_CAT(kernels_, POTFLOW_ISA)() {
 #if defined(__aarch64__)
-    static const Kernels k{"neon",      W,        apply,        source, apply_tree,
-                           source_tree, velocity, velocity_tree};  // NEON is baseline on arm64
+    static const Kernels k{"neon",        W,          apply,        source,
+                           apply_tree,    source_tree, velocity,    velocity_tree,
+                           factor_blocks, solve_blocks};  // NEON is baseline on arm64
 #else
-    static const Kernels k{POTFLOW_STR(POTFLOW_ISA), W,        apply,        source, apply_tree,
-                           source_tree,              velocity, velocity_tree};
+    static const Kernels k{POTFLOW_STR(POTFLOW_ISA), W,          apply,        source,
+                           apply_tree,               source_tree, velocity,    velocity_tree,
+                           factor_blocks,            solve_blocks};
 #endif
     return k;
 }

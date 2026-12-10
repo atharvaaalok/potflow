@@ -1,4 +1,5 @@
-// Near-field incomplete-LU preconditioner.
+// Near-field incomplete-LU preconditioner: the reference backend's, and the others' where their
+// blocks (src/backends/blocks.hpp) would not fit in memory.
 #pragma once
 
 #include <cstddef>

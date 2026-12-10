@@ -128,12 +128,12 @@ struct Solver::Impl {
         default:
             throw std::runtime_error("potflow: this backend is not available in this build");
         }
-        // On GPUs the radius is the blocks' reach (src/backends/blocks.hpp). On CPUs it is the
-        // ILU's, whose iterations cost more (129k-panel wing: radius 2 takes 27 iterations instead
-        // of 32; 2.16 s for the first solve and 1.88 for the next instead of 2.38 and 2.33).
+        // The fast backends' radius is their blocks' reach (src/backends/blocks.hpp). The
+        // reference backend's is the ILU's, which takes more iterations at 1 (129k-panel wing:
+        // 32 against 27 at 2).
         const std::string name = backend->name();
-        const bool gpu = name.starts_with("cuda") || name.starts_with("metal");
-        radius = options.preconditioner_radius.value_or(gpu ? 1.0 : 2.0);
+        const bool blocks = !name.starts_with("reference");
+        radius = options.preconditioner_radius.value_or(blocks ? 1.0 : 2.0);
     }
 
     // Whether the geometry (its wakes) depends on the freestream direction.
@@ -260,7 +260,7 @@ struct Solver::Impl {
     static constexpr int kUnaidedIterations = 10;
 
     // GMRES on the backend's device if it can (with its own preconditioner), else on the host with
-    // the ILU.
+    // the backend's preconditioner or, if it has none, the ILU.
     std::unique_ptr<detail::Krylov> krylov(const std::vector<double>& rhs, double* mu, int k,
                                            int restart) {
         if (auto device = backend->krylov(rhs.data(), k, restart, radius)) {

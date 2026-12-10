@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "backends/blocks.hpp"
 #include "backends/panel_data.hpp"
 #include "backends/treecode.hpp"
 #include "core/backend.hpp"
@@ -187,6 +188,37 @@ namespace {
 }
 
 }  // namespace
+
+TEST_CASE("cpu block preconditioner: one block of every panel inverts the operator") {
+    // Under kBlockCore unknowns one block holds them all, so with exact kernels throughout
+    // M^-1 A x = x but for float's rounding: the assembly (wake strips, Neumann rows), the LU's
+    // pivots and the solve's permutations. A wing, and a plate (a thin sheet: Neumann rows).
+    for (const TriMesh& mesh :
+         {shapes::naca_wing("2412", 1, 4, 8, 6), shapes::plate(1, 2, 8, 12)}) {
+        const detail::Geometry g = detail::build_geometry(mesh, true, {});
+        const std::size_t n = g.unknowns();
+        REQUIRE(n <= detail::kBlockCore);
+        REQUIRE(g.wake.count() > 0);
+        detail::BackendOptions exact;
+        exact.far_field_ratio = 1e9;
+        exact.tree_theta = 0;
+        auto cpu = detail::make_cpu_backend(g, exact);
+        const detail::BlockOperator inverse = cpu->preconditioner(1.0);
+        REQUIRE(inverse);
+        std::vector<double> x(n), ax(n), z(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            x[i] = std::sin(0.37 * static_cast<double>(i)) + 0.2;
+        }
+        cpu->apply(x.data(), ax.data(), 1);
+        inverse(ax.data(), z.data(), 1);
+        double err = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            err = std::max(err, std::abs(z[i] - x[i]));
+        }
+        MESSAGE(n << " unknowns: max error " << err);
+        CHECK(err < 1e-4);
+    }
+}
 
 #if defined(POTFLOW_HAVE_METAL)
 TEST_CASE("metal backend solves like the cpu, with its preconditioner on the GPU") {

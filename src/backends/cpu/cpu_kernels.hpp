@@ -2,13 +2,31 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
 
+#include "backends/blocks.hpp"
 #include "backends/panel_data.hpp"
 #include "backends/treecode.hpp"
 
 namespace potflow::detail::cpu {
 
 using Data = PanelData;
+
+// The block preconditioner (src/backends/blocks.hpp) on CPUs: block b's LU factors, column-major
+// with its rows padded with zeros to a multiple of kRows (whole SIMD batches, every width), at
+// values + at[b]; row q of them is the block's row perm[layout.offset[b] + q] (partial pivoting).
+struct BlockFactors {
+    static constexpr std::size_t kRows = 16;
+    static std::size_t rows(std::size_t s) { return (s + kRows - 1) / kRows * kRows; }
+
+    double reach = 0;
+    BlockLayout layout;
+    std::vector<std::uint64_t> at;
+    std::unique_ptr<float[]> values;  // null: none (they would not fit)
+    std::vector<std::uint16_t> perm;
+};
 
 struct Kernels {
     const char* isa;
@@ -37,6 +55,11 @@ struct Kernels {
                           const float* strip_moments, const FieldPoints& p, const FieldLists& l,
                           std::size_t g0, std::size_t g1, const float* mu, const float* sw,
                           const float* sigma, double* grad);
+    // Assembles every block of f.layout from the exact doublet kernels between its panels (wake
+    // strips included, as the operator's) into f.values, and factors it there.
+    void (*factor_blocks)(const Data&, BlockFactors& f);
+    // z (k x m) = M^-1 r (k x m), both in the unknowns' original order, with f factored.
+    void (*solve_blocks)(const Data&, const BlockFactors& f, const double* r, double* z, int k);
 };
 
 const Kernels& kernels_generic();

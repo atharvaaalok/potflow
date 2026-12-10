@@ -1,5 +1,7 @@
 // The CPU backend: float SIMD kernels on k-d-sorted panels, threaded over target batches; dense, or
 // with a treecode for the far field.
+#include <unistd.h>
+
 #include <cstdlib>
 #include <string>
 
@@ -33,6 +35,17 @@ const Kernels& best_kernels() {
 }  // namespace cpu
 
 namespace {
+
+// The machine's memory in bytes; 0 if unknown.
+std::size_t physical_memory() {
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && size > 0) {
+        return static_cast<std::size_t>(pages) * static_cast<std::size_t>(size);
+    }
+#endif
+    return 0;
+}
 
 class CpuBackend final : public Backend {
 public:
@@ -85,6 +98,36 @@ public:
             k_.source(d_, s_.data(), out_.data(), k);
         }
         scatter_sorted(d_, out_.data(), k, b);
+    }
+
+    // The block preconditioner (src/backends/blocks.hpp), assembled and factored on all cores;
+    // none (the host's ILU) if its factors would take more than a quarter of the memory.
+    BlockOperator preconditioner(double radius) override {
+        if (!blocks_ || blocks_->reach != radius) {
+            blocks_.reset();
+            auto f = std::make_unique<cpu::BlockFactors>();
+            f->reach = radius;
+            f->layout = make_blocks(d_, kBlockCore, radius, kBlockCap);
+            const BlockLayout& L = f->layout;
+            f->at.assign(L.blocks() + 1, 0);
+            for (std::size_t b = 0; b < L.blocks(); ++b) {
+                const std::size_t s = L.offset[b + 1] - L.offset[b];
+                f->at[b + 1] = f->at[b] + cpu::BlockFactors::rows(s) * s;
+            }
+            const std::size_t memory = physical_memory();
+            if (memory == 0 || f->at.back() * sizeof(float) <= memory / 4) {
+                f->values = std::make_unique_for_overwrite<float[]>(f->at.back());
+                f->perm.resize(L.panel.size());
+                k_.factor_blocks(d_, *f);
+            }
+            blocks_ = std::move(f);
+        }
+        if (!blocks_->values) {
+            return {};
+        }
+        return [this](const double* r, double* z, int k) {
+            k_.solve_blocks(d_, *blocks_, r, z, k);
+        };
     }
 
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
@@ -168,6 +211,7 @@ private:
     const cpu::Kernels& k_;
     PanelData d_;
     std::unique_ptr<TreeCode> tree_, field_tree_;
+    std::unique_ptr<cpu::BlockFactors> blocks_;
     std::vector<float> s_, sw_, moments_, strip_moments_;
     std::vector<double> work_;
     std::vector<double> out_;
