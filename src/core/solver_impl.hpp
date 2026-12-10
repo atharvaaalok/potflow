@@ -17,6 +17,7 @@
 #include "core/gmres.hpp"
 #include "core/preconditioner.hpp"
 #include "core/symmetry.hpp"
+#include "core/trefftz.hpp"
 #include "potflow/solver.hpp"
 
 namespace potflow {
@@ -432,6 +433,8 @@ struct Solver::Impl {
         for (std::size_t j = n; j < b.count(); ++j) {
             mu[j] = mu[j % n];
         }
+        r.induced_drag = detail::induced_drag(geo.wake, mu, c.density) /
+                         static_cast<double>(geo.copies);
         const double sonic = sonic_q2();
         double area = 0, supersonic = 0;
         for (std::size_t i = 0; i < n; ++i) {

@@ -16,6 +16,7 @@ add_library(potflow_core STATIC
     core/gradient.cpp
     core/solver.cpp
     core/symmetry.cpp
+    core/trefftz.cpp
 )
 add_library(potflow::core ALIAS potflow_core)
 

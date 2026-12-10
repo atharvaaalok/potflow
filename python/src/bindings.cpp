@@ -324,6 +324,10 @@ NB_MODULE(_core, m) {
         .def_ro("force", &Result::force, "Pressure force on the body.")
         .def_ro("moment", &Result::moment, "Moment about the reference point.")
         .def_ro("dynamic_pressure", &Result::dynamic_pressure, "0.5 * density * |velocity|**2.")
+        .def_ro("induced_drag", &Result::induced_drag,
+                "Induced drag from the wakes' far field (the Trefftz plane), which converges "
+                "quickly with the mesh, unlike the pressure force along the freestream; 0 without "
+                "wakes.")
         .def_ro("supersonic_fraction", &Result::supersonic_fraction,
                 "Fraction of the surface's area (both sides of thin sheets) where compressible "
                 "flow is locally supersonic, which the compressibility correction does not hold "
@@ -342,7 +346,7 @@ NB_MODULE(_core, m) {
             [](Cotangents* c, const std::optional<Scalars>& cp,
                const std::optional<Scalars>& cp_back, const std::optional<Scalars>& potential,
                const std::optional<Points>& velocity, const std::optional<Points>& velocity_back,
-               Vec3d force, Vec3d moment, double dynamic_pressure,
+               Vec3d force, Vec3d moment, double dynamic_pressure, double induced_drag,
                const std::optional<Points>& points, const std::optional<Points>& field) {
                 new (c) Cotangents{to_scalars(cp),
                                    to_scalars(cp_back),
@@ -352,6 +356,7 @@ NB_MODULE(_core, m) {
                                    force,
                                    moment,
                                    dynamic_pressure,
+                                   induced_drag,
                                    to_points(points),
                                    to_points(field)};
                 if (c->points.size() != c->field.size()) {
@@ -361,11 +366,11 @@ NB_MODULE(_core, m) {
             nb::kw_only(), "cp"_a = nb::none(), "cp_back"_a = nb::none(),
             "potential"_a = nb::none(), "velocity"_a = nb::none(), "velocity_back"_a = nb::none(),
             "force"_a = Vec3d{}, "moment"_a = Vec3d{}, "dynamic_pressure"_a = 0.0,
-            "points"_a = nb::none(), "field"_a = nb::none(),
+            "induced_drag"_a = 0.0, "points"_a = nb::none(), "field"_a = nb::none(),
             "d(objective)/d(output) for each output the objective uses: cp, cp_back and "
             "potential (m,), velocity and velocity_back (m, 3), force and moment, "
-            "dynamic_pressure, and field, (k, 3) weights of the flow's velocity at (k, 3) points "
-            "(as velocity_at takes them).");
+            "dynamic_pressure, induced_drag, and field, (k, 3) weights of the flow's velocity at "
+            "(k, 3) points (as velocity_at takes them).");
 
     nb::class_<Gradient>(
         m, "Gradient",

@@ -205,6 +205,10 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         AxisMap solved, physical, stretch;
         Vec3d velocity_b{}, rotation_b{}, ref_b{};
         double q_b = 0, m2_b = 0, beta_b = 0;
+        // The induced drag's: the strips' ends' (physical), the wake direction's, the density's.
+        std::vector<Vec3d> end_b;
+        Vec3d direction_b{};
+        double density_b = 0;
     };
     std::vector<State> state(kk);
     std::vector<double> rhs(kk * n, 0.0);
@@ -234,6 +238,20 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         st.panel.assign(all, PanelBar{});
         st.corner.assign(3 * all, Vec3d{});
         st.induced_b.assign(n, Vec3d{});
+
+        // The induced drag (trefftz.hpp), the whole wake's over the copies.
+        if (ct.induced_drag != 0 && strips > 0) {
+            const double per = ct.induced_drag / static_cast<double>(copies);
+            std::vector<double> mu_b(all, 0.0);
+            st.end_b.assign(2 * strips, Vec3d{});
+            const std::span<Vec3d> ends(st.end_b);
+            st.direction_b = detail::induced_drag_back(g.wake, mu, c.density, per, mu_b,
+                                                       ends.first(strips), ends.last(strips));
+            for (std::size_t j = 0; j < all; ++j) {
+                st.mub[j % n] += mu_b[j];
+            }
+            st.density_b = per * detail::induced_drag(g.wake, mu, 1.0);
+        }
 
         // The results, reversed.
         const Vec3d ref = c.reference_point - g.origin;
@@ -454,6 +472,10 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
             vertex[g.wake.ends[w][0]] += st.stretch.back(g.wake.a[w], sg.strip[2 * w]);
             vertex[g.wake.ends[w][1]] += st.stretch.back(g.wake.b[w], sg.strip[2 * w + 1]);
         }
+        for (std::size_t w = 0; w < st.end_b.size() / 2; ++w) {
+            vertex[g.wake.ends[w][0]] += st.end_b[w];
+            vertex[g.wake.ends[w][1]] += st.end_b[strips + w];
+        }
         Gradient& gr = *out[q];
         gr.points.resize(st.at.size());
         for (std::size_t p = 0; p < st.at.size(); ++p) {
@@ -470,7 +492,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         }
 
         // The wake's direction and compressibility's axis: the freestream's unless set.
-        Vec3d dir_b = sg.direction;
+        Vec3d dir_b = sg.direction + st.direction_b;
         if (compressible) {
             dir_b += st.solved.a_bar + st.physical.a_bar + st.stretch.a_bar;
             st.beta_b += st.solved.c1_bar - st.solved.c2_bar;
@@ -488,7 +510,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         gr.velocity = st.velocity_b;
         gr.rotation = st.rotation_b;
         gr.reference_point = st.ref_b;
-        gr.density = st.q_b * 0.5 * dot(c.velocity, c.velocity);
+        gr.density = st.q_b * 0.5 * dot(c.velocity, c.velocity) + st.density_b;
         gr.mach = compressible ? -st.beta_b * mach / beta + st.m2_b * 2 * mach : 0.0;
         gr.iterations = stats.iterations;
         gr.residual = stats.residual;

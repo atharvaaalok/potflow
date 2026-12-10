@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numbers>
 #include <functional>
 #include <random>
 #include <string>
@@ -457,7 +458,7 @@ struct Objective {
 
     Objective(const Result& r, std::size_t m, unsigned seed) {
         const std::size_t n = r.cp.size();
-        const std::vector<double> x = random_vector(16 * n + 6 * m + 7, seed);
+        const std::vector<double> x = random_vector(16 * n + 6 * m + 8, seed);
         std::size_t k = 0;
         const auto vec = [&] {
             const Vec3d v{x[k], x[k + 1], x[k + 2]};
@@ -476,6 +477,7 @@ struct Objective {
         ct.force = vec();
         ct.moment = vec();
         ct.dynamic_pressure = x[k++];
+        ct.induced_drag = x[k++];
         for (std::size_t p = 0; p < m; ++p) {
             ct.points.push_back(vec() * 1.5 + Vec3d{0.5, 0, 0});
             ct.field.push_back(vec());
@@ -484,7 +486,7 @@ struct Objective {
 
     double operator()(Solver& s, const Result& r) const {
         double j = 0;
-        for (std::size_t i = 0; i < r.cp.size(); ++i) {
+        for (std::size_t i = 0; i < ct.cp.size(); ++i) {
             j += ct.cp[i] * r.cp[i] + ct.potential[i] * r.potential[i] +
                  dot(ct.velocity[i], r.velocity[i]);
             if (!ct.cp_back.empty()) {
@@ -492,7 +494,7 @@ struct Objective {
             }
         }
         j += dot(ct.force, r.force) + dot(ct.moment, r.moment) +
-             ct.dynamic_pressure * r.dynamic_pressure;
+             ct.dynamic_pressure * r.dynamic_pressure + ct.induced_drag * r.induced_drag;
         const std::vector<Vec3d> v = s.velocity_at(ct.points, r);
         for (std::size_t p = 0; p < v.size(); ++p) {
             j += dot(ct.field[p], v[p]);
@@ -503,13 +505,20 @@ struct Objective {
 
 // Checks Solver::gradient on the reference backend against central differences: along a random
 // move of the vertices (planar_on: those on a symmetry plane y = 0 stay on it), and of each
-// condition.
-void check_gradient(const TriMesh& mesh, SolverOptions opt, const Conditions& c, std::size_t m) {
+// condition. With induced_only, of the induced drag alone (which the others would swamp).
+void check_gradient(const TriMesh& mesh, SolverOptions opt, const Conditions& c, std::size_t m,
+                    bool induced_only = false) {
     opt.backend = Backend::Reference;
     opt.tolerance = 1e-13;
     Solver solver(mesh, opt);
     const Result r = solver.solve(c);
-    const Objective j(r, m, 31);
+    Objective j(r, m, 31);
+    if (induced_only) {
+        REQUIRE(r.induced_drag > 0);
+        j.ct = Cotangents{};
+        j.ct.induced_drag = 1;
+        m = 0;
+    }
     const std::vector<Gradient> gs = solver.gradient({&r, 1}, {&j.ct, 1});
     const Gradient& g = gs[0];
     REQUIRE(g.vertices.size() == mesh.vertices.size());
@@ -662,6 +671,79 @@ TEST_CASE("gradients: a half wing on a symmetry plane") {
     c.velocity = {1, 0, 0.1};
     c.rotation = {0, 0.05, 0};
     check_gradient(half, opt, c, 2);
+}
+
+TEST_CASE("gradients: induced drag") {
+    const TriMesh wing = shapes::naca_wing("2412", 1, 4, 8, 6);
+    Conditions c;
+    c.velocity = {1, 0.05, 0.1};
+    c.reference_point = {0.25, 0, 0};
+    SUBCASE("free wakes") { check_gradient(wing, {}, c, 0, true); }
+    SUBCASE("Mach 0.5") {
+        c.mach = 0.5;
+        check_gradient(wing, {}, c, 0, true);
+    }
+    SUBCASE("a fixed wake direction") {
+        SolverOptions opt;
+        opt.wake_direction = Vec3d{1, 0, 0.05};
+        check_gradient(wing, opt, c, 0, true);
+    }
+    SUBCASE("a thin plate") {
+        c.velocity = {1, 0, 0.15};
+        check_gradient(shapes::plate(1, 2, 5, 4), {}, c, 0, true);
+    }
+    SUBCASE("a half wing") {
+        TriMesh half;
+        half.vertices = wing.vertices;
+        for (const auto& f : wing.faces) {
+            if (std::ranges::all_of(f, [&](std::uint32_t v) { return wing.vertices[v].y >= 0; })) {
+                half.faces.push_back(f);
+            }
+        }
+        SolverOptions opt;
+        opt.symmetry_planes = {Plane{{0, 0, 0}, {0, 1, 0}}};
+        c.velocity = {1, 0, 0.1};
+        check_gradient(half, opt, c, 0, true);
+    }
+}
+
+// Induced drag against lifting-line theory: a rectangular wing of aspect ratio 8 has a span
+// efficiency of about 0.95. Midpoint collocation in the Trefftz plane converges to it at first
+// order in the spanwise panels' size, from above: 1.021, 0.988 and 0.979 at 32, 64 and 96 of them
+// (about 0.96 extrapolated). A half wing on its symmetry plane has half the whole's.
+TEST_CASE("induced drag from the Trefftz plane") {
+    SolverOptions opt;
+    Conditions c;
+    c.velocity = {std::cos(0.08), 0, std::sin(0.08)};
+    double e[2];
+    for (int k = 0; k < 2; ++k) {
+        const TriMesh wing = shapes::naca_wing("0012", 1, 8, 32 * (k + 1), 32 * (k + 1));
+        Solver s(wing, opt);
+        const Result r = s.solve(c);
+        const double cl = r.force.z * c.velocity.x - r.force.x * c.velocity.z;
+        const double q = r.dynamic_pressure * 8;
+        e[k] = (cl / q) * (cl / q) / (std::numbers::pi * 8 * r.induced_drag / q);
+        MESSAGE("rectangular wing, AR 8: span efficiency ", e[k]);
+        if (k == 0) {
+            TriMesh half;
+            half.vertices = wing.vertices;
+            for (const auto& f : wing.faces) {
+                if (std::ranges::all_of(f,
+                                        [&](std::uint32_t v) { return wing.vertices[v].y >= 0; })) {
+                    half.faces.push_back(f);
+                }
+            }
+            SolverOptions ho = opt;
+            ho.symmetry_planes = {Plane{{0, 0, 0}, {0, 1, 0}}};
+            Solver hs(half, ho);
+            CHECK(hs.solve(c).induced_drag == doctest::Approx(r.induced_drag / 2).epsilon(2e-3));
+        }
+    }
+    CHECK(e[0] > e[1]);
+    CHECK(e[1] > 0.95);
+    CHECK(e[1] < 1.0);
+    Solver none(shapes::sphere(1, 1), opt);
+    CHECK(none.solve(c).induced_drag == 0);
 }
 
 TEST_CASE("gradients: results sharing a problem share an adjoint solve") {
