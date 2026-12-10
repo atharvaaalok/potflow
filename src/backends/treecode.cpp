@@ -144,11 +144,14 @@ void group_lists(const PanelData& d, const TreeCode& t, const float* x, const fl
             }
         }
     };
+    // Far tests squared, without a square root: r <= th (|v| - b.r) as (r / th + b.r)^2 <= |v|^2.
+    const double inv = 1 / th, inv_strip = 1 / (th * kStripTheta);
     walk(
         t.left, t.right,
         [&](std::size_t a, const Ball& b) {
-            const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
-            return t.radius[a] <= th * (norm(c - b.c) - b.r);
+            const Vec3d v = Vec3d{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]} - b.c;
+            const double reach = t.radius[a] * inv + b.r;
+            return reach * reach <= dot(v, v);
         },
         [&](std::size_t a) { return std::pair{d.tree[a].begin, d.tree[a].end}; }, out.far,
         out.near);
@@ -162,7 +165,9 @@ void group_lists(const PanelData& d, const TreeCode& t, const float* x, const fl
             const Vec3d v = b.c - Vec3d{t.strip_center[4 * a], t.strip_center[4 * a + 1],
                                         t.strip_center[4 * a + 2]};
             const double u = dot(v, e);
-            return t.strip_radius[a] <= th * kStripTheta * (norm(u > 0 ? v - e * u : v) - b.r);
+            const Vec3d w = u > 0 ? v - e * u : v;
+            const double reach = t.strip_radius[a] * inv_strip + b.r;
+            return reach * reach <= dot(w, w);
         },
         [&](std::size_t a) { return std::pair{t.strip_range[2 * a], t.strip_range[2 * a + 1]}; },
         out.strip_far, out.strip_near);
