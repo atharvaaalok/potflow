@@ -57,7 +57,11 @@ class Design:
         if self._last is not None and np.array_equal(self._last[0], x):
             return self._last[1]
         self.evaluations += 1
-        solver = potflow.Solver(potflow.Mesh(self.vertices(x), self.faces), backend=self.backend)
+        if self._last is None:
+            mesh = potflow.Mesh(self.vertices(x), self.faces)
+            solver = potflow.Solver(mesh, backend=self.backend)
+        else:  # a design step: the adjoint solves start from the last design's solutions
+            solver = self._last[1]["solver"].moved(self.vertices(x))
         a = x[0] * DEG
         result = solver.solve(velocity=(math.cos(a), 0.0, math.sin(a)))
         c = potflow.coefficients(result, AREA)

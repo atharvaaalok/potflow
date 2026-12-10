@@ -1,6 +1,12 @@
 """Least induced drag at CL 0.4 by twist, in PyTorch: the solve as a differentiable function
-(potflow.torch.Flow), the lattice's map in torch, and L-BFGS on the drag plus a penalty on the
-lift's distance from its target.
+(potflow.torch.Flow), the lattice's map in torch, and L-BFGS on the drag at the target lift,
+CDi (CL_TARGET / CL)^2, with a mild penalty on the lift's distance from its target.
+
+The drag scaled to the target lift is flat along the ray that scales the angle of attack and the
+twist together (for a symmetric section, nearly), and the penalty picks the point on it. A stiff
+penalty on CDi itself would make the loss some 1e5 times as curved along the angle of attack as
+along the twist, and L-BFGS's line search would stall at steps whose changes in the loss are
+below the solves' tolerance.
 
     python optimize_torch.py            # prints the iterations; writes output/loading_torch.png
 """
@@ -16,7 +22,7 @@ from optimize_scipy import plot
 from potflow.torch import Flow
 from wing import AREA, CL_TARGET, DEG, Design, span_efficiency, wing_mesh
 
-PENALTY = 1e3  # on (CL - CL_TARGET)^2: CL lands within dCDi/dCL / (2 PENALTY) of the target
+LIFT_WEIGHT = 0.1  # on (CL / CL_TARGET - 1)^2
 SCALE = 1e4  # the loss in drag counts, for L-BFGS's first step and tolerances
 
 
@@ -48,7 +54,7 @@ def main() -> None:
         steps += 1
         optimizer.zero_grad()
         cl, cdi = coefficients(x)
-        loss = SCALE * (cdi + PENALTY * (cl - CL_TARGET) ** 2)
+        loss = SCALE * (cdi * (CL_TARGET / cl) ** 2 + LIFT_WEIGHT * (cl / CL_TARGET - 1) ** 2)
         loss.backward()
         print(f"  {steps:3d}  CL {cl.item():.5f}  CDi {cdi.item():.6f}  "
               f"e {span_efficiency(cl.item(), cdi.item()):.4f}")
