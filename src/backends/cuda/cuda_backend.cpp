@@ -24,6 +24,7 @@
 #include "backends/panel_data.hpp"
 #include "backends/treecode.hpp"
 #include "core/backend.hpp"
+#include "core/parallel.hpp"
 
 namespace potflow::detail {
 namespace {
@@ -134,7 +135,7 @@ struct Device {
     CUcontext ctx = nullptr;
     Operators plain, sheets;  // without and with Neumann rows
     CUfunction leaf_moments = nullptr, shift_moments = nullptr;
-    CUfunction velocity = nullptr;
+    CUfunction velocity = nullptr, velocity_tree = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
     CUfunction to_float = nullptr, strip_strengths = nullptr, pair_omega = nullptr,
                correct = nullptr;
@@ -206,6 +207,7 @@ struct Device {
         }
         const std::pair<CUfunction*, const char*> named[] = {
             {&velocity, "pf_velocity"},
+            {&velocity_tree, "pf_velocity_tree"},
             {&leaf_moments, "pf_leaf_moments"},
             {&shift_moments, "pf_shift_moments"},
             {&block_assemble, "pf_block_assemble"},
@@ -337,6 +339,13 @@ struct TreeArgs {
     std::uint32_t nodes;
 };
 
+// The flow field's arguments, as kernels.cu declares them.
+struct FieldArgs {
+    CUdeviceptr points, order, part, centre, left, right, range, doublet, source, area;
+    std::uint32_t stride;
+    float theta;
+};
+
 // The block preconditioner's arguments, as kernels.cu declares them.
 struct BlockArgs {
     CUdeviceptr offset, panel, matrix, factors, perm;
@@ -359,13 +368,13 @@ public:
 
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), panels_(dev),
-          tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), unknown_(dev), strips_(dev), s_(dev),
-          sw_(dev),
-          sigma_(dev), points_(dev), out_(dev), fix_row_(dev), fix_offset_(dev), fix_col_(dev),
-          fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
-          area_(dev), moments_(dev), basis_(dev), leaves_(dev), leaf_range_(dev), left_(dev),
-          right_(dev), level_(dev), strip_upper_(dev), strip_lower_(dev), hs_(dev), hsw_(dev),
-          hout_(dev) {
+          tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev),
+          sigma_(dev), points_(dev), out_(dev), unknown_(dev), fix_row_(dev), fix_offset_(dev),
+          fix_col_(dev), fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev),
+          near_offset_(dev), near_(dev), area_(dev), moments_(dev), basis_(dev), leaves_(dev),
+          leaf_range_(dev), left_(dev), right_(dev), level_(dev), range_(dev), field_points_(dev),
+          field_order_(dev), field_part_(dev), field_source_(dev), strip_upper_(dev),
+          strip_lower_(dev), hs_(dev), hsw_(dev), hpts_(dev), hout_(dev) {
         // Small problems split each target's panel sum over several blocks, so that the GPU has
         // about twice the threads it can hold resident.
         splits_ = std::clamp<std::size_t>(2 * dev.threads / d_.npad, 1,
@@ -415,24 +424,17 @@ public:
         params_.npad = static_cast<std::uint32_t>(d_.npad);
         params_.strips = static_cast<std::uint32_t>(d_.strips.size());
         std::memcpy(params_.dir, d_.dir, sizeof(params_.dir));
+        field_theta_ = field_theta(options);
         if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
             tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
             const TreeCode& t = *tree_;
-            tree_args_.centre = centre_.upload(t.center.data(), t.center.size() * sizeof(float));
+            upload_clusters(t);
             tree_args_.far_offset = far_offset_.upload(t.far_offset.data(),
                                                        t.far_offset.size() * sizeof(std::uint32_t));
             tree_args_.far = far_.upload(t.far.data(), t.far.size() * sizeof(std::uint32_t));
             tree_args_.near_offset = near_offset_.upload(
                 t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
             tree_args_.near = near_.upload(t.near.data(), t.near.size() * sizeof(std::uint32_t));
-            area_.upload(d_.area.data(), d_.area.size() * sizeof(float));
-            basis_.upload(t.basis.data(), t.basis.size() * sizeof(float));
-            leaves_.upload(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
-            leaf_range_.upload(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
-            left_.upload(t.left.data(), t.left.size() * sizeof(std::int32_t));
-            right_.upload(t.right.data(), t.right.size() * sizeof(std::int32_t));
-            level_.upload(t.level.data(), t.level.size() * sizeof(std::uint32_t));
-            tree_args_.nodes = static_cast<std::uint32_t>(t.nodes);
             // Each group's lists are split over several warps, which keeps the GPU full and evens
             // out the groups' unequal work (L40S, 129k panels: 7.6 ms unsplit, 2.6 in 16 splits;
             // 37k: 3.6 and 0.8).
@@ -498,36 +500,59 @@ public:
         }
         const std::lock_guard lock(mutex_);
         set_current();
-        std::vector<float> p(6 * m);
-        for (std::size_t i = 0; i < m; ++i) {
-            split(points[i], &p[6 * i], &p[6 * i + 3]);
-        }
         std::vector<float> s(d_.n), sw(d_.strips.size()), sg(d_.n);
         gather_sorted(d_, mu, 1, s.data());
         strip_strengths(d_, s.data(), 1, sw.data());
         gather_sorted(d_, sigma, 1, sg.data());
         CUdeviceptr dp = panels_.get(), dst = strips_.get();
-        CUdeviceptr dpts = points_.upload(p.data(), p.size() * sizeof(float));
         CUdeviceptr dmu = s_.upload(s.data(), s.size() * sizeof(float));
         CUdeviceptr dsg = sigma_.upload(sg.data(), sg.size() * sizeof(float));
         CUdeviceptr dsw = sw_.upload(sw.data(), sw.size() * sizeof(float));
         CUdeviceptr dout = out_.ensure(3 * m * sizeof(double));
         Params prm = params_;
         prm.m = static_cast<std::uint32_t>(m);
-        void* args[] = {&dp, &dpts, &dmu, &dsg, &dsw, &dst, &dout, &prm};
-        const auto blocks = static_cast<unsigned>((m + kGroup - 1) / kGroup);
-        dev_.check(dev_.api.cuLaunchKernel(dev_.velocity, blocks, 1, 1, kGroup, 1, 1, 0, nullptr,
-                                           args, nullptr),
-                   "launch");
-        std::vector<double> g(3 * m);
-        dev_.check(dev_.api.cuMemcpyDtoH(g.data(), dout, g.size() * sizeof(double)), "download");
-        for (std::size_t i = 0; i < m; ++i) {
-            grad[i] = {g[3 * i], g[3 * i + 1], g[3 * i + 2]};
+        if (const TreeCode* t = field_tree()) {
+            FieldArgs fa = field_args(*t, points, m, dmu, dsg);
+            void* args[] = {&dp, &dmu, &dsg, &dsw, &dst, &dout, &prm, &fa};
+            run(dev_.velocity_tree, groups(fa.stride), 1, args);
+        } else {
+            std::vector<float> p(6 * m);
+            for (std::size_t i = 0; i < m; ++i) {
+                split(points[i], &p[6 * i], &p[6 * i + 3]);
+            }
+            CUdeviceptr dpts = points_.upload(p.data(), p.size() * sizeof(float));
+            void* args[] = {&dp, &dpts, &dmu, &dsg, &dsw, &dst, &dout, &prm};
+            run(dev_.velocity, groups(m), 1, args);
         }
+        static_assert(sizeof(Vec3d) == 3 * sizeof(double));
+        dev_.check(dev_.api.cuMemcpyDtoH(grad, dout, 3 * m * sizeof(double)), "download");
     }
 
 private:
     friend class CudaKrylov;
+
+    // The arguments of pf_velocity_tree for m field points and mu and sigma (sorted, on the GPU):
+    // the points in Morton order, as six arrays, and the clusters' moments of both layers.
+    FieldArgs field_args(const TreeCode& t, const Vec3d* points, std::size_t m, CUdeviceptr mu,
+                         CUdeviceptr sigma) {
+        const FieldPoints fp = sort_points(points, m, hpts_.ensure(6 * field_padded(m)));
+        FieldArgs fa{};
+        fa.points = field_points_.upload(fp.xyz, 6 * fp.mpad * sizeof(float));
+        fa.order = field_order_.upload(fp.order);
+        fa.part = field_part_.upload(fp.part);
+        fa.centre = tree_args_.centre;
+        fa.left = left_.get();
+        fa.right = right_.get();
+        fa.range = range_.get();
+        compute_moments(t, sigma, 1, false, field_source_);
+        fa.source = field_source_.get();
+        compute_moments(t, mu, 1, true, moments_);
+        fa.doublet = moments_.get();
+        fa.area = area_.get();
+        fa.stride = static_cast<std::uint32_t>(fp.mpad);
+        fa.theta = static_cast<float>(t.theta);
+        return fa;
+    }
 
     void set_current() const { dev_.check(dev_.api.cuCtxSetCurrent(dev_.ctx), "context"); }
 
@@ -708,12 +733,17 @@ private:
     // The treecode's moments of the k strength vectors s (sorted, on the GPU): the leaves from
     // their panels, then the other nodes a level at a time from the deepest.
     void compute_moments(CUdeviceptr s, int k, bool doublet) {
-        const TreeCode& t = *tree_;
+        compute_moments(*tree_, s, k, doublet, moments_);
+    }
+
+    // The same for tree t, into the buffer `into`; tree_args_.moments then points to it.
+    void compute_moments(const TreeCode& t, CUdeviceptr s, int k, bool doublet,
+                         DeviceBuffer& into) {
         auto blocks = [](std::size_t threads) {
             return static_cast<unsigned>((threads + kGroup - 1) / kGroup);
         };
         tree_args_.moments =
-            moments_.ensure(static_cast<std::size_t>(k) * t.nodes * kTreeTerms * sizeof(float));
+            into.ensure(static_cast<std::size_t>(k) * t.nodes * kTreeTerms * sizeof(float));
         CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get(), basis = basis_.get();
         CUdeviceptr panels = panels_.get(), area = area_.get(), mom = tree_args_.moments;
         auto count = static_cast<std::uint32_t>(t.leaves.size());
@@ -735,6 +765,39 @@ private:
         }
     }
 
+    // The clusters on the GPU, for the operators' kernels, the upward pass and the flow field's
+    // tree walk; and the panels' areas.
+    void upload_clusters(const TreeCode& t) {
+        tree_args_.centre = centre_.upload(t.center.data(), t.center.size() * sizeof(float));
+        tree_args_.nodes = static_cast<std::uint32_t>(t.nodes);
+        area_.upload(d_.area.data(), d_.area.size() * sizeof(float));
+        basis_.upload(t.basis.data(), t.basis.size() * sizeof(float));
+        leaves_.upload(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
+        leaf_range_.upload(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
+        left_.upload(t.left.data(), t.left.size() * sizeof(std::int32_t));
+        right_.upload(t.right.data(), t.right.size() * sizeof(std::int32_t));
+        level_.upload(t.level.data(), t.level.size() * sizeof(std::uint32_t));
+        std::vector<std::uint32_t> range(2 * t.nodes);
+        for (std::size_t a = 0; a < t.nodes; ++a) {
+            range[2 * a] = d_.tree[a].begin;
+            range[2 * a + 1] = d_.tree[a].end;
+        }
+        range_.upload(range);
+    }
+
+    // The tree for the flow field: the operators', else one of its own without their lists, made
+    // on first use; null if dense sums were asked for.
+    const TreeCode* field_tree() {
+        if (tree_ || field_theta_ <= 0) {
+            return tree_.get();
+        }
+        if (!field_tree_) {
+            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, false));
+            upload_clusters(*field_tree_);
+        }
+        return field_tree_.get();
+    }
+
     // y (k x m, original order) <- the results (k x npad, sorted).
     void scatter(int k, double* y) {
         const std::size_t count = out_count(k);
@@ -754,13 +817,15 @@ private:
     std::size_t fix_rows_ = 0;
     CUdeviceptr dq_ = 0;  // the targets' Neumann vectors (float4), or null without thin sheets
     std::size_t neumann_from_ = 0;  // the first target of the Neumann kernels' launch
-    std::unique_ptr<TreeCode> tree_;
+    double field_theta_ = 0;  // the flow field's (field_theta)
+    std::unique_ptr<TreeCode> tree_, field_tree_;
     TreeArgs tree_args_{};
     DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;
-    DeviceBuffer basis_, leaves_, leaf_range_, left_, right_, level_;
+    DeviceBuffer basis_, leaves_, leaf_range_, left_, right_, level_, range_;
+    DeviceBuffer field_points_, field_order_, field_part_, field_source_;
     DeviceBuffer strip_upper_, strip_lower_;
     std::unique_ptr<Blocks> blocks_;
-    HostBuffer<float> hs_, hsw_;
+    HostBuffer<float> hs_, hsw_, hpts_;
     HostBuffer<double> hout_;
     std::mutex mutex_;  // one operation at a time: the buffers are shared
 };

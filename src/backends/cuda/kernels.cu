@@ -758,6 +758,169 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     g[3 * i + 2] = acc[2] + part.z;
 }
 
+// ---- The velocity at field points by the treecode, as Metal's pf_velocity_tree: one thread per
+// point, the points sorted in Morton order so that the 32 of a warp lie close together. The warp
+// walks the tree itself, with no interaction lists, and takes the same path in every lane: a
+// cluster acts through the gradient of its expansion (the doublet layer's moments less the source
+// layer's) when it is far from the ball about the warp's points, or from each of the balls about
+// its parts' (as group_lists decides); a leaf that is not, panel by panel with a warp vote for the
+// exact kernels; and every wake strip directly. Results go to the points' own order.
+
+// The field points and the tree, as cuda_backend.cpp passes them.
+struct FieldArgs {
+    const float* points;        // sorted: x, y, z, then their rounding errors, stride floats each
+    const unsigned* order;      // sorted position -> the caller's
+    const unsigned char* part;  // each sorted point's part of its group
+    const float4* centre;       // per cluster: centre, radius
+    const int* left;            // children; -1 for leaves
+    const int* right;
+    const uint2* range;         // per cluster: its panels
+    const float* doublet;       // moments (cluster, term) of the doublet layer
+    const float* source;        // and of the source layer
+    const float* area;          // per panel
+    unsigned stride;            // sorted points, padded to a multiple of 32
+    float theta;
+};
+
+namespace {
+
+__device__ __forceinline__ float warp_min(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fminf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    }
+    return v;
+}
+
+// A cluster's moments, the doublet layer's less the source layer's, as expansion_gradient reads
+// them.
+struct FieldMoments {
+    const float* __restrict__ d;
+    const float* __restrict__ s;
+    __host__ __device__ float operator[](unsigned k) const { return d[k] - s[k]; }
+};
+
+// The exact velocity kernels of panel j at a field point.
+__device__ __noinline__ V3<float> near_velocity(const PanelRecord* __restrict__ panels, unsigned j,
+                                                float mu, float sigma, const Target& t) {
+    const PanelRecord& p = panels[j];
+    const V3<float> area = v3(p.area);
+    const V3<float> normal = area * (1.0f / sqrtf(pf::dot(area, area)));
+    const Corners cn = corners(p, t);
+    const pf::SourceDoublet<float> k = pf::source_doublet_d(cn.d0, cn.d1, cn.d2, normal, area);
+    return pf::solid_angle_grad_d(cn.d0, cn.d1, cn.d2) * mu - k.source_grad * sigma;
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_velocity_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ mu,
+                     const float* __restrict__ sigma, const float* __restrict__ sw,
+                     const StripRecord* __restrict__ strips, double* __restrict__ g, Params prm,
+                     FieldArgs fa) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, S = fa.stride;
+    if (i >= S) {
+        return;  // S is a multiple of 32: whole warps return
+    }
+    Target tg{};
+    tg.x = fa.points[i], tg.y = fa.points[S + i], tg.z = fa.points[2 * S + i];
+    tg.xl = fa.points[3 * S + i], tg.yl = fa.points[4 * S + i], tg.zl = fa.points[5 * S + i];
+    tg.far_scale = 1.0f;
+    const V3<float> t = make_v3(tg.x, tg.y, tg.z);
+    // The balls about the warp's points, b, and about the part of them this lane's is in, p.
+    float4 b{}, p{};
+    const unsigned mine = fa.part[i];
+    const unsigned parts = static_cast<unsigned>(warp_max(static_cast<float>(mine))) + 1;
+    for (unsigned q = 0; q <= parts; ++q) {
+        const bool in = q == parts || q == mine;
+        const float cx = 0.5f * (warp_min(in ? tg.x : INFINITY) + warp_max(in ? tg.x : -INFINITY));
+        const float cy = 0.5f * (warp_min(in ? tg.y : INFINITY) + warp_max(in ? tg.y : -INFINITY));
+        const float cz = 0.5f * (warp_min(in ? tg.z : INFINITY) + warp_max(in ? tg.z : -INFINITY));
+        const float dx = tg.x - cx, dy = tg.y - cy, dz = tg.z - cz;
+        const float r = sqrtf(warp_max(in ? fmaf(dx, dx, fmaf(dy, dy, dz * dz)) : 0.0f));
+        if (q == parts) {
+            b = make_float4(cx, cy, cz, r);
+        } else if (q == mine) {
+            p = make_float4(cx, cy, cz, r);
+        }
+    }
+    double acc[3] = {0.0, 0.0, 0.0};
+    V3<float> part = make_v3(0.0f, 0.0f, 0.0f);
+    unsigned count = 0;
+    auto add = [&](V3<float> v) {
+        part = part + v;
+        if (++count == kGroup) {
+            acc[0] += part.x, acc[1] += part.y, acc[2] += part.z;
+            part = make_v3(0.0f, 0.0f, 0.0f);
+            count = 0;
+        }
+    };
+    int stack[64];
+    int top = 0;
+    stack[top++] = 0;
+    while (top > 0) {
+        const int a = stack[--top];
+        const float4 cr = __ldg(&fa.centre[a]);
+        const float bx = cr.x - b.x, by = cr.y - b.y, bz = cr.z - b.z;
+        const float px = cr.x - p.x, py = cr.y - p.y, pz = cr.z - p.z;
+        const bool far_all =
+            cr.w <= fa.theta * (sqrtf(fmaf(bx, bx, fmaf(by, by, bz * bz))) - b.w);
+        const bool far_part =
+            cr.w <= fa.theta * (sqrtf(fmaf(px, px, fmaf(py, py, pz * pz))) - p.w);
+        if (far_all || __all_sync(0xffffffffu, far_part)) {
+            const V3<float> r = make_v3(tg.x - cr.x, tg.y - cr.y, tg.z - cr.z);
+            const unsigned off = static_cast<unsigned>(a) * pf::kExpansionTerms;
+            add(pf::expansion_gradient(r, rsqrtf(pf::dot(r, r)),
+                                       FieldMoments{fa.doublet + off, fa.source + off}));
+        } else if (__ldg(&fa.left[a]) < 0) {
+            const uint2 rg = __ldg(&fa.range[a]);
+            for (unsigned j = rg.x; j < rg.y; ++j) {
+                const PanelRecord& pj = panels[j];
+                const V3<float> area = v3(pj.area);
+                const V3<float> c = v3(pj.c);
+                const V3<float> r = t - c;
+                const float m = __ldg(&mu[j]), sg = __ldg(&sigma[j]);
+                V3<float> v = pf::solid_angle_grad_far(t, c, area) * m -
+                              pf::source_grad_far(t, c, __ldg(&fa.area[j])) * sg;
+                const bool is_near = pf::dot(r, r) <= pj.far2;
+                if (__any_sync(0xffffffffu, is_near)) {
+                    if (is_near) {
+                        v = near_velocity(panels, j, m, sg, tg);
+                    }
+                }
+                add(v);
+            }
+        } else {
+            stack[top++] = __ldg(&fa.right[a]);
+            stack[top++] = __ldg(&fa.left[a]);
+        }
+    }
+    acc[0] += part.x, acc[1] += part.y, acc[2] += part.z;
+    const V3<float> e = v3(prm.dir);
+    part = make_v3(0.0f, 0.0f, 0.0f);
+    for (unsigned w = 0; w < prm.strips; ++w) {
+        const StripRecord& s = strips[w];
+        const V3<float> da = make_v3((s.a[0] - tg.x) + (s.a_lo[0] - tg.xl),
+                                     (s.a[1] - tg.y) + (s.a_lo[1] - tg.yl),
+                                     (s.a[2] - tg.z) + (s.a_lo[2] - tg.zl));
+        part = part + pf::solid_angle_strip_grad_r(da, v3(s.l), e) * __ldg(&sw[w]);
+    }
+    if (i < prm.m) {
+        const unsigned o = fa.order[i];
+        g[3 * o] = acc[0] + part.x;
+        g[3 * o + 1] = acc[1] + part.y;
+        g[3 * o + 2] = acc[2] + part.z;
+    }
+}
+
 // ---- The block preconditioner (src/backends/blocks.hpp): restricted additive Schwarz.
 
 namespace {
