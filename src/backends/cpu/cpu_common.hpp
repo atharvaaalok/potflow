@@ -559,6 +559,24 @@ struct Batches {
             f(b, b + kTreeGroup);
         }
     }
+    // The same, with flush() after every kTile of the groups' batches and after the last: float
+    // partial sums held across groups move into double then, after as many terms as the
+    // operators' (Sums), so that cheap terms do not wait on lane sums.
+    template <class F, class Flush>
+    void each_group(F&& f, Flush&& flush) const {
+        std::size_t count = 0;
+        each_group([&](std::size_t b, std::size_t e) {
+            f(b, e);
+            count += (e - b) / W;
+            if (count >= kTile) {
+                flush();
+                count = 0;
+            }
+        });
+        if (count > 0) {
+            flush();
+        }
+    }
 };
 
 // Cluster a (a strip cluster's if Strip): its moments' cotangents L[a] = sum over the batches'
@@ -569,38 +587,46 @@ void cluster_transposed(const Data& d, const TreeCode& tc, std::size_t a, const 
     const std::size_t nodes = Strip ? tc.strip_nodes : tc.nodes;
     const V f[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
     double acc[K][kTreeTerms] = {};
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part[K][kTreeTerms];
+    B part[K][kTreeTerms];
+    const auto clear = [&] {
         for (int c = 0; c < K; ++c) {
             for (std::size_t i = 0; i < kTreeTerms; ++i) {
                 part[c][i] = B(0.0f);
             }
         }
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const Targets b = load_targets(d, i0);
-            const Weights<K> w(lambda, d.npad, i0);
-            with_rows(b.rows, [&]<Rows R>() {
-                pf::Taylor<B> ak;
-                if constexpr (Strip) {
-                    ak = strip_cluster_terms<R>(
-                        b, to_frame(f, b.t - broadcast(&tc.strip_center[4 * a])),
-                        to_frame(f, b.q));
-                } else {
-                    ak = cluster_terms<R>(b, b.t - broadcast(&tc.center[4 * a]));
-                }
-                for (int c = 0; c < K; ++c) {
-                    for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
-                        part[c][i] = part[c][i] + w.w[c] * ak.a[i];
-                    }
-                }
-            });
-        }
+    };
+    clear();
+    const auto flush = [&] {
         for (int c = 0; c < K; ++c) {
             for (std::size_t i = 0; i < kTreeTerms; ++i) {
                 acc[c][i] += lanes(part[c][i]);
             }
         }
-    });
+        clear();
+    };
+    batches.each_group(
+        [&](std::size_t i_begin, std::size_t i_end) {
+            for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
+                const Targets b = load_targets(d, i0);
+                const Weights<K> w(lambda, d.npad, i0);
+                with_rows(b.rows, [&]<Rows R>() {
+                    pf::Taylor<B> ak;
+                    if constexpr (Strip) {
+                        ak = strip_cluster_terms<R>(
+                            b, to_frame(f, b.t - broadcast(&tc.strip_center[4 * a])),
+                            to_frame(f, b.q));
+                    } else {
+                        ak = cluster_terms<R>(b, b.t - broadcast(&tc.center[4 * a]));
+                    }
+                    for (int c = 0; c < K; ++c) {
+                        for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
+                            part[c][i] = part[c][i] + w.w[c] * ak.a[i];
+                        }
+                    }
+                });
+            }
+        },
+        flush);
     for (int c = 0; c < K; ++c) {
         double* la = L + (static_cast<std::size_t>(c) * nodes + a) * kTreeTerms;
         for (std::size_t i = 0; i < kTreeTerms; ++i) {
@@ -635,29 +661,35 @@ void cluster_velocity_t(const TreeCode& tc, std::size_t a, const Batches& batche
                         const FieldBatch& p, double* L) {
     const V f[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
     double acc[kTreeTerms] = {};
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part[kTreeTerms];
-        for (std::size_t i = 0; i < kTreeTerms; ++i) {
-            part[i] = B(0.0f);
-        }
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const V t = p.t(i0), w = p.weight(i0);
-            pf::Taylor<B> ak;
-            if constexpr (Strip) {
-                const V r = to_frame(f, t - broadcast(&tc.strip_center[4 * a]));
-                ak = pf::strip_taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), to_frame(f, w));
-            } else {
-                const V r = t - broadcast(&tc.center[4 * a]);
-                ak = pf::taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), w);
-            }
-            for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
-                part[i] = part[i] + ak.a[i];
-            }
-        }
+    B part[kTreeTerms];
+    for (std::size_t i = 0; i < kTreeTerms; ++i) {
+        part[i] = B(0.0f);
+    }
+    const auto flush = [&] {
         for (std::size_t i = 0; i < kTreeTerms; ++i) {
             acc[i] += lanes(part[i]);
+            part[i] = B(0.0f);
         }
-    });
+    };
+    batches.each_group(
+        [&](std::size_t i_begin, std::size_t i_end) {
+            for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
+                const V t = p.t(i0), w = p.weight(i0);
+                pf::Taylor<B> ak;
+                if constexpr (Strip) {
+                    const V r = to_frame(f, t - broadcast(&tc.strip_center[4 * a]));
+                    ak =
+                        pf::strip_taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), to_frame(f, w));
+                } else {
+                    const V r = t - broadcast(&tc.center[4 * a]);
+                    ak = pf::taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), w);
+                }
+                for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
+                    part[i] = part[i] + ak.a[i];
+                }
+            }
+        },
+        flush);
     double* la = L + a * kTreeTerms;
     for (std::size_t i = 0; i < kTreeTerms; ++i) {
         la[i] += acc[i];

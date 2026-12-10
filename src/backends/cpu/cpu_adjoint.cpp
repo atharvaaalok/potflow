@@ -17,41 +17,49 @@ template <int K, bool Doublet>
 void panels_transposed(const Data& d, std::size_t j0, std::size_t j1, const Batches& batches,
                        const float* lambda, double* z) {
     double acc[K][kLeafSize] = {};
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part[K][kLeafSize];
+    B part[K][kLeafSize];
+    const auto clear = [&] {
         for (int c = 0; c < K; ++c) {
             for (std::size_t j = 0; j < kLeafSize; ++j) {
                 part[c][j] = B(0.0f);
             }
         }
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const Targets b = load_targets(d, i0);
-            const Weights<K> w(lambda, d.npad, i0);
-            with_rows(b.rows, [&]<Rows R>() {
-                auto [far, near] = [&] {
-                    if constexpr (Doublet) {
-                        return doublet_kernels<R>(d, b, i0);
-                    } else {
-                        return source_kernels<R>(d, b, i0);
-                    }
-                }();
-                for (std::size_t j = j0; j < j1; ++j) {
-                    B k;
-                    if (far(j, k)) {
-                        k = near(j);
-                    }
-                    for (int c = 0; c < K; ++c) {
-                        part[c][j - j0] = part[c][j - j0] + w.w[c] * k;
-                    }
-                }
-            });
-        }
+    };
+    clear();
+    const auto flush = [&] {
         for (int c = 0; c < K; ++c) {
             for (std::size_t j = j0; j < j1; ++j) {
                 acc[c][j - j0] += lanes(part[c][j - j0]);
             }
         }
-    });
+        clear();
+    };
+    batches.each_group(
+        [&](std::size_t i_begin, std::size_t i_end) {
+            for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
+                const Targets b = load_targets(d, i0);
+                const Weights<K> w(lambda, d.npad, i0);
+                with_rows(b.rows, [&]<Rows R>() {
+                    auto [far, near] = [&] {
+                        if constexpr (Doublet) {
+                            return doublet_kernels<R>(d, b, i0);
+                        } else {
+                            return source_kernels<R>(d, b, i0);
+                        }
+                    }();
+                    for (std::size_t j = j0; j < j1; ++j) {
+                        B k;
+                        if (far(j, k)) {
+                            k = near(j);
+                        }
+                        for (int c = 0; c < K; ++c) {
+                            part[c][j - j0] = part[c][j - j0] + w.w[c] * k;
+                        }
+                    }
+                });
+            }
+        },
+        flush);
     for (int c = 0; c < K; ++c) {
         for (std::size_t j = j0; j < j1; ++j) {
             z[static_cast<std::size_t>(c) * d.n + j] += acc[c][j - j0];
@@ -65,25 +73,30 @@ void strip_transposed(const Data& d, std::size_t w, const Batches& batches, cons
                       double* zw) {
     const V e = broadcast(d.dir);
     double acc[K] = {};
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part[K];
-        for (int c = 0; c < K; ++c) {
-            part[c] = B(0.0f);
-        }
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const Targets b = load_targets(d, i0);
-            const Weights<K> wt(lambda, d.npad, i0);
-            with_rows(b.rows, [&]<Rows R>() {
-                const B om = strip_kernel<R>(b, d.strips[w], e);
-                for (int c = 0; c < K; ++c) {
-                    part[c] = part[c] + wt.w[c] * om;
-                }
-            });
-        }
+    B part[K];
+    for (int c = 0; c < K; ++c) {
+        part[c] = B(0.0f);
+    }
+    const auto flush = [&] {
         for (int c = 0; c < K; ++c) {
             acc[c] += lanes(part[c]);
+            part[c] = B(0.0f);
         }
-    });
+    };
+    batches.each_group(
+        [&](std::size_t i_begin, std::size_t i_end) {
+            for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
+                const Targets b = load_targets(d, i0);
+                const Weights<K> wt(lambda, d.npad, i0);
+                with_rows(b.rows, [&]<Rows R>() {
+                    const B om = strip_kernel<R>(b, d.strips[w], e);
+                    for (int c = 0; c < K; ++c) {
+                        part[c] = part[c] + wt.w[c] * om;
+                    }
+                });
+            }
+        },
+        flush);
     for (int c = 0; c < K; ++c) {
         zw[static_cast<std::size_t>(c) * d.strips.size() + w] += acc[c];
     }
@@ -242,24 +255,29 @@ void source_tree_t(const Data& d, const TreeCode& tc, const InverseLists& v, con
 void panels_velocity_t(const Data& d, std::size_t j0, std::size_t j1, const Batches& batches,
                        const FieldBatch& p, double* z_mu, double* z_sigma) {
     double acc[2][kLeafSize] = {};
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part[2][kLeafSize];
-        for (std::size_t j = 0; j < kLeafSize; ++j) {
-            part[0][j] = part[1][j] = B(0.0f);
-        }
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const V t = p.t(i0), tl = p.tl(i0), w = p.weight(i0);
-            for (std::size_t j = j0; j < j1; ++j) {
-                const VelocityKernels k = panel_velocity_kernels(d, j, t, tl);
-                part[0][j - j0] = part[0][j - j0] + pf::dot(w, k.doublet);
-                part[1][j - j0] = part[1][j - j0] + pf::dot(w, k.source);
-            }
-        }
+    B part[2][kLeafSize];
+    for (std::size_t j = 0; j < kLeafSize; ++j) {
+        part[0][j] = part[1][j] = B(0.0f);
+    }
+    const auto flush = [&] {
         for (std::size_t j = j0; j < j1; ++j) {
             acc[0][j - j0] += lanes(part[0][j - j0]);
             acc[1][j - j0] += lanes(part[1][j - j0]);
+            part[0][j - j0] = part[1][j - j0] = B(0.0f);
         }
-    });
+    };
+    batches.each_group(
+        [&](std::size_t i_begin, std::size_t i_end) {
+            for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
+                const V t = p.t(i0), tl = p.tl(i0), w = p.weight(i0);
+                for (std::size_t j = j0; j < j1; ++j) {
+                    const VelocityKernels k = panel_velocity_kernels(d, j, t, tl);
+                    part[0][j - j0] = part[0][j - j0] + pf::dot(w, k.doublet);
+                    part[1][j - j0] = part[1][j - j0] + pf::dot(w, k.source);
+                }
+            }
+        },
+        flush);
     for (std::size_t j = j0; j < j1; ++j) {
         z_mu[j] += acc[0][j - j0];
         z_sigma[j] -= acc[1][j - j0];
@@ -271,16 +289,20 @@ void strip_velocity_t(const Data& d, std::size_t w, const Batches& batches, cons
     const StripRecord& st = d.strips[w];
     const V e = broadcast(d.dir);
     double acc = 0;
-    batches.each_group([&](std::size_t i_begin, std::size_t i_end) {
-        B part(0.0f);
-        for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
-            const V t = p.t(i0), tl = p.tl(i0);
-            const V da = (broadcast(st.a) - t) + (broadcast(st.a_lo) - tl);
-            const V g = pf::solid_angle_strip_grad_r(da, broadcast(st.l), e);
-            part = part + pf::dot(p.weight(i0), g);
-        }
-        acc += lanes(part);
-    });
+    B part(0.0f);
+    batches.each_group(
+        [&](std::size_t i_begin, std::size_t i_end) {
+            for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
+                const V t = p.t(i0), tl = p.tl(i0);
+                const V da = (broadcast(st.a) - t) + (broadcast(st.a_lo) - tl);
+                const V g = pf::solid_angle_strip_grad_r(da, broadcast(st.l), e);
+                part = part + pf::dot(p.weight(i0), g);
+            }
+        },
+        [&] {
+            acc += lanes(part);
+            part = B(0.0f);
+        });
     zw[w] += acc;
 }
 
