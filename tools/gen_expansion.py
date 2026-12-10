@@ -169,6 +169,89 @@ def strip_coefficients(p, arr):
     return out
 
 
+def derivative_lines(ks, index_hi, src, dst):
+    """Lines setting dst[i] = q . grad of the coefficient of term i,
+    -sum_j q_j (k_j + 1) src[k + e_j], src holding the coefficients to one order more than ks."""
+    out = []
+    for i, k in enumerate(ks):
+        parts = []
+        for ax in range(3):
+            k1 = list(k)
+            k1[ax] += 1
+            coef = f"T({k[ax] + 1}.0f) * " if k[ax] > 0 else ""
+            parts.append(f"{coef}q.{'xyz'[ax]} * {src}[{index_hi[tuple(k1)]}]")
+        out.append(f"    {dst}[{i}] = T(0.0f) - ({' + '.join(parts)});")
+    return out
+
+
+def centre_functions(p):
+    """The coefficients to order p + 1 that gradients take for clusters' centres."""
+    k1s, k2s = terms(p + 1), terms(p + 2)
+    index2 = {k: i for i, k in enumerate(k2s)}
+    out = ["""// ---- Clusters' centres, for gradients. A cluster's truncated expansion at x,
+// sum_(|k| <= p) a_k(x - c) m_k, depends on its centre c, the bounding box of its panels: with
+// d a_k(x - c) / d c_i = (k_i + 1) a_(k + e_i) and d m_k / d c_i = -k_i m_(k - e_i), the sum's
+// derivative telescopes to sum_(|k| = p) (k_i + 1) a_(k + e_i) m_k, its terms of order p + 1. The
+// functions below give the coefficients to order p + 1 (those of order <= p as taylor and the like
+// give them, then kExpansionExt - kExpansionTerms of order p + 1).
+template <class T>
+struct TaylorExt {
+    T a[kExpansionExt];
+};
+
+// taylor's, to order p + 1.
+template <class T>
+PF_FN TaylorExt<T> taylor_ext(V3<T> r, T inv_r) {"""]
+    out.append(f"    T a[{len(k1s)}];")
+    out.append("    const T i2 = inv_r * inv_r;")
+    out.extend(constants(p + 2))
+    out.append("    a[0] = inv_r;")
+    out.extend(recurrence(p + 1, "a"))
+    out.append("""    TaylorExt<T> t;
+    for (int i = 0; i < kExpansionExt; ++i) {
+        t.a[i] = a[i];
+    }
+    return t;
+}
+
+// taylor_derivative's, to order p + 1.
+template <class T>
+PF_FN TaylorExt<T> taylor_derivative_ext(V3<T> r, T inv_r, V3<T> q) {""")
+    out.append(f"    T a[{len(k2s)}];")
+    out.append("    const T i2 = inv_r * inv_r;")
+    out.extend(constants(p + 3))
+    out.append("    a[0] = inv_r;")
+    out.extend(recurrence(p + 2, "a"))
+    out.append("    TaylorExt<T> t;")
+    out.extend(derivative_lines(k1s, index2, "a", "t.a"))
+    out.append("""    return t;
+}
+
+// strip_taylor's, to order p + 1.
+template <class T>
+PF_FN TaylorExt<T> strip_taylor_ext(V3<T> r, T inv_r) {""")
+    out.append(f"    T b[{len(k1s)}];")
+    out.extend(strip_coefficients(p + 1, "b"))
+    out.append("""    TaylorExt<T> t;
+    for (int i = 0; i < kExpansionExt; ++i) {
+        t.a[i] = b[i];
+    }
+    return t;
+}
+
+// strip_taylor_derivative's, to order p + 1.
+template <class T>
+PF_FN TaylorExt<T> strip_taylor_derivative_ext(V3<T> r, T inv_r, V3<T> q) {""")
+    out.append(f"    T b[{len(k2s)}];")
+    out.extend(strip_coefficients(p + 2, "b"))
+    out.append("    TaylorExt<T> t;")
+    out.extend(derivative_lines(k1s, index2, "b", "t.a"))
+    out.append("""    return t;
+}
+""")
+    return out
+
+
 def main():
     p = int(sys.argv[1]) if len(sys.argv) > 1 else 4
     ks = terms(p)
@@ -185,7 +268,7 @@ def main():
 namespace pf {{
 
 // An enum, since Metal allows no program-scope variables outside the constant address space.
-enum {{ kExpansionOrder = {p}, kExpansionTerms = {len(ks)} }};
+enum {{ kExpansionOrder = {p}, kExpansionTerms = {len(ks)}, kExpansionExt = {len(terms(p + 1))} }};
 
 template <class T>
 struct Taylor {{
@@ -457,9 +540,9 @@ PF_FN V3<T> strip_expansion_gradient(V3<T> r, T inv_r, M m) {""")
         out.append("    }")
     out.append("""    return make_v3(T(0.0f) - gx, T(0.0f) - gy, T(0.0f) - gz);
 }
-
-}  // namespace pf
 """)
+    out.extend(centre_functions(p))
+    out.append("}  // namespace pf\n")
     sys.stdout.write("\n".join(out))
 
 

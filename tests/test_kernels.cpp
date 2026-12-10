@@ -6,6 +6,7 @@
 #include <cmath>
 #include <numbers>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "backends/treecode.hpp"
@@ -403,6 +404,112 @@ TEST_CASE("treecode expansion: moment shifts and doublet layers") {
             }
         }
         CHECK(d.m[i] == doctest::Approx(want).epsilon(1e-12));
+    }
+}
+
+TEST_CASE("treecode expansion: to order p + 1, and a centre's derivative") {
+    const V3<double> r = pf::make_v3(0.9, -1.3, 2.1), q = pf::make_v3(0.3, 0.8, -0.5);
+    using Ext = pf::TaylorExt<double>;
+    const auto inv = [](V3<double> x) { return 1.0 / std::sqrt(pf::dot(x, x)); };
+    const Ext a = pf::taylor_ext(r, inv(r)), aq = pf::taylor_derivative_ext(r, inv(r), q);
+    const Ext b = pf::strip_taylor_ext(r, inv(r)),
+              bq = pf::strip_taylor_derivative_ext(r, inv(r), q);
+    // Up to order p, the terms taylor and the like give.
+    const pf::Taylor<double> a0 = pf::taylor(r, inv(r)), aq0 = pf::taylor_derivative(r, inv(r), q);
+    const pf::Taylor<double> b0 = pf::strip_taylor(r, inv(r));
+    const pf::Taylor<double> bq0 = pf::strip_taylor_derivative(r, inv(r), q);
+    for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+        CHECK(a.a[i] == doctest::Approx(a0.a[i]).epsilon(1e-14));
+        CHECK(aq.a[i] == doctest::Approx(aq0.a[i]).epsilon(1e-14));
+        CHECK(b.a[i] == doctest::Approx(b0.a[i]).epsilon(1e-14));
+        CHECK(bq.a[i] == doctest::Approx(bq0.a[i]).epsilon(1e-14));
+    }
+    // Of order p + 1, from d a_k / d r_i = -(k_i + 1) a_(k + e_i) at order p; and the derivatives
+    // along q of all of them, by central differences. The strips' have no k = 0 term (doublet
+    // layers have no monopole moment).
+    const double h = 1e-5;
+    const auto step = [&](V3<double> d, auto f) {
+        const V3<double> rp = r + d * h, rm = r - d * h;
+        const Ext ep = f(rp, inv(rp)), em = f(rm, inv(rm));
+        Ext g{};
+        for (std::size_t i = 0; i < detail::kTreeExt; ++i) {
+            g.a[i] = (ep.a[i] - em.a[i]) / (2 * h);
+        }
+        return g;
+    };
+    const auto plain = [](V3<double> x, double ir) { return pf::taylor_ext(x, ir); };
+    const auto strip = [](V3<double> x, double ir) { return pf::strip_taylor_ext(x, ir); };
+    for (const auto& [e, de, f] : {std::tuple{&a, &aq, 0}, std::tuple{&b, &bq, 1}}) {
+        const Ext along = f == 0 ? step(q, plain) : step(q, strip);
+        double scale = 0;
+        for (std::size_t i = 0; i < detail::kTreeExt; ++i) {
+            scale = std::max(scale, std::abs(de->a[i]));
+        }
+        for (std::size_t i = f; i < detail::kTreeExt; ++i) {
+            CHECK(std::abs(along.a[i] - de->a[i]) <= 1e-6 * scale);
+        }
+        for (std::size_t x = 0; x < 3; ++x) {
+            V3<double> ex = pf::make_v3(0.0, 0.0, 0.0);
+            (x == 0 ? ex.x : x == 1 ? ex.y : ex.z) = 1.0;
+            const Ext g = f == 0 ? step(ex, plain) : step(ex, strip);
+            for (std::size_t i = f; i < detail::kTreeTerms; ++i) {
+                const auto& k = detail::kTerms.k[i];
+                const double want =
+                    -(k[x] + 1) * e->a[static_cast<std::size_t>(detail::kTerms.plus1[i][x])];
+                CHECK(std::abs(g.a[i] - want) <= 1e-6 * scale);
+            }
+        }
+    }
+    // A centre's derivative: point weights' truncated expansion about c at x, and for the strips'
+    // kernel a doublet layer's of them, change with c as sum_(|k| = p) (k_i + 1) a_(k + e_i) m_k.
+    const std::vector<std::array<double, 4>> pts = {
+        {0.3, -0.2, 0.5, 1.5}, {-0.4, 0.1, 0.2, -0.7}, {0.1, 0.6, -0.3, 2.0}};
+    const auto moments = [&](V3<double> c) {
+        pf::Moments<double> m{};
+        for (const auto& pt : pts) {
+            const pf::Moments<double> h0 =
+                pf::monomials(pf::make_v3(pt[0] - c.x, pt[1] - c.y, pt[2] - c.z));
+            for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+                m.m[i] += pt[3] * h0.m[i];
+            }
+        }
+        return m;
+    };
+    const V3<double> x = pf::make_v3(2.5, -1.8, 3.1), c = pf::make_v3(0.1, 0.2, -0.1);
+    for (const bool strips : {false, true}) {
+        const auto layer = [&](V3<double> cc) {
+            const pf::Moments<double> m = moments(cc);
+            return strips ? pf::doublet_moments(pf::make_v3(0.6, 0.0, 0.8), m) : m;
+        };
+        const auto phi = [&](V3<double> cc) {
+            const V3<double> rc = x - cc;
+            const pf::Taylor<double> t =
+                strips ? pf::strip_taylor(rc, inv(rc)) : pf::taylor(rc, inv(rc));
+            const pf::Moments<double> m = layer(cc);
+            double s = 0;
+            for (std::size_t i = 0; i < detail::kTreeTerms; ++i) {
+                s += t.a[i] * m.m[i];
+            }
+            return s;
+        };
+        const V3<double> rc = x - c;
+        const Ext t = strips ? pf::strip_taylor_ext(rc, inv(rc)) : pf::taylor_ext(rc, inv(rc));
+        const pf::Moments<double> m = layer(c);
+        for (std::size_t ax = 0; ax < 3; ++ax) {
+            double want = 0;
+            const std::size_t top = (detail::kTreeOrder + 1) * (detail::kTreeOrder + 2) / 2;
+            for (std::size_t i = detail::kTreeTerms - top; i < detail::kTreeTerms; ++i) {
+                const auto& k = detail::kTerms.k[i];
+                want += (k[ax] + 1) * m.m[i] *
+                        t.a[static_cast<std::size_t>(detail::kTerms.plus1[i][ax])];
+            }
+            V3<double> d = pf::make_v3(0.0, 0.0, 0.0);
+            (ax == 0 ? d.x : ax == 1 ? d.y : d.z) = 1e-4;
+            const double fd = (phi(c + d) - phi(c - d)) / 2e-4;
+            INFO("strips ", strips, " axis ", ax);
+            CHECK(std::abs(want) > 1e-6);  // the truncation's, small but not zero
+            CHECK(fd == doctest::Approx(want).epsilon(1e-6));
+        }
     }
 }
 
