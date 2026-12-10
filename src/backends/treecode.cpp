@@ -246,13 +246,13 @@ void strip_clusters(const PanelData& d, TreeCode& t) {
             const auto [p, l] = ends(j);
             const Vec3d b = p + l;
             const double xs[2][3] = {{p.x, p.y, p.z}, {b.x, b.y, b.z}};
-            for (std::uint32_t e = 0; e < 2; ++e) {
+            for (std::uint32_t end = 0; end < 2; ++end) {
                 for (int c = 0; c < 3; ++c) {
-                    if (xs[e][c] < lo[c]) {
-                        lo[c] = xs[e][c], ex[2 * c] = 2 * j + e;
+                    if (xs[end][c] < lo[c]) {
+                        lo[c] = xs[end][c], ex[2 * c] = 2 * j + end;
                     }
-                    if (xs[e][c] > hi[c]) {
-                        hi[c] = xs[e][c], ex[2 * c + 1] = 2 * j + e;
+                    if (xs[end][c] > hi[c]) {
+                        hi[c] = xs[end][c], ex[2 * c + 1] = 2 * j + end;
                     }
                 }
             }
