@@ -89,8 +89,26 @@ g_d = ffd.vjp(grads["CL"].vertices)               # dCL/d(control displacements)
 
 `ffd(d)` computes with `d`'s own library, so it is differentiable in PyTorch and JAX too.
 [`examples/optimize`](../examples/optimize) twists a wing this way for least induced drag at a
-given lift, with SciPy's SLSQP and with PyTorch: about 15 solves with gradients, 1.4 s on 3,164
+given lift, with SciPy's SLSQP and with PyTorch: 6-9 solves with gradients, 0.5-0.7 s on 3,164
 panels, and the spanwise loading becomes elliptic.
+
+### Design steps: `Solver.moved`
+
+In an optimization loop, make each design's solver from the last one's:
+
+```python
+solver = solver.moved(ffd(d))                     # the given mesh's vertices, moved
+result = solver.solve(velocity=(30.0, 0.0, 2.0))
+grads = potflow.coefficient_gradients(solver, result, 6.0, which=("CL", "CDi"))
+```
+
+The new solver keeps the first one's repair of the mesh, so that the welds and dropped faces that
+gradients hold fixed stay fixed, and its adjoint solves start from the last design's: on a
+37,244-panel wing a gradient after a small step takes 11 adjoint iterations instead of 20, 1.15
+times a first solve instead of 1.6. Its solves start from zero, so that results stay functions of
+the design: from another design's solution GMRES stops at the same residual with several times
+the error, an error that depends on where it started, which a line search would see as noise.
+`potflow.torch.Flow` and `potflow.jax.Flow` step this way after their first solve.
 
 ### PyTorch and JAX
 
@@ -123,8 +141,9 @@ jacobian = jax.jacrev(coefficients)(jnp.asarray(mesh.vertices))   # both rows: o
 ```
 
 JAX's `Flow` works under `jit`, `grad`, `jacrev` and `vmap` through `jax.pure_callback` (the solve
-runs on the host); the rows of a Jacobian share one adjoint solve. Each call builds a `Solver` for
-its vertices, and the last is `flow.solver`. Neither library is a dependency of potflow.
+runs on the host); the rows of a Jacobian share one adjoint solve. Each call after the first is a
+design step from the last solve (`Solver.moved`), and the last solver is `flow.solver`. Neither
+library is a dependency of potflow.
 
 ## Command line and MCP
 
@@ -132,11 +151,12 @@ its vertices, and the last is `flow.solver`. Neither library is a dependency of 
 potflow sensitivity wing.stl --of CL CDi CMy --alpha 4 --area 6 --ref 0.25 0 0 --out wing_s.vtp
 ```
 
-prints each coefficient (CL, CD, CDi, CF[xyz], CM[xyz]) with its derivatives per degree of alpha
-and beta, per unit Mach number, rotation (damping derivatives such as dCM/dq) and reference point,
-and where an outward move of the surface raises or lowers it most. `--out` writes per vertex `d<NAME>_dx`, the derivative with
-respect to the vertex's position, and `d<NAME>_dn`, the change per unit outward move per unit area,
-for ParaView. The MCP server's `shape_sensitivity` tool does the same for AI assistants.
+prints each coefficient (CL, CD, CDi, CF[xyz], CM[xyz]) with its derivatives per degree of alpha and
+beta, per unit Mach number, rotation (damping derivatives such as dCM/dq) and reference point, and
+where an outward move of the surface raises or lowers it most. `--out` writes per vertex
+`d<NAME>_dx`, the derivative with respect to the vertex's position, and `d<NAME>_dn`, the change per
+unit outward move per unit area, for ParaView. The MCP server's `shape_sensitivity` tool does the
+same for AI assistants.
 
 ## How it works
 
@@ -161,10 +181,10 @@ On the CPU backend the transposed operators reuse the forward's interaction list
 transpose of the A the solve used, to rounding, and the passes gather rather than scatter, with no
 atomics. Kernels and their derivatives run in float on SIMD lanes as the forward's do; the
 derivatives of the exact integrals are in closed form, and the rarer paths (thin sheets' Neumann
-rows, strips, the point forms) use forward-mode dual numbers on the lanes. With free wakes (along the freestream), the wake direction's derivative comes from the
-rotation identity, interaction by interaction: rotating every position about a point changes no
-term, so each strip term's derivative with respect to the direction is the turn of its other
-derivatives.
+rows, strips, the point forms) use forward-mode dual numbers on the lanes. With free wakes (along
+the freestream), the wake direction's derivative comes from the rotation identity, interaction by
+interaction: rotating every position about a point changes no term, so each strip term's derivative
+with respect to the direction is the turn of its other derivatives.
 
 ### Held fixed
 
@@ -173,8 +193,8 @@ repair (welds, dropped faces), which edges shed wakes and where wakes join bodie
 onto a wake's line count as fixed offsets), thin sheets, the panels with Neumann conditions near
 trailing edges and the stencils, and the fast backends' treecode lists and point-form choices. A
 design step that changes one of these changes the function, and its gradient there is one-sided;
-small, smooth steps rarely do. `potflow.jax.Flow` checks that repair and thin sheets stay as they
-were.
+small, smooth steps rarely do. `Solver.moved` keeps the repair as it was, and `potflow.jax.Flow`
+checks that thin sheets stay as they were.
 
 ## Accuracy
 
@@ -202,19 +222,21 @@ variables (free-form deformation, twist and camber modes) integrate it.
 ## Cost
 
 Gradients of one objective (a force and a moment) on the M4 Max CPU backend, against the first
-solve (setup included) and a repeated one: NACA 0012 wings of aspect ratio 6 at 4 degrees, spheres
-and flat plates, default options ([`bench/gradient_times.cpp`](../bench/gradient_times.cpp)):
+solve (setup included) and a repeated one, and after a design step (`Solver.moved`, the mesh
+stretched by 0.1% along x): NACA 0012 wings of aspect ratio 6 at 4 degrees, spheres and flat
+plates, default options ([`bench/gradient_times.cpp`](../bench/gradient_times.cpp)):
 
-| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | Gradient / first solve |
-|---|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 12 | 11 | 36 | 2.95 |
-| Sphere | 20,480 | 34 | 29 | 70 | 2.06 |
-| Wing | 12,476 | 69 | 58 | 120 | 1.74 |
-| Wing | 37,244 | 357 | 327 | 590 | 1.66 |
-| Plate | 9,216 | 90 | 86 | 193 | 2.14 |
-| Plate | 36,864 | 668 | 641 | 1,192 | 1.78 |
+| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Sphere | 5,120 | 9 | 8 | 30 | 3.22 | 30 | 3.22 |
+| Sphere | 20,480 | 27 | 23 | 60 | 2.17 | 60 | 2.17 |
+| Wing | 12,476 | 62 | 53 | 109 | 1.75 | 80 | 1.29 |
+| Wing | 37,244 | 305 | 292 | 495 | 1.62 | 351 | 1.15 |
+| Plate | 9,216 | 79 | 74 | 168 | 2.13 | 140 | 1.78 |
+| Plate | 36,864 | 570 | 552 | 1,044 | 1.83 | 755 | 1.33 |
 
-The adjoint solve takes about as many iterations as the solve (spheres converge in 3, so the shape
+The adjoint solve takes about as many iterations as the solve, and after a design step, starting
+from the last one's solution, about half as many (spheres converge in 3 either way, so the shape
 pass's fixed cost shows there). Further objectives of the same solve add a shape pass each, not a
 solve. Memory beyond the solver's own: the inverted interaction lists (about the forward's again),
 created on the first gradient, and a few vectors per objective. Solvers on GPUs (Metal, CUDA)
