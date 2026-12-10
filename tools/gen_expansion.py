@@ -27,6 +27,14 @@ def literal(v):
     return s + "f" if "." in s else s + ".0f"
 
 
+def constants(top):
+    """The recurrence's constants c_m = (2m - 1)/m and d_m = (m - 1)/m for m in [2, top)."""
+    return [
+        f"    const T c{m} = T({literal((2 * m - 1) / m)}), d{m} = T({literal((m - 1) / m)});"
+        for m in range(2, top)
+    ]
+
+
 def recurrence(p, arr, indent="    "):
     """Lines computing arr[i] = a_k for the terms of order <= p (arr[0] = inv_r set by the caller),
     with i2 = 1/|r|^2 and c_m, d_m in scope."""
@@ -89,9 +97,7 @@ template <class T>
 PF_FN Taylor<T> taylor(V3<T> r, T inv_r) {{
     Taylor<T> t;
     const T i2 = inv_r * inv_r;"""]
-    # c_m = (2m - 1)/m and d_m = (m - 1)/m
-    for m in range(2, p + 1):
-        out.append(f"    const T c{m} = T({literal((2 * m - 1) / m)}), d{m} = T({literal((m - 1) / m)});")
+    out.extend(constants(p + 1))
     out.append("    t.a[0] = inv_r;")
     axes = "xyz"
     out.extend(recurrence(p, "t.a"))
@@ -108,8 +114,7 @@ PF_FN Taylor<T> taylor_derivative(V3<T> r, T inv_r, V3<T> q) {""")
     index1 = {k: i for i, k in enumerate(k1s)}
     out.append(f"    T a[{len(k1s)}];")
     out.append("    const T i2 = inv_r * inv_r;")
-    for m in range(2, p + 2):
-        out.append(f"    const T c{m} = T({literal((2 * m - 1) / m)}), d{m} = T({literal((m - 1) / m)});")
+    out.extend(constants(p + 2))
     out.append("    a[0] = inv_r;")
     out.extend(recurrence(p + 1, "a"))
     out.append("    Taylor<T> t;")
@@ -122,6 +127,29 @@ PF_FN Taylor<T> taylor_derivative(V3<T> r, T inv_r, V3<T> q) {""")
             parts.append(f"{coef}q.{axes[ax]} * a[{index1[tuple(k1)]}]")
         out.append(f"    t.a[{i}] = T(0.0f) - ({' + '.join(parts)});")
     out.append("""    return t;
+}
+
+// The gradient at x = c + r of a cluster's potential sum_k a_k(r) m_k, for moments read as m[k]
+// (a pointer in any address space): grad_i = -sum_k (k_i + 1) a_(k + e_i) m_k, with the a to one
+// order more. For field points, which need all three components.
+template <class T, class M>
+PF_FN V3<T> expansion_gradient(V3<T> r, T inv_r, M m) {""")
+    out.append(f"    T a[{len(k1s)}];")
+    out.append("    const T i2 = inv_r * inv_r;")
+    out.extend(constants(p + 2))
+    out.append("    a[0] = inv_r;")
+    out.extend(recurrence(p + 1, "a"))
+    out.append("    T gx = T(0.0f), gy = T(0.0f), gz = T(0.0f);")
+    for i, k in enumerate(ks):
+        out.append("    {")
+        out.append(f"        const T mk = T(m[{i}]);")
+        for ax in range(3):
+            k1 = list(k)
+            k1[ax] += 1
+            factor = f"(T({k[ax] + 1}.0f) * mk)" if k[ax] > 0 else "mk"
+            out.append(f"        g{axes[ax]} = g{axes[ax]} + a[{index1[tuple(k1)]}] * {factor};")
+        out.append("    }")
+    out.append("""    return make_v3(T(0.0f) - gx, T(0.0f) - gy, T(0.0f) - gz);
 }
 
 // A cluster's moments (one vector), for the GPUs' upward pass.

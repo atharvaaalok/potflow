@@ -170,6 +170,287 @@ PF_FN Taylor<T> taylor_derivative(V3<T> r, T inv_r, V3<T> q) {
     return t;
 }
 
+// The gradient at x = c + r of a cluster's potential sum_k a_k(r) m_k, for moments read as m[k]
+// (a pointer in any address space): grad_i = -sum_k (k_i + 1) a_(k + e_i) m_k, with the a to one
+// order more. For field points, which need all three components.
+template <class T, class M>
+PF_FN V3<T> expansion_gradient(V3<T> r, T inv_r, M m) {
+    T a[56];
+    const T i2 = inv_r * inv_r;
+    const T c2 = T(1.5f), d2 = T(0.5f);
+    const T c3 = T(1.66666667f), d3 = T(0.666666667f);
+    const T c4 = T(1.75f), d4 = T(0.75f);
+    const T c5 = T(1.8f), d5 = T(0.8f);
+    a[0] = inv_r;
+    a[1] = (r.x * a[0]) * i2;
+    a[2] = (r.y * a[0]) * i2;
+    a[3] = (r.z * a[0]) * i2;
+    a[4] = (c2 * (r.x * a[1]) - d2 * a[0]) * i2;
+    a[5] = (c2 * (r.x * a[2] + r.y * a[1])) * i2;
+    a[6] = (c2 * (r.x * a[3] + r.z * a[1])) * i2;
+    a[7] = (c2 * (r.y * a[2]) - d2 * a[0]) * i2;
+    a[8] = (c2 * (r.y * a[3] + r.z * a[2])) * i2;
+    a[9] = (c2 * (r.z * a[3]) - d2 * a[0]) * i2;
+    a[10] = (c3 * (r.x * a[4]) - d3 * a[1]) * i2;
+    a[11] = (c3 * (r.x * a[5] + r.y * a[4]) - d3 * a[2]) * i2;
+    a[12] = (c3 * (r.x * a[6] + r.z * a[4]) - d3 * a[3]) * i2;
+    a[13] = (c3 * (r.x * a[7] + r.y * a[5]) - d3 * a[1]) * i2;
+    a[14] = (c3 * (r.x * a[8] + r.y * a[6] + r.z * a[5])) * i2;
+    a[15] = (c3 * (r.x * a[9] + r.z * a[6]) - d3 * a[1]) * i2;
+    a[16] = (c3 * (r.y * a[7]) - d3 * a[2]) * i2;
+    a[17] = (c3 * (r.y * a[8] + r.z * a[7]) - d3 * a[3]) * i2;
+    a[18] = (c3 * (r.y * a[9] + r.z * a[8]) - d3 * a[2]) * i2;
+    a[19] = (c3 * (r.z * a[9]) - d3 * a[3]) * i2;
+    a[20] = (c4 * (r.x * a[10]) - d4 * a[4]) * i2;
+    a[21] = (c4 * (r.x * a[11] + r.y * a[10]) - d4 * a[5]) * i2;
+    a[22] = (c4 * (r.x * a[12] + r.z * a[10]) - d4 * a[6]) * i2;
+    a[23] = (c4 * (r.x * a[13] + r.y * a[11]) - d4 * (a[7] + a[4])) * i2;
+    a[24] = (c4 * (r.x * a[14] + r.y * a[12] + r.z * a[11]) - d4 * a[8]) * i2;
+    a[25] = (c4 * (r.x * a[15] + r.z * a[12]) - d4 * (a[9] + a[4])) * i2;
+    a[26] = (c4 * (r.x * a[16] + r.y * a[13]) - d4 * a[5]) * i2;
+    a[27] = (c4 * (r.x * a[17] + r.y * a[14] + r.z * a[13]) - d4 * a[6]) * i2;
+    a[28] = (c4 * (r.x * a[18] + r.y * a[15] + r.z * a[14]) - d4 * a[5]) * i2;
+    a[29] = (c4 * (r.x * a[19] + r.z * a[15]) - d4 * a[6]) * i2;
+    a[30] = (c4 * (r.y * a[16]) - d4 * a[7]) * i2;
+    a[31] = (c4 * (r.y * a[17] + r.z * a[16]) - d4 * a[8]) * i2;
+    a[32] = (c4 * (r.y * a[18] + r.z * a[17]) - d4 * (a[9] + a[7])) * i2;
+    a[33] = (c4 * (r.y * a[19] + r.z * a[18]) - d4 * a[8]) * i2;
+    a[34] = (c4 * (r.z * a[19]) - d4 * a[9]) * i2;
+    a[35] = (c5 * (r.x * a[20]) - d5 * a[10]) * i2;
+    a[36] = (c5 * (r.x * a[21] + r.y * a[20]) - d5 * a[11]) * i2;
+    a[37] = (c5 * (r.x * a[22] + r.z * a[20]) - d5 * a[12]) * i2;
+    a[38] = (c5 * (r.x * a[23] + r.y * a[21]) - d5 * (a[13] + a[10])) * i2;
+    a[39] = (c5 * (r.x * a[24] + r.y * a[22] + r.z * a[21]) - d5 * a[14]) * i2;
+    a[40] = (c5 * (r.x * a[25] + r.z * a[22]) - d5 * (a[15] + a[10])) * i2;
+    a[41] = (c5 * (r.x * a[26] + r.y * a[23]) - d5 * (a[16] + a[11])) * i2;
+    a[42] = (c5 * (r.x * a[27] + r.y * a[24] + r.z * a[23]) - d5 * (a[17] + a[12])) * i2;
+    a[43] = (c5 * (r.x * a[28] + r.y * a[25] + r.z * a[24]) - d5 * (a[18] + a[11])) * i2;
+    a[44] = (c5 * (r.x * a[29] + r.z * a[25]) - d5 * (a[19] + a[12])) * i2;
+    a[45] = (c5 * (r.x * a[30] + r.y * a[26]) - d5 * a[13]) * i2;
+    a[46] = (c5 * (r.x * a[31] + r.y * a[27] + r.z * a[26]) - d5 * a[14]) * i2;
+    a[47] = (c5 * (r.x * a[32] + r.y * a[28] + r.z * a[27]) - d5 * (a[15] + a[13])) * i2;
+    a[48] = (c5 * (r.x * a[33] + r.y * a[29] + r.z * a[28]) - d5 * a[14]) * i2;
+    a[49] = (c5 * (r.x * a[34] + r.z * a[29]) - d5 * a[15]) * i2;
+    a[50] = (c5 * (r.y * a[30]) - d5 * a[16]) * i2;
+    a[51] = (c5 * (r.y * a[31] + r.z * a[30]) - d5 * a[17]) * i2;
+    a[52] = (c5 * (r.y * a[32] + r.z * a[31]) - d5 * (a[18] + a[16])) * i2;
+    a[53] = (c5 * (r.y * a[33] + r.z * a[32]) - d5 * (a[19] + a[17])) * i2;
+    a[54] = (c5 * (r.y * a[34] + r.z * a[33]) - d5 * a[18]) * i2;
+    a[55] = (c5 * (r.z * a[34]) - d5 * a[19]) * i2;
+    T gx = T(0.0f), gy = T(0.0f), gz = T(0.0f);
+    {
+        const T mk = T(m[0]);
+        gx = gx + a[1] * mk;
+        gy = gy + a[2] * mk;
+        gz = gz + a[3] * mk;
+    }
+    {
+        const T mk = T(m[1]);
+        gx = gx + a[4] * (T(2.0f) * mk);
+        gy = gy + a[5] * mk;
+        gz = gz + a[6] * mk;
+    }
+    {
+        const T mk = T(m[2]);
+        gx = gx + a[5] * mk;
+        gy = gy + a[7] * (T(2.0f) * mk);
+        gz = gz + a[8] * mk;
+    }
+    {
+        const T mk = T(m[3]);
+        gx = gx + a[6] * mk;
+        gy = gy + a[8] * mk;
+        gz = gz + a[9] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[4]);
+        gx = gx + a[10] * (T(3.0f) * mk);
+        gy = gy + a[11] * mk;
+        gz = gz + a[12] * mk;
+    }
+    {
+        const T mk = T(m[5]);
+        gx = gx + a[11] * (T(2.0f) * mk);
+        gy = gy + a[13] * (T(2.0f) * mk);
+        gz = gz + a[14] * mk;
+    }
+    {
+        const T mk = T(m[6]);
+        gx = gx + a[12] * (T(2.0f) * mk);
+        gy = gy + a[14] * mk;
+        gz = gz + a[15] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[7]);
+        gx = gx + a[13] * mk;
+        gy = gy + a[16] * (T(3.0f) * mk);
+        gz = gz + a[17] * mk;
+    }
+    {
+        const T mk = T(m[8]);
+        gx = gx + a[14] * mk;
+        gy = gy + a[17] * (T(2.0f) * mk);
+        gz = gz + a[18] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[9]);
+        gx = gx + a[15] * mk;
+        gy = gy + a[18] * mk;
+        gz = gz + a[19] * (T(3.0f) * mk);
+    }
+    {
+        const T mk = T(m[10]);
+        gx = gx + a[20] * (T(4.0f) * mk);
+        gy = gy + a[21] * mk;
+        gz = gz + a[22] * mk;
+    }
+    {
+        const T mk = T(m[11]);
+        gx = gx + a[21] * (T(3.0f) * mk);
+        gy = gy + a[23] * (T(2.0f) * mk);
+        gz = gz + a[24] * mk;
+    }
+    {
+        const T mk = T(m[12]);
+        gx = gx + a[22] * (T(3.0f) * mk);
+        gy = gy + a[24] * mk;
+        gz = gz + a[25] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[13]);
+        gx = gx + a[23] * (T(2.0f) * mk);
+        gy = gy + a[26] * (T(3.0f) * mk);
+        gz = gz + a[27] * mk;
+    }
+    {
+        const T mk = T(m[14]);
+        gx = gx + a[24] * (T(2.0f) * mk);
+        gy = gy + a[27] * (T(2.0f) * mk);
+        gz = gz + a[28] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[15]);
+        gx = gx + a[25] * (T(2.0f) * mk);
+        gy = gy + a[28] * mk;
+        gz = gz + a[29] * (T(3.0f) * mk);
+    }
+    {
+        const T mk = T(m[16]);
+        gx = gx + a[26] * mk;
+        gy = gy + a[30] * (T(4.0f) * mk);
+        gz = gz + a[31] * mk;
+    }
+    {
+        const T mk = T(m[17]);
+        gx = gx + a[27] * mk;
+        gy = gy + a[31] * (T(3.0f) * mk);
+        gz = gz + a[32] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[18]);
+        gx = gx + a[28] * mk;
+        gy = gy + a[32] * (T(2.0f) * mk);
+        gz = gz + a[33] * (T(3.0f) * mk);
+    }
+    {
+        const T mk = T(m[19]);
+        gx = gx + a[29] * mk;
+        gy = gy + a[33] * mk;
+        gz = gz + a[34] * (T(4.0f) * mk);
+    }
+    {
+        const T mk = T(m[20]);
+        gx = gx + a[35] * (T(5.0f) * mk);
+        gy = gy + a[36] * mk;
+        gz = gz + a[37] * mk;
+    }
+    {
+        const T mk = T(m[21]);
+        gx = gx + a[36] * (T(4.0f) * mk);
+        gy = gy + a[38] * (T(2.0f) * mk);
+        gz = gz + a[39] * mk;
+    }
+    {
+        const T mk = T(m[22]);
+        gx = gx + a[37] * (T(4.0f) * mk);
+        gy = gy + a[39] * mk;
+        gz = gz + a[40] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[23]);
+        gx = gx + a[38] * (T(3.0f) * mk);
+        gy = gy + a[41] * (T(3.0f) * mk);
+        gz = gz + a[42] * mk;
+    }
+    {
+        const T mk = T(m[24]);
+        gx = gx + a[39] * (T(3.0f) * mk);
+        gy = gy + a[42] * (T(2.0f) * mk);
+        gz = gz + a[43] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[25]);
+        gx = gx + a[40] * (T(3.0f) * mk);
+        gy = gy + a[43] * mk;
+        gz = gz + a[44] * (T(3.0f) * mk);
+    }
+    {
+        const T mk = T(m[26]);
+        gx = gx + a[41] * (T(2.0f) * mk);
+        gy = gy + a[45] * (T(4.0f) * mk);
+        gz = gz + a[46] * mk;
+    }
+    {
+        const T mk = T(m[27]);
+        gx = gx + a[42] * (T(2.0f) * mk);
+        gy = gy + a[46] * (T(3.0f) * mk);
+        gz = gz + a[47] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[28]);
+        gx = gx + a[43] * (T(2.0f) * mk);
+        gy = gy + a[47] * (T(2.0f) * mk);
+        gz = gz + a[48] * (T(3.0f) * mk);
+    }
+    {
+        const T mk = T(m[29]);
+        gx = gx + a[44] * (T(2.0f) * mk);
+        gy = gy + a[48] * mk;
+        gz = gz + a[49] * (T(4.0f) * mk);
+    }
+    {
+        const T mk = T(m[30]);
+        gx = gx + a[45] * mk;
+        gy = gy + a[50] * (T(5.0f) * mk);
+        gz = gz + a[51] * mk;
+    }
+    {
+        const T mk = T(m[31]);
+        gx = gx + a[46] * mk;
+        gy = gy + a[51] * (T(4.0f) * mk);
+        gz = gz + a[52] * (T(2.0f) * mk);
+    }
+    {
+        const T mk = T(m[32]);
+        gx = gx + a[47] * mk;
+        gy = gy + a[52] * (T(3.0f) * mk);
+        gz = gz + a[53] * (T(3.0f) * mk);
+    }
+    {
+        const T mk = T(m[33]);
+        gx = gx + a[48] * mk;
+        gy = gy + a[53] * (T(2.0f) * mk);
+        gz = gz + a[54] * (T(4.0f) * mk);
+    }
+    {
+        const T mk = T(m[34]);
+        gx = gx + a[49] * mk;
+        gy = gy + a[54] * mk;
+        gz = gz + a[55] * (T(5.0f) * mk);
+    }
+    return make_v3(T(0.0f) - gx, T(0.0f) - gy, T(0.0f) - gz);
+}
+
 // A cluster's moments (one vector), for the GPUs' upward pass.
 template <class T>
 struct Moments {
