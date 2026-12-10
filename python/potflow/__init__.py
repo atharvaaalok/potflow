@@ -33,6 +33,7 @@ from ._core import (
     shapes,
     write_vtp,
 )
+from . import ffd
 
 __all__ = [
     "Conditions",
@@ -47,6 +48,7 @@ __all__ = [
     "__version__",
     "coefficient_gradients",
     "coefficients",
+    "ffd",
     "read_mesh",
     "shapes",
     "write_vtp",
