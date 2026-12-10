@@ -201,6 +201,16 @@ public:
     std::vector<Gradient> gradient(std::span<const Result> results,
                                    std::span<const Cotangents> cotangents);
 
+    // A solver for this one's mesh with its vertices moved, as a design step moves them: vertices
+    // holds a position for each vertex of the mesh given to this solver, in its order. The new
+    // solver keeps this one's repair of the mesh, and its adjoint solves (gradient) start from
+    // this one's last solutions (for as many objectives), which near the moved mesh's save
+    // iterations: on a 37,244-panel wing twisted by 0.01 to 2 degrees, 10-12 instead of 20, and a
+    // gradient takes 0.65-0.75 of the time. Its solves start from zero as a new solver's do, so
+    // that results are functions of the vertices and the conditions alone, which optimizers'
+    // line searches compare. This solver is left as it was, and its results still belong to it.
+    [[nodiscard]] Solver moved(std::span<const Vec3d> vertices) const;
+
     // The mesh as solved (after repair, without faces on symmetry planes), whose faces the per-face
     // results follow.
     [[nodiscard]] const TriMesh& mesh() const;

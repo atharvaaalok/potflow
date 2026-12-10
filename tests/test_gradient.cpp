@@ -1110,3 +1110,85 @@ TEST_CASE("gradients on Metal (through a CPU backend) match the CPU backend's") 
     CHECK(norm(g[0].velocity - g[1].velocity) <= 1e-3 * norm(g[0].velocity));
 }
 #endif
+
+TEST_CASE("Solver::moved: a design step solves as a new solver would, its adjoint from fewer "
+          "iterations") {
+    // The given vertices twisted about the quarter chord, by `deg` at y = 2.
+    const auto twisted = [](std::vector<Vec3d> v, double deg) {
+        for (Vec3d& p : v) {
+            const double t = deg * std::numbers::pi / 180 * p.y / 2, x = p.x - 0.25;
+            p = {0.25 + x * std::cos(t) + p.z * std::sin(t), p.y,
+                 p.z * std::cos(t) - x * std::sin(t)};
+        }
+        return v;
+    };
+    Conditions c;
+    c.velocity = {1, 0, 0.07};
+    Cotangents ct;
+    ct.force = {0, 0, 1};
+    ct.moment = {0, 0.2, 0};
+    const auto check = [&](const TriMesh& given, const SolverOptions& opt) {
+        Solver s(given, opt);
+        const Result r = s.solve(c);
+        const Gradient g = s.gradient({&r, 1}, {&ct, 1}).front();
+        REQUIRE(r.iterations > 0);
+        REQUIRE(g.iterations > 0);
+        CHECK_THROWS_AS((void)s.moved({given.vertices.data(), given.vertices.size() - 1}),
+                        std::invalid_argument);
+
+        // Not moved: the same solve, and an adjoint solve starting at its solution (whose true
+        // residual, not GMRES's estimate of it, may want one more step).
+        Solver same = s.moved(given.vertices);
+        const Result r0 = same.solve(c);
+        CHECK(r0.iterations == r.iterations);
+        CHECK(norm(r0.force - r.force) <= 1e-12 * norm(r.force));
+        const Gradient g0 = same.gradient({&r0, 1}, {&ct, 1}).front();
+        CHECK(g0.iterations <= 1);
+        CHECK(relative(g0.vertices, g.vertices) < 1e-5);
+        CHECK(same.stats().repair.welded_vertices == s.stats().repair.welded_vertices);
+
+        // Twisted: the solve a new solver for the twisted mesh makes, and the same gradient to
+        // the tolerance from fewer adjoint iterations.
+        TriMesh t = given;
+        t.vertices = twisted(given.vertices, 0.5);
+        Solver fresh(t, opt);
+        Solver step = s.moved(t.vertices);
+        const Result rf = fresh.solve(c), rs = step.solve(c);
+        CHECK(rs.iterations == rf.iterations);
+        CHECK(norm(rs.force - rf.force) <= 1e-12 * norm(rf.force));
+        const Gradient gf = fresh.gradient({&rf, 1}, {&ct, 1}).front();
+        const Gradient gs = step.gradient({&rs, 1}, {&ct, 1}).front();
+        CHECK(gs.iterations < gf.iterations);
+        REQUIRE(gs.vertices.size() == given.vertices.size());
+        CHECK(relative(gs.vertices, gf.vertices) < 1e-4);
+        CHECK(norm(gs.velocity - gf.velocity) < 1e-4 * norm(gf.velocity));
+        // A step from a step starts from its adjoint solutions.
+        Solver next = step.moved(twisted(given.vertices, 0.6));
+        const Result rn = next.solve(c);
+        CHECK(next.gradient({&rn, 1}, {&ct, 1}).front().iterations < gf.iterations);
+    };
+    SUBCASE("a wing whose vertices are each given twice, welded by the repair") {
+        TriMesh given = shapes::naca_wing("2412", 1, 4, 16, 12);
+        const std::size_t nv = given.vertices.size();
+        given.vertices.insert(given.vertices.end(), given.vertices.begin(), given.vertices.end());
+        for (std::size_t f = 0; f < given.faces.size(); f += 2) {
+            for (auto& v : given.faces[f]) {
+                v += static_cast<std::uint32_t>(nv);
+            }
+        }
+        check(given, {});
+    }
+    SUBCASE("a half wing on a symmetry plane") {
+        const TriMesh wing = shapes::naca_wing("2412", 1, 4, 16, 12);
+        TriMesh half;
+        half.vertices = wing.vertices;
+        for (const auto& f : wing.faces) {
+            if (std::ranges::all_of(f, [&](std::uint32_t v) { return wing.vertices[v].y >= 0; })) {
+                half.faces.push_back(f);
+            }
+        }
+        SolverOptions opt;
+        opt.symmetry_planes = {Plane{{0, 0, 0}, {0, 1, 0}}};
+        check(half, opt);
+    }
+}

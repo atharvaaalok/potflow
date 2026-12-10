@@ -1,6 +1,7 @@
 // Gradient times for reference shapes, against the solves': the first solve (setup included), a
 // repeat solve, and Solver::gradient of a lift-and-moment objective after it (the adjoint solve and
-// the shape pass). Best of 3.
+// the shape pass); then the gradient after a design step, from Solver::moved with the mesh
+// stretched by 0.1% along x, whose adjoint solve starts from the first's. Best of 3.
 // Usage: gradient_times [cpu|reference] [max_panels] [tree_theta] (theta below 0: the default)
 #include <algorithm>
 #include <chrono>
@@ -50,8 +51,12 @@ int main(int argc, char** argv) {
         if (c.mesh.num_faces() > max_panels) {
             continue;
         }
-        double first = 1e30, again = 1e30, gradient = 1e30;
-        int iterations = 0, adjoint = 0;
+        double first = 1e30, again = 1e30, gradient = 1e30, step = 1e30;
+        int iterations = 0, adjoint = 0, step_adjoint = 0;
+        std::vector<Vec3d> stretched = c.mesh.vertices;
+        for (Vec3d& p : stretched) {
+            p.x *= 1.001;
+        }
         for (int rep = 0; rep < 3; ++rep) {
             const auto t0 = Clock::now();
             Solver s(c.mesh, o);
@@ -61,6 +66,12 @@ int main(int argc, char** argv) {
             const auto t2 = Clock::now();
             const std::vector<Gradient> g = s.gradient({&r1, 1}, {&lift, 1});
             const auto t3 = Clock::now();
+            Solver moved = s.moved(stretched);
+            const Result r3 = moved.solve({.velocity = c.v});
+            const auto t4 = Clock::now();
+            const std::vector<Gradient> g3 = moved.gradient({&r3, 1}, {&lift, 1});
+            step = std::min(step, std::chrono::duration<double>(Clock::now() - t4).count());
+            step_adjoint = g3[0].iterations;
             first = std::min(first, std::chrono::duration<double>(t1 - t0).count());
             again = std::min(again, std::chrono::duration<double>(t2 - t1).count());
             gradient = std::min(gradient, std::chrono::duration<double>(t3 - t2).count());
@@ -69,8 +80,8 @@ int main(int argc, char** argv) {
         }
         std::printf(
             "%-10s %7zu panels  %3d it  first %9.1f ms  again %9.1f ms  gradient %9.1f ms (%3d "
-            "it, %.2fx first)\n",
+            "it, %.2fx first)  after a step %9.1f ms (%3d it, %.2fx)\n",
             c.name, c.mesh.num_faces(), iterations, first * 1e3, again * 1e3, gradient * 1e3,
-            adjoint, gradient / first);
+            adjoint, gradient / first, step * 1e3, step_adjoint, step / first);
     }
 }

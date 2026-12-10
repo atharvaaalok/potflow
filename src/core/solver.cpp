@@ -35,6 +35,33 @@ Solver::Solver(TriMesh mesh, SolverOptions options) : impl_(std::make_unique<Imp
     impl_->mesh = std::move(mesh);
 }
 
+Solver Solver::moved(std::span<const Vec3d> vertices) const {
+    const Impl& p = *impl_;
+    if (vertices.size() != p.given_vertices) {
+        throw std::invalid_argument(
+            "potflow: moved takes a position for each vertex of the solver's mesh");
+    }
+    // The mesh as this solver repaired it (and with symmetry planes, as it mirrored it: vertices
+    // on a plane moved onto it, faces on one left out), at the new positions.
+    const TriMesh& repaired = p.copies > 1 ? p.own : p.mesh;
+    TriMesh mesh;
+    mesh.faces = repaired.faces;
+    mesh.vertices.resize(repaired.vertices.size());
+    for (std::size_t v = 0; v < mesh.vertices.size(); ++v) {
+        mesh.vertices[v] = vertices[p.given.empty() ? v : p.given[v]];
+    }
+    SolverOptions options = p.options;
+    options.repair_mesh = false;
+    Solver s(std::move(mesh), options);
+    Impl& q = *s.impl_;
+    q.options.repair_mesh = p.options.repair_mesh;
+    q.repair = p.repair;
+    q.given = p.given;
+    q.given_vertices = p.given_vertices;
+    q.inherited = p.last.k > 0 ? p.last : p.inherited;
+    return s;
+}
+
 Solver::~Solver() = default;
 Solver::Solver(Solver&&) noexcept = default;
 Solver& Solver::operator=(Solver&&) noexcept = default;

@@ -64,6 +64,18 @@ struct Solver::Impl {
     double mach = 0, beta = 1;
     Vec3d axis{};
     detail::Geometry flow;
+
+    // Warm starts for adjoint solves: the last one's solutions (k systems of unknowns() values),
+    // and those of the solver this one was moved from (Solver::moved), from which this one's
+    // start when they hold as many systems. Solves start from zero, so that their results are
+    // functions of the mesh and the conditions alone: from another design's solution GMRES stops
+    // at the same residual with 4-8 times the error (in a wing's induced drag), and the error
+    // depends on where it started, which an optimizer's line search sees as noise.
+    struct Adjoints {
+        std::vector<double> lambda;
+        std::size_t k = 0;
+    };
+    Adjoints last, inherited;
     [[nodiscard]] const detail::Geometry& solving() const { return mach > 0 ? flow : geo; }
 
     void build(const Vec3d& dir) {

@@ -383,6 +383,9 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
 
     // The adjoint: A^T lambda = mubar, all conditions together.
     std::vector<double> lambda(kk * n, 0.0);
+    if (inherited.k == kk && inherited.lambda.size() == lambda.size()) {
+        lambda = inherited.lambda;
+    }
     std::function<detail::BlockOperator()> make;
     if (radius > 0) {
         make = [this, &adjoint] {
@@ -403,6 +406,8 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         rhs.data(), lambda.data(), std::move(make));
     const detail::GmresStats stats = run(*kr, static_cast<int>(kk));
     kr->solution(lambda.data());
+    last.lambda = lambda;
+    last.k = kk;
     std::vector<double> st_lambda(kk * n);
     adjoint.source_transposed(lambda.data(), st_lambda.data(), static_cast<int>(kk));
 
