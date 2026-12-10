@@ -715,11 +715,11 @@ __device__ __forceinline__ pf::Moments<float> load_moments(const float* __restri
     return m;
 }
 
-// The leaves' moments from their panels' integrals of h^k (basis, n x terms): one thread per leaf
-// and vector.
+// The leaves' moments from their panels' integrals of h^k about the leaf's centre
+// (pf::panel_integrals): one thread per leaf and vector.
 extern "C" __global__ void pf_leaf_moments(const unsigned* __restrict__ leaves,
                                            const uint2* __restrict__ range,
-                                           const float* __restrict__ basis,
+                                           const float4* __restrict__ centre,
                                            const PanelRecord* __restrict__ panels,
                                            const float* __restrict__ area,
                                            const float* __restrict__ s, float* __restrict__ moments,
@@ -731,16 +731,19 @@ extern "C" __global__ void pf_leaf_moments(const unsigned* __restrict__ leaves,
     }
     const unsigned q = idx / k, c = idx % k, a = leaves[q];
     const uint2 r = range[q];
+    const float4 cc = centre[a];
     pf::Moments<float> acc;
 #pragma unroll
     for (unsigned i = 0; i < pf::kExpansionTerms; ++i) {
         acc.m[i] = 0.0f;
     }
     for (unsigned j = r.x; j < r.y; ++j) {
-        pf::Moments<float> layer = load_moments(basis + j * pf::kExpansionTerms);
+        const PanelRecord& p = panels[j];
+        const float aj = area[j];
+        pf::Moments<float> layer = pf::panel_integrals(
+            make_v3(p.c[0] - cc.x, p.c[1] - cc.y, p.c[2] - cc.z), v3(p.o0), v3(p.o1), v3(p.o2), aj);
         if (doublet != 0) {
-            const float inv = 1.0f / area[j];
-            const PanelRecord& p = panels[j];
+            const float inv = 1.0f / aj;
             layer = pf::doublet_moments(make_v3(p.area[0] * inv, p.area[1] * inv, p.area[2] * inv),
                                         layer);
         }

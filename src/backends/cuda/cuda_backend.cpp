@@ -379,7 +379,7 @@ public:
           tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev),
           sigma_(dev), points_(dev), out_(dev), unknown_(dev), fix_row_(dev), fix_offset_(dev),
           fix_col_(dev), fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev),
-          near_offset_(dev), near_(dev), area_(dev), moments_(dev), basis_(dev), leaves_(dev),
+          near_offset_(dev), near_(dev), area_(dev), moments_(dev), leaves_(dev),
           leaf_range_(dev), left_(dev), right_(dev), level_(dev), range_(dev), field_points_(dev),
           field_order_(dev), field_part_(dev), field_source_(dev), strip_upper_(dev),
           strip_lower_(dev), strip_centre_(dev), strip_lists_(dev), strip_child_(dev),
@@ -436,7 +436,7 @@ public:
         std::memcpy(params_.dir, d_.dir, sizeof(params_.dir));
         field_theta_ = field_theta(options);
         if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
-            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
+            tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta, kTreeLists));
             const TreeCode& t = *tree_;
             upload_clusters(t);
             tree_args_.far_offset = far_offset_.upload(t.far_offset.data(),
@@ -776,17 +776,17 @@ private:
         };
         tree_args_.moments =
             into.ensure(static_cast<std::size_t>(k) * t.nodes * kTreeTerms * sizeof(float));
-        CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get(), basis = basis_.get();
+        CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get(), centre = tree_args_.centre;
         CUdeviceptr panels = panels_.get(), area = area_.get(), mom = tree_args_.moments;
         auto count = static_cast<std::uint32_t>(t.leaves.size());
         auto n = static_cast<std::uint32_t>(d_.n), nodes = static_cast<std::uint32_t>(t.nodes);
         auto kk = static_cast<std::uint32_t>(k), dbl = static_cast<std::uint32_t>(doublet);
-        void* leaf_args[] = {&leaves, &range, &basis, &panels, &area, &s, &mom, &count, &n,
+        void* leaf_args[] = {&leaves, &range, &centre, &panels, &area, &s, &mom, &count, &n,
                              &nodes,  &kk,    &dbl};
         dev_.check(dev_.api.cuLaunchKernel(dev_.leaf_moments, blocks(count * kk), 1, 1, kGroup, 1,
                                            1, 0, nullptr, leaf_args, nullptr),
                    "launch");
-        CUdeviceptr left = left_.get(), right = right_.get(), centre = tree_args_.centre;
+        CUdeviceptr left = left_.get(), right = right_.get();
         for (std::size_t lv = 0; lv + 1 < t.level_offset.size(); ++lv) {
             CUdeviceptr level = level_.get() + t.level_offset[lv] * sizeof(std::uint32_t);
             auto c = static_cast<std::uint32_t>(t.level_offset[lv + 1] - t.level_offset[lv]);
@@ -822,7 +822,6 @@ private:
         tree_args_.centre = centre_.upload(t.center.data(), t.center.size() * sizeof(float));
         tree_args_.nodes = static_cast<std::uint32_t>(t.nodes);
         area_.upload(d_.area.data(), d_.area.size() * sizeof(float));
-        basis_.upload(t.basis.data(), t.basis.size() * sizeof(float));
         leaves_.upload(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
         leaf_range_.upload(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
         left_.upload(t.left.data(), t.left.size() * sizeof(std::int32_t));
@@ -860,7 +859,7 @@ private:
             return tree_.get();
         }
         if (!field_tree_) {
-            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, false));
+            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, 0));
             upload_clusters(*field_tree_);
         }
         return field_tree_.get();
@@ -889,7 +888,7 @@ private:
     std::unique_ptr<TreeCode> tree_, field_tree_;
     TreeArgs tree_args_{};
     DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;
-    DeviceBuffer basis_, leaves_, leaf_range_, left_, right_, level_, range_;
+    DeviceBuffer leaves_, leaf_range_, left_, right_, level_, range_;
     DeviceBuffer field_points_, field_order_, field_part_, field_source_;
     DeviceBuffer strip_upper_, strip_lower_;
     DeviceBuffer strip_centre_, strip_lists_, strip_child_, strip_range_, strip_table_offset_;

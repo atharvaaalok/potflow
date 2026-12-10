@@ -263,7 +263,7 @@ void strip_clusters(const PanelData& d, TreeCode& t) {
 
 }  // namespace
 
-TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
+TreeCode make_treecode(const PanelData& d, double theta, unsigned parts) {
     TreeCode t;
     const auto& tree = d.tree;
     t.nodes = tree.size();
@@ -325,8 +325,8 @@ TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
 
     // Each panel's integrals of h^k about its leaf's centre (pf::panel_integrals).
     static_assert(kTreeOrder <= 5, "the panel integrals are exact up to degree 5");
-    t.basis.resize(d.n * kTreeTerms);
-    parallel_for(t.nodes, [&](std::size_t a) {
+    t.basis.resize((parts & kTreeBasis) != 0 ? d.n * kTreeTerms : 0);
+    parallel_for(t.basis.empty() ? 0 : t.nodes, [&](std::size_t a) {
         if (t.left[a] >= 0) {
             return;
         }
@@ -402,7 +402,7 @@ TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
     }
 
     strip_clusters(d, t);
-    if (!lists) {
+    if ((parts & kTreeLists) == 0) {
         return t;
     }
     // Interaction lists, group by group.

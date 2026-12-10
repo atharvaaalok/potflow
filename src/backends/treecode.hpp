@@ -99,7 +99,8 @@ struct TreeCode {
     std::vector<std::uint32_t> subtrees, top;
     std::vector<std::uint32_t> leaves, leaf_range;  // leaf_range: (begin, end) of each leaf's panels
     std::vector<std::uint32_t> level_offset, level;
-    std::vector<float> basis;  // per sorted panel: int h^k dA about its leaf's centre, each term
+    // Per sorted panel, made with kTreeBasis: int h^k dA about its leaf's centre, each term.
+    std::vector<float> basis;
     // Interaction lists, per group g of targets [g kTreeGroup, (g + 1) kTreeGroup):
     std::vector<std::uint32_t> far_offset, far;    // clusters by expansion
     std::vector<std::uint32_t> near_offset, near;  // panel ranges (begin, end), panel by panel
@@ -120,9 +121,13 @@ struct TreeCode {
     std::vector<std::uint32_t> strip_far_offset, strip_far, strip_near_offset, strip_near;
 };
 
-// The clusters and, with lists, the interaction lists for d's tree (then d.npad must be a multiple
-// of kTreeGroup). Field points need only the clusters.
-TreeCode make_treecode(const PanelData& d, double theta, bool lists = true);
+// What make_treecode adds to the clusters: the interaction lists for d's own targets (then d.npad
+// must be a multiple of kTreeGroup), which field points do without; and the panels' integrals
+// (TreeCode::basis) for upward passes on the host, which GPUs form from their panel records.
+enum TreeParts : unsigned { kTreeLists = 1, kTreeBasis = 2 };
+
+// The clusters for d's tree, with `parts`.
+TreeCode make_treecode(const PanelData& d, double theta, unsigned parts = kTreeLists | kTreeBasis);
 
 // Field points for the velocity, in Morton (Z-curve) order, so that each group of
 // kTreeGroup consecutive ones is compact and shares interaction lists. As two floats each (to

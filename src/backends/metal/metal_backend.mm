@@ -392,7 +392,7 @@ private:
             return tree_.get();
         }
         if (!field_tree_) {
-            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, false));
+            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, kTreeBasis));
             upload_clusters(*field_tree_);
         }
         return field_tree_.get();
