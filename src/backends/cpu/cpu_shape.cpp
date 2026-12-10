@@ -176,14 +176,19 @@ pf::V3<T> field_velocity(const pf::V3<T>& dd, const pf::V3<T> o[3], M near, floa
     return gd * T(mu) - gs * T(sigma);
 }
 
-// 3-vectors per lane in float partial sums, moved into double every kTile terms.
+// 3-vectors per lane in float partial sums, moved into double every kShapeTile terms. A target's
+// derivatives are sums of far larger terms that nearly cancel (at a trailing edge the panels' and
+// the strips'), so partial sums of the operators' kTile terms lost what a rigid move zeroes:
+// through the treecode, lift's gradient on a wing summed to 2e-5 of its size, and every 16 terms
+// to 1e-6, the kernels' own rounding.
+constexpr std::size_t kShapeTile = 16;
 struct VSums {
     double acc[3][W] = {};
     V part = zero();
     std::size_t count = 0;
     void add(const V& g) {
         part = part + g;
-        if (++count >= kTile) {
+        if (++count >= kShapeTile) {
             flush();
         }
     }
