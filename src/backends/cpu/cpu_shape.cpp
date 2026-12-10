@@ -36,7 +36,7 @@ IB load_int(const std::int32_t* p) {
 
 template <class T>
 pf::V3<T> constant(const V& x) {
-    return pf::make_v3(T::constant(x.x), T::constant(x.y), T::constant(x.z));
+    return pf::make_v3(T::fixed(x.x), T::fixed(x.y), T::fixed(x.z));
 }
 // x as variables first, first + 1, first + 2.
 template <class T>

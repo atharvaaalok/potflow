@@ -7,16 +7,20 @@
 // argument-dependent lookup.
 #pragma once
 
+// PF_THREAD qualifies references to locals, which Metal needs (dual.hpp's, too large to copy).
 #if defined(__METAL_VERSION__)
 #include <metal_stdlib>
 #define PF_FN inline
+#define PF_THREAD thread
 #elif defined(__CUDACC__)
 #define PF_FN __host__ __device__ __forceinline__
+#define PF_THREAD
 #else
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #define PF_FN inline __attribute__((always_inline))
+#define PF_THREAD
 #endif
 
 namespace pf {
