@@ -43,7 +43,7 @@ public:
         : CpuBackend(g, options, tree_theta_for(options, g.body.count(), kTreeMinPanels)) {}
 
     CpuBackend(const Geometry& g, const BackendOptions& options, double theta)
-        : k_(cpu::best_kernels()),
+        : field_theta_(field_theta(options)), k_(cpu::best_kernels()),
           d_(make_panel_data(g, options.far_field_ratio,
                              theta > 0 ? kTreeGroup : static_cast<std::size_t>(k_.width))) {
         if (theta > 0) {
@@ -93,8 +93,8 @@ public:
         strip_strengths(d_, s_.data(), 1, sw_.data());
         std::vector<float> sig(d_.n);
         gather_sorted(d_, sigma, 1, sig.data());
-        if (tree_) {
-            velocity_tree(points, m, sig, grad);
+        if (const TreeCode* t = field_tree()) {
+            velocity_tree(*t, points, m, sig, grad);
             return;
         }
         std::vector<float> pts(6 * m);
@@ -112,13 +112,13 @@ private:
     // Field points in Morton order, in groups that share interaction lists, a chunk of groups at a
     // time (to bound the lists' memory), against the clusters of the doublet layer less those of
     // the source layer.
-    void velocity_tree(const Vec3d* points, std::size_t m, const std::vector<float>& sigma,
-                       Vec3d* grad) {
+    void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m,
+                       const std::vector<float>& sigma, Vec3d* grad) {
         const FieldPoints p = sort_points(points, m);
-        const std::size_t size = tree_->nodes * kTreeTerms;
+        const std::size_t size = t.nodes * kTreeTerms;
         std::vector<float> mo(size), ms(size);
-        tree_moments(d_, *tree_, s_.data(), 1, true, mo.data(), work_);
-        tree_moments(d_, *tree_, sigma.data(), 1, false, ms.data(), work_);
+        tree_moments(d_, t, s_.data(), 1, true, mo.data(), work_);
+        tree_moments(d_, t, sigma.data(), 1, false, ms.data(), work_);
         for (std::size_t i = 0; i < size; ++i) {
             mo[i] -= ms[i];
         }
@@ -127,8 +127,8 @@ private:
         std::vector<double> g(3 * std::min(groups, kChunk) * kTreeGroup);
         for (std::size_t g0 = 0; g0 < groups; g0 += kChunk) {
             const std::size_t g1 = std::min(groups, g0 + kChunk);
-            const FieldLists l = field_lists(d_, *tree_, p, g0, g1);
-            k_.velocity_tree(d_, *tree_, mo.data(), p, l, g0, g1, s_.data(), sw_.data(),
+            const FieldLists l = field_lists(d_, t, p, g0, g1);
+            k_.velocity_tree(d_, t, mo.data(), p, l, g0, g1, s_.data(), sw_.data(),
                              sigma.data(), g.data());
             for (std::size_t s = g0 * kTreeGroup; s < std::min(g1 * kTreeGroup, m); ++s) {
                 const double* gs = &g[3 * (s - g0 * kTreeGroup)];
@@ -137,13 +137,26 @@ private:
         }
     }
 
+    // The tree for the flow field: the operators', else one of its own without their lists, made
+    // on first use; null if dense sums were asked for.
+    const TreeCode* field_tree() {
+        if (tree_ || field_theta_ <= 0) {
+            return tree_.get();
+        }
+        if (!field_tree_) {
+            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, false));
+        }
+        return field_tree_.get();
+    }
+
     void to_sorted(const double* x, int k) {
         s_.resize(static_cast<std::size_t>(k) * d_.n);
         gather_sorted(d_, x, k, s_.data());
     }
+    double field_theta_;
     const cpu::Kernels& k_;
     PanelData d_;
-    std::unique_ptr<TreeCode> tree_;
+    std::unique_ptr<TreeCode> tree_, field_tree_;
     std::vector<float> s_, sw_, moments_;
     std::vector<double> work_;
     std::vector<double> out_;

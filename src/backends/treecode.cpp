@@ -158,7 +158,7 @@ void group_lists(const PanelData& d, const TreeCode& t, const float* x, const fl
 
 }  // namespace
 
-TreeCode make_treecode(const PanelData& d, double theta) {
+TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
     TreeCode t;
     const auto& tree = d.tree;
     t.nodes = tree.size();
@@ -309,6 +309,9 @@ TreeCode make_treecode(const PanelData& d, double theta) {
         }
     }
 
+    if (!lists) {
+        return t;
+    }
     // Interaction lists, group by group.
     std::vector<std::uint32_t> cuts;  // where leaves begin
     for (const KdTree::Node& nd : tree) {

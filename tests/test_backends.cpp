@@ -129,6 +129,7 @@ TEST_CASE("cpu backend matches the reference operators") {
     SUBCASE("exact kernels everywhere") {
         detail::BackendOptions o;
         o.far_field_ratio = 1e9;
+        o.tree_theta = 0;  // the flow field too
         auto cpu = detail::make_cpu_backend(g, o);
         compare(g, *ref, *cpu, 2e-5);
     }
@@ -158,6 +159,7 @@ TEST_CASE("metal backend matches the reference operators") {
     std::string why;
     detail::BackendOptions exact;
     exact.far_field_ratio = 1e9;
+    exact.tree_theta = 0;  // the flow field too
     auto gpu = detail::make_metal_backend(g, exact, &why);
     if (!gpu) {
         // Skip only where there is no GPU: kernels that fail to compile are a failure.
@@ -184,6 +186,7 @@ TEST_CASE("cuda backend matches the reference operators") {
     std::string why;
     detail::BackendOptions exact;
     exact.far_field_ratio = 1e9;
+    exact.tree_theta = 0;  // the flow field too
     auto gpu = detail::make_cuda_backend(g, exact, &why);
     if (!gpu) {
         // Skip only where there is no GPU or driver: kernels that fail to load are a failure.
@@ -378,6 +381,7 @@ TEST_CASE("fast backends match the reference on thin sheets' rows") {
     auto ref = detail::make_reference_backend(g);
     detail::BackendOptions exact, exact_tree, tree;
     exact.far_field_ratio = 1e9;
+    exact.tree_theta = 0;  // the flow field too
     exact_tree.far_field_ratio = 1e9;
     exact_tree.tree_theta = 0.4;
     tree.tree_theta = 0.5;

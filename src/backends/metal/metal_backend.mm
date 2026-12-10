@@ -163,30 +163,21 @@ public:
 
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)),
-          neumann_from_(d_.npad) {
+          neumann_from_(d_.npad), field_theta_(field_theta(options)) {
         if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
             tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta));
             const TreeCode& t = *tree_;
-            centre_ = buffer(t.center.data(), t.center.size() * sizeof(float));
+            upload_clusters(t);
             far_offset_ = buffer(t.far_offset.data(), t.far_offset.size() * sizeof(std::uint32_t));
             far_ = buffer(t.far.data(), t.far.size() * sizeof(std::uint32_t));
             near_offset_ =
                 buffer(t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
             near_ = buffer(t.near.data(), t.near.size() * sizeof(std::uint32_t));
-            area_ = buffer(d_.area.data(), d_.area.size() * sizeof(float));
             basis_ = buffer(t.basis.data(), t.basis.size() * sizeof(float));
             leaves_ = buffer(t.leaves.data(), t.leaves.size() * sizeof(std::uint32_t));
             leaf_range_ = buffer(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
-            left_ = buffer(t.left.data(), t.left.size() * sizeof(std::int32_t));
-            right_ = buffer(t.right.data(), t.right.size() * sizeof(std::int32_t));
             level_ = buffer(t.level.data(), t.level.size() * sizeof(std::uint32_t));
             params_.nodes = static_cast<std::uint32_t>(t.nodes);
-            std::vector<std::uint32_t> range(2 * t.nodes);
-            for (std::size_t a = 0; a < t.nodes; ++a) {
-                range[2 * a] = d_.tree[a].begin;
-                range[2 * a + 1] = d_.tree[a].end;
-            }
-            range_ = buffer(range.data(), range.size() * sizeof(std::uint32_t));
             tree_splits_ = kTreeSplits;
         }
         // Small problems split each target's panel sum over several thread groups, so that the
@@ -299,8 +290,8 @@ public:
         gather_sorted(d_, sigma, 1, floats(sigma_, d_.n));
         ensure(out_, 3 * m * 2 * sizeof(float));
         params_.m = static_cast<std::uint32_t>(m);
-        if (tree_) {
-            velocity_tree(points, m);
+        if (const TreeCode* t = field_tree()) {
+            velocity_tree(*t, points, m);
         } else {
             float* p = floats(points_, 6 * m);
             for (std::size_t i = 0; i < m; ++i) {
@@ -320,8 +311,7 @@ public:
 private:
     // The velocity at m field points by the treecode (pf_velocity_tree), for mu and sigma in s_ and
     // sigma_, into out_ in the points' order: the points sorted in Morton order, as six arrays.
-    void velocity_tree(const Vec3d* points, std::size_t m) {
-        const TreeCode& t = *tree_;
+    void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m) {
         const FieldPoints fp = sort_points(points, m);
         const std::size_t size = t.nodes * kTreeTerms;
         std::vector<float> ms(size);
@@ -350,6 +340,34 @@ private:
         run(dev_.velocity_tree, nullptr, static_cast<int>(fp.mpad), 1,
             {panels_, points_, s_, sigma_, sw_, strips_, area_, out_, nil, centre_, left_, right_,
              range_, field_order_, field_moments_, nil, nil, nil, field_part_});
+    }
+
+    // The clusters on the GPU, for the operators' kernels and the flow field's tree walk: centres
+    // and radii, children and panel ranges; and the panels' areas.
+    void upload_clusters(const TreeCode& t) {
+        centre_ = buffer(t.center.data(), t.center.size() * sizeof(float));
+        left_ = buffer(t.left.data(), t.left.size() * sizeof(std::int32_t));
+        right_ = buffer(t.right.data(), t.right.size() * sizeof(std::int32_t));
+        std::vector<std::uint32_t> range(2 * t.nodes);
+        for (std::size_t a = 0; a < t.nodes; ++a) {
+            range[2 * a] = d_.tree[a].begin;
+            range[2 * a + 1] = d_.tree[a].end;
+        }
+        range_ = buffer(range.data(), range.size() * sizeof(std::uint32_t));
+        area_ = buffer(d_.area.data(), d_.area.size() * sizeof(float));
+    }
+
+    // The tree for the flow field: the operators', else one of its own without their lists, made
+    // on first use; null if dense sums were asked for.
+    const TreeCode* field_tree() {
+        if (tree_ || field_theta_ <= 0) {
+            return tree_.get();
+        }
+        if (!field_tree_) {
+            field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, false));
+            upload_clusters(*field_tree_);
+        }
+        return field_tree_.get();
     }
 
     id<MTLBuffer> buffer(const void* data, std::size_t bytes) {
@@ -552,7 +570,8 @@ private:
     id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, q_ = nil, strips_ = nil;
     id<MTLBuffer> tlo_ = nil, lo_ = nil;
     id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;
-    std::unique_ptr<TreeCode> tree_;
+    double field_theta_;
+    std::unique_ptr<TreeCode> tree_, field_tree_;
     id<MTLBuffer> centre_ = nil, far_offset_ = nil, far_ = nil, near_offset_ = nil, near_ = nil;
     id<MTLBuffer> area_ = nil, moments_ = nil;
     id<MTLBuffer> basis_ = nil, leaves_ = nil, leaf_range_ = nil, left_ = nil, right_ = nil;

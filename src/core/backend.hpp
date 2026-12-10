@@ -59,7 +59,6 @@ struct BackendOptions {
 // problems.
 std::unique_ptr<Backend> make_reference_backend(const Geometry& geometry);
 
-// Float SIMD kernels on all cores, evaluated on the fly (no matrix is stored).
 // The opening angle to use: the one asked for, else theta from min_panels panels on and 0 (dense)
 // below.
 inline double tree_theta_for(const BackendOptions& options, std::size_t panels,
@@ -67,6 +66,15 @@ inline double tree_theta_for(const BackendOptions& options, std::size_t panels,
     return options.tree_theta.value_or(panels >= min_panels ? theta : 0.0);
 }
 
+// The opening angle for the flow field (Backend::velocity): its points far outnumber the panels,
+// so the treecode pays off at any size (M4 Max, a million points about a 320-panel sphere: 31 ms
+// by direct sums and 8 ms by the treecode on the GPU, 146 and 41 ms on the CPU). 0 if dense sums
+// were asked for.
+inline double field_theta(const BackendOptions& options, double theta = 0.4) {
+    return options.tree_theta.value_or(theta);
+}
+
+// Float SIMD kernels on all cores, evaluated on the fly (no matrix is stored).
 std::unique_ptr<Backend> make_cpu_backend(const Geometry& geometry, const BackendOptions& options);
 
 // Float kernels on the Apple GPU, evaluated on the fly. Null when there is no usable GPU (the

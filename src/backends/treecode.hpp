@@ -99,8 +99,9 @@ struct TreeCode {
     std::vector<std::uint32_t> near_offset, near;  // panel ranges (begin, end), panel by panel
 };
 
-// The clusters and interaction lists for d's tree; d.npad must be a multiple of kTreeGroup.
-TreeCode make_treecode(const PanelData& d, double theta);
+// The clusters and, with lists, the interaction lists for d's tree (then d.npad must be a multiple
+// of kTreeGroup). Field points need only the clusters.
+TreeCode make_treecode(const PanelData& d, double theta, bool lists = true);
 
 // Field points for the velocity, in Morton (Z-curve) order, so that each group of
 // kTreeGroup consecutive ones is compact and shares interaction lists. As two floats each (to
