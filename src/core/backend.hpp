@@ -99,9 +99,12 @@ public:
     virtual BlockOperator preconditioner(double /*radius*/) { return {}; }
 
     // For gradients (Solver::gradient), where has_gradients (else the Solver takes a CPU
-    // backend's for the same geometry). The adjoint operators z = A^T lambda and z = S^T lambda,
-    // as apply and source take k vectors.
+    // backend's for the same geometry), or where has_adjoint_operators the adjoint solve's
+    // operators alone (apply_transposed, source_transposed, preconditioner_transposed; the shape
+    // derivatives then come from a CPU backend). The adjoint operators z = A^T lambda and
+    // z = S^T lambda, as apply and source take k vectors.
     [[nodiscard]] virtual bool has_gradients() const { return false; }
+    [[nodiscard]] virtual bool has_adjoint_operators() const { return has_gradients(); }
     virtual void apply_transposed(const double* /*lambda*/, double* /*z*/, int /*k*/) {
         unsupported();
     }

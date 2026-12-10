@@ -192,6 +192,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     const bool compressible = mach > 0;
     const double pi4 = 4 * std::numbers::pi;
     detail::Backend& adjoint = gradient_backend();
+    detail::Backend& operators = adjoint_operators();
 
     // Each condition's state between the passes.
     struct State {
@@ -388,8 +389,8 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     }
     std::function<detail::BlockOperator()> make;
     if (radius > 0) {
-        make = [this, &adjoint] {
-            if (detail::BlockOperator m = adjoint.preconditioner_transposed(radius)) {
+        make = [this, &operators] {
+            if (detail::BlockOperator m = operators.preconditioner_transposed(radius)) {
                 return m;
             }
             if (!preconditioner) {
@@ -402,14 +403,14 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     }
     const std::unique_ptr<detail::Krylov> kr = detail::make_host_krylov(
         n, static_cast<int>(kk), detail::GmresOptions{}.restart,
-        [&adjoint](const double* x, double* y, int k) { adjoint.apply_transposed(x, y, k); },
+        [&operators](const double* x, double* y, int k) { operators.apply_transposed(x, y, k); },
         rhs.data(), lambda.data(), std::move(make));
     const detail::GmresStats stats = run(*kr, static_cast<int>(kk));
     kr->solution(lambda.data());
     last.lambda = lambda;
     last.k = kk;
     std::vector<double> st_lambda(kk * n);
-    adjoint.source_transposed(lambda.data(), st_lambda.data(), static_cast<int>(kk));
+    operators.source_transposed(lambda.data(), st_lambda.data(), static_cast<int>(kk));
 
     for (std::size_t q = 0; q < kk; ++q) {
         const Conditions& c = results[q]->conditions;
