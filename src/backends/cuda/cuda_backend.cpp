@@ -44,7 +44,13 @@ constexpr std::size_t kPanelWidth = 16;    // columns the block LU factors at a 
 // Sorting field points (kernels.cu's): partial bounding boxes, buckets of a pass of the radix
 // sort, and keys a block counts and scatters.
 constexpr std::size_t kBoxBlocks = 64, kDigits = 256, kSortTile = 8 * kGroup;
-static_assert((2 * kBlockCap - kPanelWidth) * kPanelWidth * sizeof(float) + 256 <= 48 * 1024);
+// The block LU's stage (kernels.cu's pf_block_lu) for blocks of s panels: the first panel's
+// rows and U's rows beside it, each padded to a multiple of 4.
+constexpr std::size_t lu_stage(std::size_t s) {
+    const auto four = [](std::size_t x) { return (x + 3) / 4 * 4; };
+    return (four(s) + four(s > kPanelWidth ? s - kPanelWidth : 0)) * kPanelWidth * sizeof(float);
+}
+static_assert(lu_stage(kBlockCap) + 256 <= 48 * 1024);
 
 struct Params {
     std::uint32_t n, npad, strips, m;
@@ -759,11 +765,8 @@ private:
         CUdeviceptr so = b->strip_offset.get(), sf = b->strip_of.get();
         void* assemble[] = {&dp, &dst, &so, &sf, &args, &params_, &dq_};
         run(dev_.block_assemble, b->count, groups(b->max_size * b->max_size / 4 + 1), assemble);
-        // The LU's stage: a panel of the block's rows and U's rows beside it.
         void* lu[] = {&args};
-        run(dev_.block_lu, b->count, 1, lu,
-            (std::max(2 * b->max_size, b->max_size + kPanelWidth) - kPanelWidth) * kPanelWidth *
-                sizeof(float));
+        run(dev_.block_lu, b->count, 1, lu, lu_stage(b->max_size));
         blocks_ = std::move(b);
         return *blocks_;
     }

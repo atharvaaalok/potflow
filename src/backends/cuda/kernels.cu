@@ -1584,9 +1584,11 @@ extern "C" __global__ void __launch_bounds__(kGroup)
 }
 
 // Each block's LU factorization with partial pivoting, in place: one thread block per block,
-// right-looking, kPanelWidth columns at a time. The panel being factored and the rows of U it
-// yields are staged in shared memory ((2 s - kPanelWidth) kPanelWidth floats, dynamic), from where
-// the trailing update reads them.
+// right-looking, kPanelWidth columns at a time. The panel being factored (its columns padded to a
+// multiple of 4 rows) and the rows of U it yields (transposed, likewise) are staged in shared
+// memory (dynamic: see the host), from where the trailing update reads them, 4 x 4 entries a
+// thread: two 16-byte loads for 16 products, where an entry a thread took 32 loads for 16 (A10G,
+// the 12k- to 329k-panel wings' blocks: 2.3, 5.0, 17.8 and 36.7 ms against 1.7, 4.1, 15.4, 31.0).
 extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
     extern __shared__ float stage[];
     __shared__ float best_v[kGroup / 32];
@@ -1601,11 +1603,12 @@ extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
     }
     for (unsigned c0 = 0; c0 < s; c0 += kPanelWidth) {
         const unsigned w = min(kPanelWidth, s - c0), rows = s - c0, rest = rows - w;
-        float* __restrict__ L = stage;                       // the panel: L[r + c * rows]
-        float* __restrict__ U = stage + rows * kPanelWidth;  // U's new rows: U[k + c * kPanelWidth]
+        const unsigned ld = (rows + 3) & ~3u, ldu = (rest + 3) & ~3u;
+        float* __restrict__ L = stage;                     // the panel: L[r + c * ld]
+        float* __restrict__ U = stage + ld * kPanelWidth;  // U's new rows: U[c + k * ldu]
         __syncthreads();  // the previous step is done with the stage and with A
         for (unsigned q = tid; q < rows * w; q += kGroup) {
-            L[q] = A[c0 + q % rows + (c0 + q / rows) * s];
+            L[q % rows + q / rows * ld] = A[c0 + q % rows + (c0 + q / rows) * s];
         }
         __syncthreads();
         for (unsigned c = 0; c < w; ++c) {
@@ -1613,7 +1616,7 @@ extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
             float bv = -1.0f;
             unsigned bi = c;
             for (unsigned r = c + tid; r < rows; r += kGroup) {
-                const float v = fabsf(L[r + c * rows]);
+                const float v = fabsf(L[r + c * ld]);
                 if (v > bv) {
                     bv = v;
                     bi = r;
@@ -1642,32 +1645,32 @@ extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
                 piv[c] = bi;
                 if (bi != c) {
                     for (unsigned k = 0; k < w; ++k) {
-                        const float t = L[c + k * rows];
-                        L[c + k * rows] = L[bi + k * rows];
-                        L[bi + k * rows] = t;
+                        const float t = L[c + k * ld];
+                        L[c + k * ld] = L[bi + k * ld];
+                        L[bi + k * ld] = t;
                     }
                     const unsigned t = perm[c0 + c];
                     perm[c0 + c] = perm[c0 + bi];
                     perm[c0 + bi] = t;
                 }
-                if (L[c + c * rows] == 0.0f) {
-                    L[c + c * rows] = -kTwoPi;  // keep the factors invertible
+                if (L[c + c * ld] == 0.0f) {
+                    L[c + c * ld] = -kTwoPi;  // keep the factors invertible
                 }
             }
             __syncthreads();
-            const float inv = 1.0f / L[c + c * rows];
+            const float inv = 1.0f / L[c + c * ld];
             for (unsigned r = c + 1 + tid; r < rows; r += kGroup) {
-                const float l = L[r + c * rows] * inv;
-                L[r + c * rows] = l;
+                const float l = L[r + c * ld] * inv;
+                L[r + c * ld] = l;
                 for (unsigned k = c + 1; k < w; ++k) {
-                    L[r + k * rows] = fmaf(-l, L[c + k * rows], L[r + k * rows]);
+                    L[r + k * ld] = fmaf(-l, L[c + k * ld], L[r + k * ld]);
                 }
             }
             __syncthreads();
         }
         // The panel back into A, and its row swaps applied to A's other columns.
         for (unsigned q = tid; q < rows * w; q += kGroup) {
-            A[c0 + q % rows + (c0 + q / rows) * s] = L[q];
+            A[c0 + q % rows + (c0 + q / rows) * s] = L[q % rows + q / rows * ld];
         }
         for (unsigned col = tid; col < s; col += kGroup) {
             if (col >= c0 && col < c0 + w) {
@@ -1694,26 +1697,48 @@ extern "C" __global__ void __launch_bounds__(kGroup) pf_block_lu(BlockArgs b) {
                     float t = a[k];
 #pragma unroll
                     for (unsigned l = 0; l < k; ++l) {
-                        t = fmaf(-L[k + l * rows], u[l], t);
+                        t = fmaf(-L[k + l * ld], u[l], t);
                     }
                     u[k] = t;
                     a[k] = t;
-                    U[k + q * kPanelWidth] = t;
+                    U[q + k * ldu] = t;
                 }
             }
         }
         __syncthreads();
-        // The trailing matrix minus the panel's L times U's new rows.
-        for (unsigned q = tid; q < rest * rest; q += kGroup) {
-            const unsigned r = w + q % rest, c = q / rest;
-            float acc = 0.0f;
+        // The trailing matrix minus the panel's L times U's new rows, 4 rows by 4 columns a thread
+        // (with rest > 0 the panel is whole, w = kPanelWidth, so the rows' loads are aligned; the
+        // stage's pad rows and columns feed only entries not written).
+        const unsigned tiles = (rest + 3) / 4;
+        for (unsigned q = tid; q < tiles * tiles; q += kGroup) {
+            const unsigned r = w + 4 * (q % tiles), c = 4 * (q / tiles);
+            float4 acc[4] = {};
 #pragma unroll
             for (unsigned k = 0; k < kPanelWidth; ++k) {
-                if (k < w) {
-                    acc = fmaf(L[r + k * rows], U[k + c * kPanelWidth], acc);
+                const float4 l = *reinterpret_cast<const float4*>(L + r + k * ld);
+                const float4 u = *reinterpret_cast<const float4*>(U + c + k * ldu);
+                const float uk[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    acc[j].x = fmaf(l.x, uk[j], acc[j].x);
+                    acc[j].y = fmaf(l.y, uk[j], acc[j].y);
+                    acc[j].z = fmaf(l.z, uk[j], acc[j].z);
+                    acc[j].w = fmaf(l.w, uk[j], acc[j].w);
                 }
             }
-            A[c0 + r + (c0 + w + c) * s] -= acc;
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                if (c + j < rest) {
+                    float* a = A + c0 + (c0 + w + c + j) * s;
+                    const float v[4] = {acc[j].x, acc[j].y, acc[j].z, acc[j].w};
+#pragma unroll
+                    for (unsigned e = 0; e < 4; ++e) {
+                        if (r + e < rows) {
+                            a[r + e] -= v[e];
+                        }
+                    }
+                }
+            }
         }
     }
 }
