@@ -905,6 +905,24 @@ TEST_CASE("CPU adjoint operators are the transposes") {
     });
 }
 
+#if defined(POTFLOW_HAVE_METAL)
+TEST_CASE("Metal adjoint operators are the transposes") {
+    transposes_cases([](const detail::Geometry& geo, const detail::BackendOptions& bo) {
+        std::string why;
+        const auto be = detail::make_metal_backend(geo, bo, &why);
+        if (!be) {
+            MESSAGE("no Metal device: ", why);
+            return;
+        }
+        REQUIRE(be->has_adjoint_operators());
+        check_transposes(*be, geo.unknowns(), 2e-7, 0.0);
+        if (bo.tree_theta == 0.0) {
+            check_preconditioner_transposed(*be, geo.unknowns());
+        }
+    });
+}
+#endif
+
 namespace {
 
 double relative(const std::vector<Vec3d>& x, const std::vector<Vec3d>& y) {

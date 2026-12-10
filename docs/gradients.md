@@ -239,5 +239,9 @@ The adjoint solve takes about as many iterations as the solve, and after a desig
 from the last one's solution, about half as many (spheres converge in 3 either way, so the shape
 pass's fixed cost shows there). Further objectives of the same solve add a shape pass each, not a
 solve. Memory beyond the solver's own: the inverted interaction lists (about the forward's again),
-created on the first gradient, and a few vectors per objective. Solvers on GPUs (Metal, CUDA)
-solve on the GPU and take gradients on a CPU backend made on the first gradient, for now.
+created on the first gradient, and a few vectors per objective.
+
+On Apple GPUs (Metal) the adjoint solve runs on the GPU, with the transposes gathered over the
+inverted lists as on the CPU, and the shape pass on a CPU backend made on the first gradient, for
+now: a 37,244-panel wing's gradient takes 151 ms against a 67 ms first solve (2.2 times; 501 ms
+when all of it ran on the CPU). CUDA solvers take their gradients on a CPU backend, for now.

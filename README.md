@@ -252,9 +252,10 @@ coefficients' derivatives and writes their surface sensitivities for ParaView.
 [`examples/optimize`](examples/optimize) twists a wing for least induced drag at fixed lift with
 SciPy or PyTorch, in 6-9 solves, and its loading becomes elliptic. A gradient costs 1.6-2.1 times
 a first solve on the M4 Max CPU at 10,000-40,000 panels, and on lifting cases 1.15-1.35 times
-after a design step (`Solver.moved`, whose adjoint solve starts from the last design's); solvers
-on GPUs take theirs on the CPU for now. The method, what it holds fixed, its accuracy and
-costs are in [`docs/gradients.md`](docs/gradients.md).
+after a design step (`Solver.moved`, whose adjoint solve starts from the last design's). Apple
+GPUs take the adjoint solve on the GPU and the rest on the CPU, NVIDIA GPUs all of it on the CPU,
+for now. The method, what it holds fixed, its accuracy and costs are in
+[`docs/gradients.md`](docs/gradients.md).
 
 ## C++
 

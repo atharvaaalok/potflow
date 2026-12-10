@@ -3,10 +3,13 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "backends/blocks.hpp"
 #include "backends/panel_data.hpp"
@@ -149,20 +152,22 @@ struct Device {
     }
 
     id<MTLComputePipelineState> pipeline(NSString* name, std::uint32_t k, bool sheets = false) {
-        MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
-        [cv setConstantValue:&k type:MTLDataTypeUInt atIndex:0];
-        if (sheets) {
-            [cv setConstantValue:&sheets type:MTLDataTypeBool atIndex:1];
-        }
-        NSError* err = nil;
-        id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:cv error:&err];
-        if (fn == nil) {
-            error = err.localizedDescription.UTF8String;
-            return nil;
-        }
-        id<MTLComputePipelineState> ps = [device newComputePipelineStateWithFunction:fn error:&err];
+        return compile(name, k, sheets, error);
+    }
+
+    // Gradients' pipeline `name` (the operators' transposes), compiled on first use.
+    id<MTLComputePipelineState> adjoint(NSString* name, std::uint32_t k, bool sheets = false) {
+        const std::lock_guard<std::mutex> lock(adjoint_mutex_);
+        id<MTLComputePipelineState> __strong& ps =
+            adjoint_[std::string(name.UTF8String) + (sheets ? "+" : "-") + std::to_string(k)];
         if (ps == nil) {
-            error = err.localizedDescription.UTF8String;
+            @autoreleasepool {
+                std::string why;
+                ps = compile(name, k, sheets, why);
+                if (ps == nil) {
+                    throw std::runtime_error("potflow: Metal kernel failed to compile: " + why);
+                }
+            }
         }
         return ps;
     }
@@ -175,9 +180,33 @@ struct Device {
     }
 
 private:
+    // Kernel `name` for k vectors, with Neumann rows compiled in or not; nil, and why, if it
+    // fails.
+    id<MTLComputePipelineState> compile(NSString* name, std::uint32_t k, bool sheets,
+                                        std::string& why) {
+        MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
+        [cv setConstantValue:&k type:MTLDataTypeUInt atIndex:0];
+        if (sheets) {
+            [cv setConstantValue:&sheets type:MTLDataTypeBool atIndex:1];
+        }
+        NSError* err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:cv error:&err];
+        if (fn == nil) {
+            why = err.localizedDescription.UTF8String;
+            return nil;
+        }
+        id<MTLComputePipelineState> ps = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (ps == nil) {
+            why = err.localizedDescription.UTF8String;
+        }
+        return ps;
+    }
+
     std::once_flag sheets_once_, blocks_once_;
     Pipelines sheets_;
     BlockPipelines blocks_;
+    std::mutex adjoint_mutex_;
+    std::map<std::string, id<MTLComputePipelineState>> adjoint_;
 };
 
 class MetalBackend final : public Backend {
@@ -364,12 +393,28 @@ public:
         });
     }
 
+    // Gradients' adjoint solve on the GPU; their shape derivatives come from a CPU backend.
+    [[nodiscard]] bool has_adjoint_operators() const override { return true; }
+    void apply_transposed(const double* lambda, double* z, int k) override {
+        transposed(lambda, z, k, true);
+    }
+    void source_transposed(const double* lambda, double* z, int k) override {
+        transposed(lambda, z, k, false);
+    }
+    BlockOperator preconditioner_transposed(double radius) override {
+        if (blocks(radius) == nullptr) {
+            return {};
+        }
+        return [this](const double* r, double* z, int k) { precondition_transposed(r, z, k); };
+    }
+
 private:
     struct Blocks {
         double reach = 0;
-        std::size_t count = 0, max_size = 0;
+        std::size_t count = 0, max_size = 0, entries = 0;
         id<MTLBuffer> offset, panel, matrix, factors, perm, core_size, strip_offset, strip_of;
         id<MTLBuffer> order, in, out;  // the panels' unknowns; M^-1's vectors, as floats
+        id<MTLBuffer> out_t;           // M^-T's, a value per block entry
     };
 
     // Binds the blocks' buffers (18-25) to enc.
@@ -415,6 +460,7 @@ private:
         b->reach = reach;
         b->count = layout.blocks();
         b->max_size = layout.max_size;
+        b->entries = layout.panel.size();
         b->offset = buffer(layout.offset.data(), bytes(layout.offset));
         b->panel = buffer(layout.panel.data(), bytes(layout.panel));
         b->matrix = buffer(layout.matrix.data(), bytes(layout.matrix));
@@ -479,6 +525,336 @@ private:
             for (std::size_t i = 0; i < count; ++i) {
                 z[off + i] = out[i];
             }
+        }
+    }
+
+    // z = M^-T r (pf_block_solve_t), with the blocks built: each block entry's value from the GPU,
+    // added into its unknown here.
+    void precondition_transposed(const double* r, double* z, int k) {
+        Blocks& b = *blocks_;
+        const std::size_t m = d_.m;
+        const auto* panel = static_cast<const std::uint32_t*>(b.panel.contents);
+        for (int done = 0; done < k; done += kMaxK) {
+            const int kk = std::min(kMaxK, k - done);
+            const std::size_t off = static_cast<std::size_t>(done) * m;
+            float* in = floats(b.in, static_cast<std::size_t>(kk) * m);
+            const float* out = floats(b.out_t, static_cast<std::size_t>(kk) * b.entries);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(kk) * m; ++i) {
+                in[i] = static_cast<float>(r[off + i]);
+            }
+            const auto kv = static_cast<std::uint32_t>(kk);
+            Params prm = params_;
+            prm.m = static_cast<std::uint32_t>(m);
+            prm.stride = static_cast<std::uint32_t>(b.entries);
+            id<MTLComputePipelineState> ps = dev_.adjoint(@"pf_block_solve_t", 1);
+            submit([&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:b.in offset:0 atIndex:4];
+                [enc setBuffer:b.out_t offset:0 atIndex:7];
+                [enc setBytes:&prm length:sizeof(prm) atIndex:8];
+                [enc setBytes:&kv length:sizeof(kv) atIndex:9];
+                [enc setBuffer:b.order offset:0 atIndex:13];
+                bind_blocks(enc, b);
+                [enc setComputePipelineState:ps];
+                [enc setThreadgroupMemoryLength:(kv * b.max_size * sizeof(float) + 15) / 16 * 16
+                                        atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(b.count, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+            });
+            std::fill(z + off, z + off + static_cast<std::size_t>(kk) * m, 0.0);
+            for (std::size_t c = 0; c < static_cast<std::size_t>(kk); ++c) {
+                double* zc = z + off + c * m;
+                const float* oc = out + c * b.entries;
+                for (std::size_t e = 0; e < b.entries; ++e) {
+                    zc[d_.order[panel[e]] % m] += oc[e];
+                }
+            }
+        }
+    }
+
+    // ---- Gradients: the operators' transposes (kernels.metal), gathered over the interaction
+    // lists turned around, in chunks of at most kChunk groups.
+    static constexpr std::uint32_t kChunk = 16;
+    static_assert(kLeafSize == 8, "kernels.metal's kLeafSlots");
+
+    // The chunks of one kind of item (clusters, leaves, strips, strip clusters): item a's are
+    // first[a] to first[a + 1], on the GPU as kernels.metal's Chunk with the lists they index.
+    struct Chunks {
+        std::vector<std::uint32_t> first;
+        std::size_t count = 0;
+        id<MTLBuffer> chunks = nil, list = nil;
+    };
+
+    // Cuts each item's groups, entries range(a) of list (increasing), into chunks, the plain
+    // targets' groups apart from the Neumann rows' (neumann_from_ on), which their own pipelines
+    // take; id(a) is the item the kernels see.
+    template <class Range, class Id>
+    Chunks make_chunks(std::size_t items, const std::vector<std::uint32_t>& list, Range&& range,
+                       Id&& id) {
+        const auto gn = static_cast<std::uint32_t>(neumann_from_ / kTreeGroup);
+        std::vector<std::array<std::uint32_t, 4>> out;
+        Chunks c;
+        c.first.resize(items + 1);
+        for (std::size_t a = 0; a < items; ++a) {
+            c.first[a] = static_cast<std::uint32_t>(out.size());
+            const auto [b, e] = range(a);
+            const auto mid = static_cast<std::uint32_t>(
+                std::lower_bound(list.begin() + b, list.begin() + e, gn) - list.begin());
+            const std::array<std::array<std::uint32_t, 3>, 2> parts{{{b, mid, 0}, {mid, e, 1}}};
+            for (const auto& [lo, hi, neumann] : parts) {
+                for (std::uint32_t s = lo; s < hi; s += kChunk) {
+                    out.push_back(
+                        {static_cast<std::uint32_t>(id(a)), s, std::min(hi, s + kChunk), neumann});
+                }
+            }
+        }
+        c.first[items] = static_cast<std::uint32_t>(out.size());
+        c.count = out.size();
+        c.chunks = buffer(out.data(), out.size() * sizeof(out[0]));
+        c.list = buffer(list.data(), list.size() * sizeof(std::uint32_t));
+        return c;
+    }
+
+    // What the transposes need, made on first use: the chunks of the clusters (with the tree),
+    // the leaves (without it, runs of kLeafSize panels that every group lists), the strips and
+    // the strip clusters; the leaves' panel ranges; the vectors' buffers.
+    struct Adjoint {
+        Chunks far, near, strip_near, strip_far;
+        std::vector<std::array<std::uint32_t, 2>> near_panels; // per near item
+        id<MTLBuffer> near_range = nil, far_first = nil;
+        id<MTLBuffer> lambda = nil, far_out = nil, near_out = nil, strip_near_out = nil;
+        id<MTLBuffer> strip_far_out = nil, L = nil, zf = nil;
+    };
+
+    Adjoint& adjoint() {
+        if (adjoint_) {
+            return *adjoint_;
+        }
+        auto a = std::make_unique<Adjoint>();
+        const std::size_t groups = d_.npad / kTreeGroup, ns = d_.strips.size();
+        const auto range = [](const std::vector<std::uint32_t>& offset) {
+            return [&offset](std::size_t i) {
+                return std::array<std::uint32_t, 2>{offset[i], offset[i + 1]};
+            };
+        };
+        const auto same = [](std::size_t i) { return i; };
+        if (tree_) {
+            const InverseLists v = invert_lists(d_, *tree_, *tree_, groups);
+            a->far = make_chunks(tree_->nodes, v.far, range(v.far_offset), same);
+            a->near = make_chunks(v.leaf.size(), v.near, range(v.near_offset),
+                                  [&](std::size_t q) { return v.leaf[q]; });
+            for (const std::uint32_t node : v.leaf) {
+                a->near_panels.push_back({static_cast<std::uint32_t>(d_.tree[node].begin),
+                                          static_cast<std::uint32_t>(d_.tree[node].end)});
+            }
+            a->near_range = range_;
+            a->far_first = buffer(a->far.first.data(), a->far.first.size() * sizeof(std::uint32_t));
+            if (ns > 0) {
+                a->strip_near = make_chunks(ns, v.strip_near, range(v.strip_near_offset), same);
+                a->strip_far =
+                    make_chunks(tree_->strip_nodes, v.strip_far, range(v.strip_far_offset), same);
+            }
+        } else {
+            // Every group lists every run of panels and every strip.
+            std::vector<std::uint32_t> all(groups);
+            for (std::uint32_t g = 0; g < groups; ++g) {
+                all[g] = g;
+            }
+            const auto whole = [&](std::size_t) {
+                return std::array<std::uint32_t, 2>{0, static_cast<std::uint32_t>(groups)};
+            };
+            for (std::size_t j = 0; j < d_.n; j += kLeafSize) {
+                a->near_panels.push_back(
+                    {static_cast<std::uint32_t>(j),
+                     static_cast<std::uint32_t>(std::min(d_.n, j + kLeafSize))});
+            }
+            a->near = make_chunks(a->near_panels.size(), all, whole, same);
+            a->near_range = buffer(a->near_panels.data(), a->near_panels.size() * 8);
+            if (ns > 0) {
+                a->strip_near = make_chunks(ns, all, whole, same);
+            }
+        }
+        adjoint_ = std::move(a);
+        return *adjoint_;
+    }
+
+    // z = A^T lambda (doublet) or S^T lambda for k vectors (k x m, original order).
+    void transposed(const double* lambda, double* z, int k, bool doublet) {
+        Adjoint& a = adjoint();
+        const std::size_t n = d_.n, ns = d_.strips.size();
+        const std::size_t nodes = tree_ ? tree_->nodes : 0;
+        const std::size_t strip_nodes = tree_ ? tree_->strip_nodes : 0;
+        for (int done = 0; done < k; done += kMaxK) {
+            const int kk = std::min(kMaxK, k - done);
+            const auto kv = static_cast<std::uint32_t>(kk);
+            const auto kz = static_cast<std::size_t>(kk);
+            scatter_sorted_transposed(d_, lambda + static_cast<std::size_t>(done) * d_.m, kk,
+                                      floats(a.lambda, kz * d_.npad));
+            const bool strips = doublet && ns > 0;
+            const bool strip_far = strips && strip_nodes > 0;
+            if (tree_) {
+                ensure(a.far_out, (a.far.count * kz * kTreeTerms + 1) * sizeof(float));
+            }
+            const float* near = floats(a.near_out, a.near.count * kz * kLeafSize + 1);
+            const float* sn =
+                strips ? floats(a.strip_near_out, a.strip_near.count * kz + 1) : nullptr;
+            const float* sf = strip_far
+                                  ? floats(a.strip_far_out, a.strip_far.count * kz * kTreeTerms + 1)
+                                  : nullptr;
+            const float* zf = tree_ ? floats(a.zf, kz * n) : nullptr;
+            if (tree_) {
+                ensure(a.L, kz * nodes * kTreeTerms * sizeof(float));
+            }
+            struct AdjointParams {
+                std::uint32_t count, npad, dense, pad;
+                float frame[9], dir[3];
+            } prm{0, static_cast<std::uint32_t>(d_.npad), tree_ ? 0u : 1u, 0, {}, {}};
+            std::memcpy(prm.frame, params_.frame, sizeof(prm.frame));
+            std::memcpy(prm.dir, params_.dir, sizeof(prm.dir));
+            struct MomentParams {
+                std::uint32_t count, n, nodes, k, doublet;
+            } mp{0, static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(nodes), kv,
+                 doublet ? 1u : 0u};
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc =
+                    [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [enc setBuffer:a.lambda offset:0 atIndex:3];
+                [enc setBuffer:tx_ offset:0 atIndex:5];
+                [enc setBuffer:ty_ offset:0 atIndex:6];
+                [enc setBuffer:tz_ offset:0 atIndex:7];
+                [enc setBuffer:panels_ offset:0 atIndex:9];
+                [enc setBuffer:lo_ offset:0 atIndex:10];
+                [enc setBuffer:area_ offset:0 atIndex:11];
+                bind_targets(enc);
+                // The gathers, each by the plain pipeline and, with Neumann rows, the sheets'.
+                const auto gather = [&](NSString* name, const Chunks& c, id<MTLBuffer> items,
+                                        id<MTLBuffer> out) {
+                    if (c.count == 0) {
+                        return;
+                    }
+                    prm.count = static_cast<std::uint32_t>(c.count);
+                    [enc setBuffer:c.chunks offset:0 atIndex:0];
+                    [enc setBuffer:c.list offset:0 atIndex:1];
+                    [enc setBuffer:items offset:0 atIndex:2];
+                    [enc setBuffer:out offset:0 atIndex:4];
+                    [enc setBytes:&prm length:sizeof(prm) atIndex:8];
+                    for (const bool sheets : {false, true}) {
+                        if (sheets && neumann_from_ == d_.npad) {
+                            continue;
+                        }
+                        [enc setComputePipelineState:dev_.adjoint(name, kv, sheets)];
+                        [enc dispatchThreadgroups:MTLSizeMake((c.count + kGroup / 32 - 1) /
+                                                                  (kGroup / 32),
+                                                              1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+                    }
+                };
+                if (tree_) {
+                    gather(@"pf_far_t", a.far, centre_, a.far_out);
+                }
+                gather(doublet ? @"pf_near_t" : @"pf_near_source_t", a.near, a.near_range,
+                       a.near_out);
+                if (strips) {
+                    gather(@"pf_strip_near_t", a.strip_near, strips_, a.strip_near_out);
+                }
+                if (strip_far) {
+                    gather(@"pf_strip_far_t", a.strip_far, strip_centre_, a.strip_far_out);
+                }
+                if (tree_) {
+                    // The clusters' L from their chunks, pushed down the tree level by level from
+                    // the root, and the leaves' panels' shares.
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:dev_.adjoint(@"pf_far_sum_t", 1)];
+                    [enc setBuffer:a.far_first offset:0 atIndex:0];
+                    [enc setBuffer:a.far_out offset:0 atIndex:1];
+                    [enc setBuffer:a.L offset:0 atIndex:2];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(nodes * kz * kTreeTerms, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:dev_.adjoint(@"pf_push_t", 1)];
+                    [enc setBuffer:level_ offset:0 atIndex:0];
+                    [enc setBuffer:left_ offset:0 atIndex:1];
+                    [enc setBuffer:right_ offset:0 atIndex:2];
+                    [enc setBuffer:centre_ offset:0 atIndex:3];
+                    [enc setBuffer:a.L offset:0 atIndex:4];
+                    for (std::size_t lv = tree_->level_offset.size() - 1; lv-- > 0;) {
+                        mp.count = tree_->level_offset[lv + 1] - tree_->level_offset[lv];
+                        if (mp.count == 0) {
+                            continue;
+                        }
+                        [enc setBufferOffset:tree_->level_offset[lv] * sizeof(std::uint32_t)
+                                     atIndex:0];
+                        [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+                        [enc dispatchThreads:MTLSizeMake(mp.count * kz, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    mp.count = static_cast<std::uint32_t>(tree_->leaves.size());
+                    [enc setComputePipelineState:dev_.adjoint(@"pf_leaf_t", 1)];
+                    NSUInteger index = 0;
+                    for (id<MTLBuffer> b :
+                         {leaves_, leaf_range_, centre_, panels_, area_, a.L, a.zf}) {
+                        [enc setBuffer:b offset:0 atIndex:index++];
+                    }
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+                    [enc dispatchThreads:MTLSizeMake(mp.count * kz, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) {
+                    throw std::runtime_error(std::string("potflow: Metal kernel failed: ") +
+                                             cb.error.localizedDescription.UTF8String);
+                }
+            }
+            // The slots' sums, in double, in a fixed order.
+            std::vector<double> zs(kz * n, 0.0), zw(kz * ns, 0.0);
+            if (zf != nullptr) {
+                for (std::size_t i = 0; i < kz * n; ++i) {
+                    zs[i] = zf[i];
+                }
+            }
+            parallel_for(a.near_panels.size(), [&](std::size_t q) {
+                const auto [b, e] = a.near_panels[q];
+                for (std::uint32_t slot = a.near.first[q]; slot < a.near.first[q + 1]; ++slot) {
+                    for (std::size_t c = 0; c < kz; ++c) {
+                        const float* o = near + (slot * kz + c) * kLeafSize;
+                        for (std::uint32_t j = b; j < e; ++j) {
+                            zs[c * n + j] += o[j - b];
+                        }
+                    }
+                }
+            });
+            if (strips) {
+                for (std::size_t w = 0; w < ns; ++w) {
+                    for (std::uint32_t slot = a.strip_near.first[w];
+                         slot < a.strip_near.first[w + 1]; ++slot) {
+                        for (std::size_t c = 0; c < kz; ++c) {
+                            zw[c * ns + w] += sn[slot * kz + c];
+                        }
+                    }
+                }
+                if (strip_far) {
+                    std::vector<double> SL(kz * strip_nodes * kTreeTerms, 0.0);
+                    for (std::size_t s = 0; s < strip_nodes; ++s) {
+                        for (std::uint32_t slot = a.strip_far.first[s];
+                             slot < a.strip_far.first[s + 1]; ++slot) {
+                            for (std::size_t c = 0; c < kz; ++c) {
+                                double* l = &SL[(c * strip_nodes + s) * kTreeTerms];
+                                const float* o = sf + (slot * kz + c) * kTreeTerms;
+                                for (std::size_t t = 0; t < kTreeTerms; ++t) {
+                                    l[t] += o[t];
+                                }
+                            }
+                        }
+                    }
+                    strip_moments_transposed(d_, *tree_, SL.data(), kk, zw.data());
+                }
+                strip_strengths_transposed(d_, zw.data(), kk, zs.data());
+            }
+            gather_sorted_transposed(d_, zs.data(), kk, z + static_cast<std::size_t>(done) * d_.m);
         }
     }
 
@@ -756,6 +1132,7 @@ private:
     id<MTLBuffer> strip_centre_ = nil, strip_child_ = nil, strip_range_ = nil, strip_lists_ = nil;
     id<MTLBuffer> strip_moments_ = nil;
     std::unique_ptr<Blocks> blocks_;
+    std::unique_ptr<Adjoint> adjoint_;
 };
 
 } // namespace
