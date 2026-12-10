@@ -159,6 +159,7 @@ struct Device {
     CUfunction push_t = nullptr, leaf_t = nullptr, strip_moments_t = nullptr, correct_t = nullptr,
                strip_strengths_t = nullptr, fold_t = nullptr, to_lambda = nullptr,
                block_solve_t = nullptr, leaf_shape = nullptr, target_terms = nullptr;
+    CUfunction field_t = nullptr, field_shape = nullptr;  // field.cu's
     std::string name;
     std::size_t threads = 0;  // resident threads the GPU can hold
     std::string error;
@@ -281,6 +282,8 @@ struct Device {
             {&block_solve_t, "pf_block_solve_t"},
             {&leaf_shape, "pf_leaf_shape"},
             {&target_terms, "pf_target_terms"},
+            {&field_t, "pf_field_t"},
+            {&field_shape, "pf_field_shape"},
         };
         for (const auto& [fn, kernel] : named) {
             if (api.cuModuleGetFunction(fn, mod, kernel) != 0) {
@@ -440,6 +443,13 @@ struct AdjointArgs {
     CUdeviceptr lambda, tx, ty, tz, qn, panels, area, range, centre, strips;
     float frame[9];
     CUdeviceptr out, mu, sigma, sw;
+};
+
+// field.cu's FieldAdjoint.
+struct FieldAdjoint {
+    CUdeviceptr w, self, L, SL, zm, zs, zw, gv, gs, gt, gx;
+    std::uint32_t npad;
+    float lam;
 };
 
 class CudaKrylov;
@@ -622,14 +632,57 @@ public:
         }
     }
 
-    // ---- Gradients: the adjoint solve on the GPU (CudaKrylov, transposed) and the operators'
-    // shape derivatives (shape, below); the flow field's come from a CPU backend.
+    // ---- Gradients: the adjoint solve on the GPU (CudaKrylov, transposed), the operators' shape
+    // derivatives and the flow field's terms, which walk its tree as pf_velocity_tree does
+    // (field.cu). With dense sums asked for, a CPU backend takes the flow field's.
+    [[nodiscard]] bool has_gradients() const override { return field_theta_ > 0; }
     [[nodiscard]] bool has_operator_shapes() const override { return true; }
     void apply_transposed(const double* lambda, double* z, int k) override {
         transposed(lambda, z, k, true);
     }
     void source_transposed(const double* lambda, double* z, int k) override {
         transposed(lambda, z, k, false);
+    }
+    // The walk's sums into the panels and strips and the clusters' adjoint expansions, which the
+    // leaves and the strips take as the operators' transposes' do.
+    void velocity_transposed(const Vec3d* points, std::size_t m, const Vec3d* w, double* z_mu,
+                             double* z_sigma) override {
+        if (m == 0) {
+            return;
+        }
+        const std::lock_guard lock(mutex_);
+        set_current();
+        const TreeCode& t = gradient_field_tree();
+        Adjoint& a = adjoint();
+        const std::size_t n = d_.n, ns = d_.strips.size();
+        FieldArgs fa = field_points_args(t, points, m, FieldMap{});
+        FieldAdjoint fx = field_weights(a, fa.stride, m, w, nullptr);
+        fx.lam = 1.0f;
+        fx.L = zeroed(a.L, t.nodes * kTreeTerms);
+        fx.SL = t.strip_nodes > 0 ? zeroed(a.SL, t.strip_nodes * kTreeTerms) : 0;
+        fx.zm = zeroed(a.z, n);
+        fx.zs = zeroed(a.fz, n);
+        fx.zw = ns > 0 ? zeroed(a.zw, ns) : 0;
+        CUdeviceptr dp = panels_.get(), dst = strips_.get();
+        Params prm = params_;
+        prm.m = static_cast<std::uint32_t>(m);
+        void* args[] = {&dp, &dst, &prm, &fa, &fx};
+        run(dev_.field_t, groups(fa.stride), 1, args);
+        push_down(t, fx.L);
+        leaf_terms(t, fx.L, fx.zm, true);
+        leaf_terms(t, fx.L, fx.zs, false);
+        if (ns > 0) {
+            strip_terms(&t, fx.SL, fx.zw, fx.zm);
+        }
+        // Into the unknowns: zs holds w . grad S's terms, the velocity's -sigma's.
+        const CUdeviceptr y = a.fy.ensure(2 * d_.m * sizeof(double));
+        fold(fx.zm, y);
+        fold(fx.zs, y + d_.m * sizeof(double));
+        const double* h = fetch(y, 2 * d_.m);
+        for (std::size_t s = 0; s < d_.m; ++s) {
+            z_mu[d_.order[s]] += h[s];
+            z_sigma[d_.order[s]] -= h[d_.m + s];
+        }
     }
     // M^-1 and M^-T for vectors on the host (GMRES runs there for more than kMaxK systems).
     BlockOperator preconditioner(double radius) override {
@@ -645,14 +698,40 @@ public:
 
     // The targets' side a thread per target in splits, as apply; the sources' side as the
     // transposes gather (the clusters' adjoint expansions L as there, pushed down to the leaves);
-    // each target's own terms; all on the GPU. Then on the host the strip clusters' terms and the
-    // results in the geometry's order.
+    // the flow field's terms by its walk (field_shape); each target's own terms; all on the GPU.
+    // Then on the host the strip clusters' terms and the results in the geometry's order.
     void shape(const AdjointSeeds& seeds, ShapeGradient& out) override {
         const std::lock_guard lock(mutex_);
         set_current();
         Adjoint& a = adjoint();
         const std::size_t n = d_.n, m = d_.m, ns = d_.strips.size(), npad = d_.npad;
-        const std::size_t strip_nodes = tree_ ? tree_->strip_nodes : 0;
+        // The flow field's points: the thin sheets' centroids where g weighs their velocity (their
+        // own panels' terms pf_target_terms', from mu g), and the field points.
+        std::vector<Vec3d> sheet_at, sheet_g;
+        std::vector<std::int32_t> sheet_self;
+        std::vector<float> own_g;  // pf_target_terms' own: mu g at sheets' centroids
+        if (seeds.g != nullptr && !d_.reach.empty()) {
+            own_g.assign(4 * npad, 0.0f);
+            for (std::size_t s = 0; s < m; ++s) {
+                const std::size_t i = d_.order[s];
+                if (d_.reach[s] > 1.0f && dot(seeds.g[i], seeds.g[i]) > 0) {
+                    sheet_at.push_back({double(d_.tx[s]) + d_.lx[s], double(d_.ty[s]) + d_.ly[s],
+                                        double(d_.tz[s]) + d_.lz[s]});
+                    sheet_g.push_back(seeds.g[i]);
+                    sheet_self.push_back(static_cast<std::int32_t>(s));
+                    const Vec3d v = seeds.g[i] * seeds.mu[i];
+                    own_g[4 * s] = static_cast<float>(v.x);
+                    own_g[4 * s + 1] = static_cast<float>(v.y);
+                    own_g[4 * s + 2] = static_cast<float>(v.z);
+                }
+            }
+        }
+        const bool field = !sheet_at.empty() || seeds.m > 0;
+        const TreeCode* ft = field ? &gradient_field_tree() : nullptr;
+        // The tree whose clusters' expansions the moments' terms take: the operators', else the
+        // flow field's own.
+        const TreeCode* tc = tree_ ? tree_.get() : ft;
+        const std::size_t strip_nodes = tc != nullptr ? tc->strip_nodes : 0;
         std::vector<float> lam(npad), mu(n), sigma(n), sw(ns);
         scatter_sorted_transposed(d_, seeds.lambda, 1, lam.data());
         gather_sorted(d_, seeds.mu, 1, mu.data());
@@ -662,9 +741,9 @@ public:
         x.mu = s_.upload(mu);
         x.sigma = sigma_.upload(sigma);
         x.sw = sw_.upload(sw);
-        if (tree_) {
-            compute_moments(*tree_, x.mu, 1, 2, moments_, x.sigma);  // A mu's less S sigma's
-            compute_strip_moments(*tree_, x.sw, 1);
+        if (tc != nullptr) {
+            compute_moments(*tc, x.mu, 1, 2, moments_, x.sigma);  // A mu's less S sigma's
+            compute_strip_moments(*tc, x.sw, 1);
         }
         // The targets' side: d/dt, d/dq and the strips' terms' moments (9 x npad).
         CUdeviceptr gt = zeroed(out_, 9 * npad);
@@ -692,30 +771,48 @@ public:
         } else {
             dense(&Device::Gradients::dense_shape, x);
         }
+        CUdeviceptr gs = 0;
         if (ns > 0) {
-            x.out = zeroed(a.gs, 6 * ns);
+            gs = x.out = zeroed(a.gs, 6 * ns);
             gather(&Device::Gradients::shape_strips, a.strip_near, x);
         }
+        // The far field's adjoint expansions: the operators', then the flow field's.
+        CUdeviceptr L = 0, SL = 0;
+        if (tc != nullptr) {
+            L = zeroed(a.L, tc->nodes * kTreeTerms);
+            SL = strip_nodes > 0 ? zeroed(a.SL, strip_nodes * kTreeTerms) : 0;
+        }
         if (tree_) {
-            // The far field, through the moments.
-            CUdeviceptr L = x.out = zeroed(a.L, tree_->nodes * kTreeTerms);
+            x.out = L;
             x.centre = tree_args_.centre;
             gather(&Device::Gradients::far, a.far, x);
-            push_down(L);
-            CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get();
-            CUdeviceptr centre = tree_args_.centre;
-            auto count = static_cast<std::uint32_t>(tree_->leaves.size());
-            void* args[] = {&leaves, &range, &centre, &dp, &L, &x.mu, &x.sigma, &gv, &count};
-            run(dev_.leaf_shape, groups(tree_->leaves.size() * kLeafSize * 9), 1, args);
             if (strip_nodes > 0) {
-                x.out = zeroed(a.SL, strip_nodes * kTreeTerms);
+                x.out = SL;
                 x.centre = tree_args_.strip_centre;
                 gather(&Device::Gradients::strip_far, a.strip_far, x);
             }
         }
+        std::vector<double> at_points;  // the field points' d/dx and strips' moments (6 each)
+        const FieldOut fo{x, gv, gs, gt, L, SL};
+        if (!sheet_at.empty()) {
+            (void)field_shape(*ft, sheet_at.data(), sheet_at.size(), sheet_g.data(),
+                              sheet_self.data(), fo);
+        }
+        if (seeds.m > 0) {
+            at_points = field_shape(*ft, seeds.points, seeds.m, seeds.points_g, nullptr, fo);
+        }
+        if (tc != nullptr) {
+            push_down(*tc, L);
+            CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get();
+            CUdeviceptr centre = tree_args_.centre;
+            auto count = static_cast<std::uint32_t>(tc->leaves.size());
+            void* args[] = {&leaves, &range, &centre, &dp, &L, &x.mu, &x.sigma, &gv, &count};
+            run(dev_.leaf_shape, groups(tc->leaves.size() * kLeafSize * 9), 1, args);
+        }
         {
+            CUdeviceptr own = own_g.empty() ? 0 : a.fw.upload(own_g);
             auto mm = static_cast<std::uint32_t>(m), np = static_cast<std::uint32_t>(npad);
-            void* args[] = {&dp, &dq_, &x.lambda, &x.sigma, &gt, &gv, &mm, &np};
+            void* args[] = {&dp, &dq_, &x.lambda, &x.sigma, &own, &gt, &gv, &mm, &np};
             run(dev_.target_terms, groups(9 * m), 1, args);
         }
 
@@ -730,20 +827,26 @@ public:
         for (std::size_t s = 0; s < m; ++s) {
             moment += Vec3d{tq[s], tq[npad + s], tq[2 * npad + s]};
         }
-        std::vector<double> gs = ns > 0 ? download(a.gs.get(), 6 * ns) : std::vector<double>{};
-        gs.push_back(0.0);
+        for (std::size_t p = 0; p < seeds.m; ++p) {
+            moment += Vec3d{at_points[6 * p + 3], at_points[6 * p + 4], at_points[6 * p + 5]};
+        }
+        std::vector<double> gsh = ns > 0 ? download(gs, 6 * ns) : std::vector<double>{};
+        gsh.push_back(0.0);
         for (std::size_t w = 0; w < ns; ++w) {
             // The strip's pairs' part's moment about a: (b - a) x d/db.
             const StripRecord& r = d_.strips[w];
             const Vec3d l{r.l[0] + double(r.l_lo[0]), r.l[1] + double(r.l_lo[1]),
                           r.l[2] + double(r.l_lo[2])};
-            moment += cross(l, Vec3d{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]});
+            moment += cross(l, Vec3d{gsh[6 * w + 3], gsh[6 * w + 4], gsh[6 * w + 5]});
         }
         if (strip_nodes > 0) {
-            const std::vector<double> SL = download(a.SL.get(), strip_nodes * kTreeTerms);
-            moment += strip_moments_shape(d_, *tree_, SL.data(), sw.data(), gs.data());
+            const std::vector<double> SLh = download(SL, strip_nodes * kTreeTerms);
+            moment += strip_moments_shape(d_, *tc, SLh.data(), sw.data(), gsh.data());
         }
-        store_shape(d_, seeds, grad, gs.data(), moment, out);
+        store_shape(d_, seeds, grad, gsh.data(), moment, out);
+        for (std::size_t p = 0; p < seeds.m; ++p) {
+            out.points[p] += Vec3d{at_points[6 * p], at_points[6 * p + 1], at_points[6 * p + 2]};
+        }
     }
 
 private:
@@ -769,11 +872,14 @@ private:
     struct Adjoint {
         explicit Adjoint(Device& dev)
             : far(dev), near(dev), strip_near(dev), strip_far(dev), lambda(dev), z(dev), zw(dev),
-              L(dev), SL(dev), gv(dev), gs(dev) {}
+              L(dev), SL(dev), gv(dev), gs(dev), fw(dev), fself(dev), fz(dev), fy(dev), fgx(dev) {}
         Chunks far, near, strip_near, strip_far;
         DeviceBuffer lambda;          // float, npad
         DeviceBuffer z, zw, L, SL;  // double: per panel, strip, cluster term, strip cluster term
         DeviceBuffer gv, gs;        // shape's: 9 per panel, 6 per strip
+        // The flow field's: its sorted points' weights and own panels, the sources' sums, the
+        // unknowns' two fields, the points' shape terms (6 each).
+        DeviceBuffer fw, fself, fz, fy, fgx;
     };
 
     Adjoint& adjoint() {
@@ -915,29 +1021,19 @@ private:
             x.out = zw;
             gather(&Device::Gradients::strip_near, a.strip_near, x);
         }
+        CUdeviceptr SL = 0;
         if (strip_far) {
-            CUdeviceptr SL = zeroed(a.SL, tree_->strip_nodes * kTreeTerms);
-            x.out = SL;
+            SL = x.out = zeroed(a.SL, tree_->strip_nodes * kTreeTerms);
             x.centre = tree_args_.strip_centre;
             gather(&Device::Gradients::strip_far, a.strip_far, x);
-            CUdeviceptr range = strip_range_.get(), offset = strip_table_offset_.get();
-            CUdeviceptr table = strip_table_.get();
-            void* args[] = {&range, &offset, &table, &SL, &zw};
-            run(dev_.strip_moments_t, tree_->strip_nodes, 1, args);
         }
         if (tree_) {
             CUdeviceptr L = zeroed(a.L, tree_->nodes * kTreeTerms);
             x.out = L;
             x.centre = tree_args_.centre;
             gather(&Device::Gradients::far, a.far, x);
-            push_down(L);
-            CUdeviceptr centre = tree_args_.centre;
-            CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get(), dp = panels_.get();
-            CUdeviceptr area = area_.get();
-            auto count = static_cast<std::uint32_t>(tree_->leaves.size());
-            std::uint32_t mode = doublet ? 1 : 0;
-            void* args[] = {&leaves, &range, &centre, &dp, &area, &L, &z, &count, &mode};
-            run(dev_.leaf_t, groups(count), 1, args);
+            push_down(*tree_, L);
+            leaf_terms(*tree_, L, z, doublet);
         }
         if (doublet && fix_rows_ > 0) {
             CUdeviceptr row = fix_row_.get(), off = fix_offset_.get(), col = fix_col_.get();
@@ -947,33 +1043,131 @@ private:
             run(dev_.correct_t, groups(fix_rows_), 1, args);
         }
         if (strips) {
-            CUdeviceptr up = strip_upper_.get(), lo = strip_lower_.get();
-            auto count = static_cast<std::uint32_t>(ns);
-            void* args[] = {&zw, &up, &lo, &z, &count};
-            run(dev_.strip_strengths_t, groups(ns), 1, args);
+            strip_terms(strip_far ? tree_.get() : nullptr, SL, zw, z);
         }
-        CUdeviceptr unknown = unknown_.get();
-        if (unknown != 0) {
-            dev_.check(dev_.api.cuMemsetD8(y, 0, d_.m * sizeof(double)), "memset");
-        }
-        auto count = static_cast<std::uint32_t>(n);
-        void* args[] = {&z, &unknown, &y, &count};
-        run(dev_.fold_t, groups(n), 1, args);
+        fold(z, y);
     }
 
     // The clusters' adjoint expansions L (cluster, term; double, on the GPU) pushed down the tree
     // level by level from the root, the transpose of the upward pass.
-    void push_down(CUdeviceptr L) {
+    void push_down(const TreeCode& t, CUdeviceptr L) {
         CUdeviceptr left = left_.get(), right = right_.get(), centre = tree_args_.centre;
-        for (std::size_t lv = tree_->level_offset.size() - 1; lv-- > 0;) {
-            CUdeviceptr level = level_.get() + tree_->level_offset[lv] * sizeof(std::uint32_t);
-            auto count =
-                static_cast<std::uint32_t>(tree_->level_offset[lv + 1] - tree_->level_offset[lv]);
+        for (std::size_t lv = t.level_offset.size() - 1; lv-- > 0;) {
+            CUdeviceptr level = level_.get() + t.level_offset[lv] * sizeof(std::uint32_t);
+            auto count = static_cast<std::uint32_t>(t.level_offset[lv + 1] - t.level_offset[lv]);
             if (count > 0) {
                 void* args[] = {&level, &left, &right, &centre, &L, &count};
                 run(dev_.push_t, groups(count), 1, args);
             }
         }
+    }
+
+    // z (per panel) gains the leaves' panels' shares of L, pushed down to tree t's leaves: of
+    // their doublet layers (doublet) or their source layers.
+    void leaf_terms(const TreeCode& t, CUdeviceptr L, CUdeviceptr z, bool doublet) {
+        CUdeviceptr centre = tree_args_.centre;
+        CUdeviceptr leaves = leaves_.get(), range = leaf_range_.get(), dp = panels_.get();
+        CUdeviceptr area = area_.get();
+        auto count = static_cast<std::uint32_t>(t.leaves.size());
+        std::uint32_t mode = doublet ? 1 : 0;
+        void* args[] = {&leaves, &range, &centre, &dp, &area, &L, &z, &count, &mode};
+        run(dev_.leaf_t, groups(count), 1, args);
+    }
+
+    // z (per panel) gains the strips' sums zw, with the strip clusters' expansions SL taken by
+    // their strips first where tree t (if any) has them, through the strips' strengths.
+    void strip_terms(const TreeCode* t, CUdeviceptr SL, CUdeviceptr zw, CUdeviceptr z) {
+        if (t != nullptr && t->strip_nodes > 0) {
+            CUdeviceptr range = strip_range_.get(), offset = strip_table_offset_.get();
+            CUdeviceptr table = strip_table_.get();
+            void* args[] = {&range, &offset, &table, &SL, &zw};
+            run(dev_.strip_moments_t, t->strip_nodes, 1, args);
+        }
+        CUdeviceptr up = strip_upper_.get(), lo = strip_lower_.get();
+        auto count = static_cast<std::uint32_t>(d_.strips.size());
+        void* args[] = {&zw, &up, &lo, &z, &count};
+        run(dev_.strip_strengths_t, groups(d_.strips.size()), 1, args);
+    }
+
+    // y (sorted unknowns) = the panels' z, images' folded into their originals'.
+    void fold(CUdeviceptr z, CUdeviceptr y) {
+        CUdeviceptr unknown = unknown_.get();
+        if (unknown != 0) {
+            dev_.check(dev_.api.cuMemsetD8(y, 0, d_.m * sizeof(double)), "memset");
+        }
+        auto count = static_cast<std::uint32_t>(d_.n);
+        void* args[] = {&z, &unknown, &y, &count};
+        run(dev_.fold_t, groups(d_.n), 1, args);
+    }
+
+    // The flow field's tree, which its gradients' terms walk (has_gradients).
+    const TreeCode& gradient_field_tree() {
+        const TreeCode* t = field_tree();
+        if (t == nullptr) {
+            throw std::logic_error("potflow: the CUDA backend's flow field has no tree");
+        }
+        return *t;
+    }
+
+    // The field's weights w (m of them, in the caller's order) and the sorted panels self (null:
+    // none) whose centroids the points are, uploaded in the points' sorted order (field_order_)
+    // and padded to S with zero weights.
+    FieldAdjoint field_weights(Adjoint& a, std::size_t S, std::size_t m, const Vec3d* w,
+                               const std::int32_t* self) {
+        const std::vector<std::uint32_t> order = download<std::uint32_t>(field_order_.get(), m);
+        std::vector<float> wf(4 * S, 0.0f);
+        std::vector<std::int32_t> sf(self != nullptr ? S : 0, -1);
+        for (std::size_t i = 0; i < m; ++i) {
+            const Vec3d& x = w[order[i]];
+            wf[4 * i] = static_cast<float>(x.x);
+            wf[4 * i + 1] = static_cast<float>(x.y);
+            wf[4 * i + 2] = static_cast<float>(x.z);
+            if (self != nullptr) {
+                sf[i] = self[order[i]];
+            }
+        }
+        FieldAdjoint fx{};
+        fx.w = a.fw.upload(wf);
+        fx.self = self != nullptr ? a.fself.upload(sf) : 0;
+        fx.npad = params_.npad;
+        return fx;
+    }
+
+    // Where the flow field's shape terms go: shape's arguments (the strengths), its panels' and
+    // strips' sums, its targets' and its clusters' expansions.
+    struct FieldOut {
+        AdjointArgs x;
+        CUdeviceptr gv, gs, gt, L, SL;
+    };
+
+    // The flow field's shape terms at count points (the problem solved's frame) weighted by w,
+    // self[k] the sorted panel whose centroid point k is (null: none), by tree t's walk: the
+    // sources' into o's sums and expansions; the points' into o.gt at self's targets, else
+    // returned (6 per point in their own order: d/dx and the strips' terms' moments).
+    std::vector<double> field_shape(const TreeCode& t, const Vec3d* points, std::size_t count,
+                                    const Vec3d* w, const std::int32_t* self, const FieldOut& o) {
+        Adjoint& a = adjoint();
+        FieldArgs fa = field_points_args(t, points, count, FieldMap{});
+        FieldAdjoint fx = field_weights(a, fa.stride, count, w, self);
+        fx.lam = -1.0f;
+        fx.L = o.L, fx.SL = o.SL, fx.gv = o.gv, fx.gs = o.gs, fx.gt = o.gt;
+        fx.gx = self == nullptr ? zeroed(a.fgx, 6 * fa.stride) : 0;
+        CUdeviceptr dp = panels_.get(), dst = strips_.get();
+        AdjointArgs x = o.x;
+        Params prm = params_;
+        prm.m = static_cast<std::uint32_t>(count);
+        void* args[] = {&dp, &x.mu, &x.sigma, &x.sw, &dst, &prm, &fa, &fx};
+        run(dev_.field_shape, groups(fa.stride), 1, args);
+        if (self != nullptr) {
+            return {};
+        }
+        const std::vector<std::uint32_t> order = download<std::uint32_t>(field_order_.get(), count);
+        const std::vector<double> g = download(fx.gx, 6 * count);
+        std::vector<double> at(6 * count);
+        for (std::size_t i = 0; i < count; ++i) {
+            std::copy_n(&g[6 * i], 6, &at[6 * static_cast<std::size_t>(order[i])]);
+        }
+        return at;
     }
 
     // Runs dense kernel `which` (a panel per thread) over the plain targets [0, neumann_from_) and
@@ -1106,6 +1300,17 @@ private:
     // the points in Morton order, as six arrays, and the clusters' moments of both layers.
     FieldArgs field_args(const TreeCode& t, const Vec3d* points, std::size_t m, const FieldMap& map,
                          CUdeviceptr mu, CUdeviceptr sigma, CUdeviceptr sw) {
+        FieldArgs fa = field_points_args(t, points, m, map);
+        compute_moments(t, mu, 1, 2, moments_, sigma);
+        compute_strip_moments(t, sw, 1);
+        fa.moments = moments_.get();
+        fa.strip_moments = tree_args_.strip_moments;
+        return fa;
+    }
+
+    // As field_args but the moments, which stay as they are.
+    FieldArgs field_points_args(const TreeCode& t, const Vec3d* points, std::size_t m,
+                                const FieldMap& map) {
         FieldArgs fa{};
         const std::size_t S = sort_field_points(points, m, map);
         fa.points = field_points_.get();
@@ -1115,12 +1320,10 @@ private:
         fa.left = left_.get();
         fa.right = right_.get();
         fa.range = range_.get();
-        compute_moments(t, mu, 1, 2, moments_, sigma);
         fa.moments = moments_.get();
         fa.area = area_.get();
         fa.stride = static_cast<std::uint32_t>(S);
         fa.theta = static_cast<float>(t.theta);
-        compute_strip_moments(t, sw, 1);
         fa.strip_centre = tree_args_.strip_centre;
         fa.strip_child = strip_child_.get();
         fa.strip_range = strip_range_.get();

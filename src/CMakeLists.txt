@@ -111,7 +111,8 @@ if(NOT APPLE AND NOT WIN32 AND NOT POTFLOW_CUDA STREQUAL "OFF")
             COMMAND ${POTFLOW_NVCC} -fatbin -std=c++17 -O3 ${gencode} ${nvcc_flags}
                     -I${CMAKE_CURRENT_SOURCE_DIR} ${cuda_kernels} -o ${cuda_image}
             DEPENDS ${cuda_kernels} ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda/adjoint.cu
-                    ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda/shape.cu ${kernel_headers}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda/shape.cu
+                    ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda/field.cu ${kernel_headers}
             COMMENT "Compiling the CUDA kernels"
             VERBATIM)
         add_custom_command(OUTPUT ${cuda_inc}

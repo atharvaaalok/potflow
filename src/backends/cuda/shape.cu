@@ -558,6 +558,30 @@ __device__ __forceinline__ void dense_shape_sources(const AdjointArgs& a, const 
     }
 }
 
+// Strip rec's term at target t times weight: its d/da and d/db, added into ga and gb.
+template <bool Sheets>
+__device__ __forceinline__ void strip_pair(V3<float>& ga, V3<float>& gb, const Target& t,
+                                           const StripRecord& rec, V3<float> e, float weight) {
+    const V3<float> l = v3(rec.l);
+    const V3<float> da = make_v3((rec.a[0] - t.x) + (rec.a_lo[0] - t.xl),
+                                 (rec.a[1] - t.y) + (rec.a_lo[1] - t.yl),
+                                 (rec.a[2] - t.z) + (rec.a_lo[2] - t.zl));
+    if (Sheets && t.neumann) {
+        V3<D6> dav = fixed3<D6>(da), lv = fixed3<D6>(l);
+        dav.x.d[0] = dav.y.d[1] = dav.z.d[2] = 1.0f;  // d/da
+        lv.x.d[0] = lv.y.d[1] = lv.z.d[2] = -1.0f;    // l = b - a
+        lv.x.d[3] = lv.y.d[4] = lv.z.d[5] = 1.0f;     // d/db
+        const D6 f =
+            pf::dot(fixed3<D6>(t.q), pf::solid_angle_strip_grad_r(dav, lv, fixed3<D6>(e)));
+        ga = ga + make_v3(f.d[0], f.d[1], f.d[2]) * weight;
+        gb = gb + make_v3(f.d[3], f.d[4], f.d[5]) * weight;
+    } else {
+        const pf::EndGrad<float> g = pf::strip_end_grad(da, l, e);
+        ga = ga + g.a * weight;
+        gb = gb + g.b * weight;
+    }
+}
+
 template <bool Sheets>
 __device__ __forceinline__ void shape_strips(const AdjointArgs& a, const Params& prm) {
     Chunk c;
@@ -570,32 +594,14 @@ __device__ __forceinline__ void shape_strips(const AdjointArgs& a, const Params&
         return;
     }
     const StripRecord& rec = a.strips[c.item];
-    const V3<float> e = v3(prm.dir), l = v3(rec.l), zero = make_v3(0.0f, 0.0f, 0.0f);
+    const V3<float> e = v3(prm.dir), zero = make_v3(0.0f, 0.0f, 0.0f);
     V3<float> ga = zero, gb = zero;
     for (unsigned q = c.begin; q < c.end; ++q) {
         const unsigned i = a.list[q] * kTreeGroup + lane;
         const float lam = a.lambda[i];
-        if (lam == 0.0f) {
-            continue;
-        }
-        const Target t = target<Sheets>(a.tx, a.ty, a.tz, prm, a.qn, i);
-        const float weight = -lam * s;
-        const V3<float> da = make_v3((rec.a[0] - t.x) + (rec.a_lo[0] - t.xl),
-                                     (rec.a[1] - t.y) + (rec.a_lo[1] - t.yl),
-                                     (rec.a[2] - t.z) + (rec.a_lo[2] - t.zl));
-        if (Sheets && t.neumann) {
-            V3<D6> dav = fixed3<D6>(da), lv = fixed3<D6>(l);
-            dav.x.d[0] = dav.y.d[1] = dav.z.d[2] = 1.0f;  // d/da
-            lv.x.d[0] = lv.y.d[1] = lv.z.d[2] = -1.0f;    // l = b - a
-            lv.x.d[3] = lv.y.d[4] = lv.z.d[5] = 1.0f;     // d/db
-            const D6 f = pf::dot(fixed3<D6>(t.q), pf::solid_angle_strip_grad_r(dav, lv,
-                                                                              fixed3<D6>(e)));
-            ga = ga + make_v3(f.d[0], f.d[1], f.d[2]) * weight;
-            gb = gb + make_v3(f.d[3], f.d[4], f.d[5]) * weight;
-        } else {
-            const pf::EndGrad<float> g = pf::strip_end_grad(da, l, e);
-            ga = ga + g.a * weight;
-            gb = gb + g.b * weight;
+        if (lam != 0.0f) {
+            const Target t = target<Sheets>(a.tx, a.ty, a.tz, prm, a.qn, i);
+            strip_pair<Sheets>(ga, gb, t, rec, e, -lam * s);
         }
     }
     const float g[6] = {ga.x, ga.y, ga.z, gb.x, gb.y, gb.z};
@@ -698,16 +704,17 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     gv[static_cast<size_t>(j) * 9 + c] += f;
 }
 
-// Each unknown's terms the kernels leave out (as shape_terms.cpp's add_target_terms, without
-// sheets' velocities): its target moving with its panel's centroid (a third of d/dt, gt's first
-// three rows, to each vertex), a Neumann row's scale q moving with it (d/dq, gt's next three, its
-// cotangent), and its own source's term, at its centroid or at a Neumann row its limit 2 pi q.n.
-// gv gains them (9 per panel). A thread per target and vertex coordinate, on dual numbers.
+// Each unknown's terms the kernels leave out (as shape_terms.cpp's add_target_terms): its target
+// moving with its panel's centroid (a third of d/dt, gt's first three rows, to each vertex), a
+// Neumann row's scale q moving with it (d/dq, gt's next three, its cotangent), its own source's
+// term, at its centroid or at a Neumann row its limit 2 pi q.n, and at a thin sheet's centroid
+// its own doublet's velocity weighted by own (mu g; null: none). gv gains them (9 per panel). A
+// thread per target and vertex coordinate, on dual numbers.
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_target_terms(const PanelRecord* __restrict__ panels, const float4* __restrict__ qn,
                     const float* __restrict__ lambda, const float* __restrict__ sigma,
-                    const double* __restrict__ gt, double* __restrict__ gv, unsigned m,
-                    unsigned npad) {
+                    const float4* __restrict__ own, const double* __restrict__ gt,
+                    double* __restrict__ gv, unsigned m, unsigned npad) {
     const unsigned t = blockIdx.x * kGroup + threadIdx.x, s = t / 9, c = t % 9;
     if (s >= m) {
         return;
@@ -716,7 +723,9 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     const float4 q4 = qn != nullptr ? qn[s] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const bool neumann = q4.x != 0.0f || q4.y != 0.0f || q4.z != 0.0f;
     const float ls = lambda[s] * sigma[s];
-    if (neumann || ls != 0.0f) {
+    const float4 g4 = own != nullptr ? own[s] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const bool velocity = g4.x != 0.0f || g4.y != 0.0f || g4.z != 0.0f;
+    if (neumann || ls != 0.0f || velocity) {
         V3<D1> x[3];
         moving_vertices(panels[s], c, x);
         const V3<D1> area = pf::cross(x[1] - x[0], x[2] - x[0]) * D1(0.5f);
@@ -734,6 +743,11 @@ extern "C" __global__ void __launch_bounds__(kGroup)
         } else {
             const V3<D1> centroid = (x[0] + x[1] + x[2]) * D1(1.0f / 3.0f);
             f = D1(ls) * pf::source_doublet(centroid, x[0], x[1], x[2], normal, area).source;
+        }
+        if (velocity) {  // a sheet's sigma is zero
+            const V3<D1> centroid = (x[0] + x[1] + x[2]) * D1(1.0f / 3.0f);
+            f = f + pf::dot(fixed3<D1>(make_v3(g4.x, g4.y, g4.z)),
+                            pf::solid_angle_grad(centroid, x[0], x[1], x[2]));
         }
         v += f.d[0];
     }
