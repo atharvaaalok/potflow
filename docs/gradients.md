@@ -241,25 +241,26 @@ pass's fixed cost shows there). Further objectives of the same solve add a shape
 solve. Memory beyond the solver's own: the inverted interaction lists (about the forward's again),
 created on the first gradient, and a few vectors per objective.
 
-On Apple GPUs (Metal) the adjoint solve and the operators' shape pass run on the GPU, the
-transposes and the shape pass's sources' side gathered over the inverted lists as on the CPU. The
-flow field's terms (thin sheets' mean velocity, field points) run on a CPU backend made when an
-objective needs them, for now: about half of a plate's gradient. On the M4 Max's GPU:
+On Apple GPUs (Metal) all of it runs on the GPU. The transposes and the shape pass's sources'
+side gather over the inverted lists as on the CPU. The flow field's terms (thin sheets' mean
+velocity, field points) walk its tree as its velocities do, a SIMD-group per 32 sorted points: the
+transpose adds into the panels' sums and the clusters' adjoint expansions, which the leaves then
+take as the operators' transposes' do, and the shape terms use the operators' pair kernels. With
+no lists to gather over, those sums are added atomically, so unlike the rest they may differ
+between runs by their rounding. (With `field_theta` 0, dense flow fields, a CPU backend takes the
+flow field's terms.) On the M4 Max's GPU:
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 6 | 4 | 10 | 1.71 | 10 | 1.75 |
-| Sphere | 20,480 | 12 | 7 | 23 | 1.97 | 22 | 1.94 |
-| Wing | 12,476 | 22 | 14 | 32 | 1.48 | 22 | 1.02 |
-| Wing | 37,244 | 53 | 33 | 65 | 1.23 | 49 | 0.92 |
-| Plate | 9,216 | 28 | 23 | 54 | 1.93 | 48 | 1.70 |
-| Plate | 36,864 | 99 | 65 | 172 | 1.74 | 147 | 1.49 |
+| Sphere | 5,120 | 6 | 4 | 10 | 1.75 | 10 | 1.72 |
+| Sphere | 20,480 | 9 | 4 | 17 | 1.83 | 17 | 1.83 |
+| Wing | 12,476 | 24 | 15 | 34 | 1.41 | 26 | 1.08 |
+| Wing | 37,244 | 56 | 34 | 66 | 1.17 | 52 | 0.92 |
+| Plate | 9,216 | 25 | 19 | 35 | 1.37 | 27 | 1.06 |
+| Plate | 36,864 | 83 | 66 | 105 | 1.26 | 74 | 0.89 |
 
-On NVIDIA GPUs (CUDA) all of it runs on the GPU. The flow field's terms walk its tree as its
-velocities do, a warp per 32 sorted points: the transpose adds into the panels' sums and the
-clusters' adjoint expansions, which the leaves then take as the operators' transposes' do, and the
-shape terms use the operators' pair kernels. (With `field_theta` 0, dense flow fields, a CPU
-backend takes the flow field's terms.) On an L40S:
+On NVIDIA GPUs (CUDA) all of it runs on the GPU as well, the flow field's terms by the same walk, a
+warp per 32 points. On an L40S:
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
 |---|---:|---:|---:|---:|---:|---:|---:|
