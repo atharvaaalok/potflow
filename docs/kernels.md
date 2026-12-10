@@ -255,7 +255,7 @@ solved to a residual of 1e-10 with exact kernels everywhere, float Cp differs fr
 2e-4 RMS but by 6e-3 to 7e-3 on the last panel before the trailing edge, where the surface gradient
 of the doublet strength is taken over a panel a few thousandths of the chord long.
 
-## GMRES and its preconditioner on GPUs
+## GMRES and its preconditioner
 
 The CUDA backend keeps GMRES's vectors on the GPU, in double and in the k-d tree's order of the
 panels (the iteration does not depend on the order). Each step downloads only the Hessenberg
@@ -279,4 +279,20 @@ and 37k-panel wings' blocks: 4.7 and 9.7 ms against 1.5 and 3.3). Against the ne
 blocks cut the wings' iterations by a quarter to a third (12 against 19 at 12k panels, 20 against
 28 at 129k) and their repeat solves by a third (129k: 121 ms against 181). Their factors take 4
 cap^2 bytes per block, 1.2 GB for the 329k-panel wing; where they would take more than half the
-GPU's working set the backend leaves preconditioning to the host's ILU.
+GPU's working set the backend leaves preconditioning to the host's ILU. The CUDA LU's trailing
+update now takes 4 x 4 entries a thread too, its panel and U's new rows both in shared memory:
+13-26% faster on an A10G (the 329k-panel wing's blocks: 31.0 ms against 36.7).
+
+CPUs use the same blocks, with GMRES on the host. Each block is assembled by the operator's SIMD
+kernels, a batch of its rows (their targets gathered) against each of its columns, then factored
+where it lies while it is in cache: right-looking LU by panels of 16 columns, the trailing update
+in register tiles of two SIMD batches of rows by four columns, the rows padded to a multiple of 16
+so every batch is whole. M^-1 reads each block's factors once, solving its triangles 16 columns at
+a time. On an M4 Max's CPU the 129k-panel wing's blocks build in 66 ms (the ILU at radius 2,
+which CPUs used before, in 108) and apply in 2.0 ms (1.4), against 47 ms for an operator
+application. The wings' iterations fall from 16, 20, 24 and 28 to 12, 17, 20 and 26, the GPUs'
+counts; first solves are 36, 19, 14 and 8% faster and repeat solves 27, 12, 12 and 7%. On a
+c7i.8xlarge (AVX-512) first solves are 43, 49, 35 and 21% faster. Blocks of 512 and 768 panels
+take the 129k-panel wing to 17 iterations, but twice the memory, and no less time for a first
+solve. Where the factors would take over a quarter of the machine's memory, the ILU takes their
+place.
