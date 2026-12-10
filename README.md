@@ -112,11 +112,13 @@ potflow solve wing.stl --alpha 4 --area 6 --accuracy high # far field 9 times as
 potflow solve wing.stl --speed 200 --mach 0.6 --alpha 2 --area 6   # subsonic compressible
 potflow solve half_wing.stl --symmetry y=0 --alpha 4 --area 3       # half a wing, mirrored
 potflow solve building.stl --symmetry z=0 --velocity 10 4 0         # on the ground
+potflow sensitivity wing.stl --of CL CDi --alpha 4 --area 6 --out s.vtp  # derivatives (adjoint)
 ```
 
 ## AI assistants (MCP)
 
-`potflow mcp` serves three tools (`mesh_info`, `solve_flow`, `sweep_angles`) to any MCP client.
+`potflow mcp` serves four tools (`mesh_info`, `solve_flow`, `sweep_angles`, `shape_sensitivity`)
+to any MCP client.
 
 ```sh
 claude mcp add potflow -- uvx --from "potflow[mcp]" potflow mcp           # Claude Code
@@ -223,6 +225,35 @@ accurate, and its operator amplifies smooth errors such as lift's, so
 sheets get exact kernels out to twice the far-field radius and a treecode 0.6 times as coarse: a
 20,480-panel plate's lift slope is then within 0.05% of exact integrals (0.5% without). The kernels,
 their float forms and the expansions are described in [`docs/kernels.md`](docs/kernels.md).
+
+## Gradients and design optimization
+
+potflow differentiates its outputs with respect to the mesh's vertices and the flow conditions by a
+discrete adjoint: build an objective from a solve's outputs (lift, drag, moments, pressures, the
+velocity at points in the flow), and one adjoint solve, about as long as the solve, gives its
+derivatives with respect to every vertex, the freestream, the rotation, the reference point, the
+density and the Mach number, however many design variables there are. They are exact for the
+problem as discretized: on the double-precision reference backend they match finite differences of
+solves to 1e-6, and the CPU backend's agree with those to 2e-4.
+
+```python
+grads = potflow.coefficient_gradients(solver, result, reference_area=6.0, which=("CL", "CDi"))
+grads["CL"].vertices                     # dCL/d(vertex), (n, 3); grads["CDi"].velocity, ...
+g = solver.gradient(result, potflow.Cotangents(cp=weights))   # any objective's: dJ/d(outputs)
+```
+
+Results include the induced drag from the wakes' far field (the Trefftz plane, `induced_drag`
+and CDi), the drag to optimize on lifting bodies: on practical meshes it is much nearer its
+converged value than the pressure force along the freestream. `potflow.torch.Flow` and
+`potflow.jax.Flow` make the solve a differentiable function for autograd (JAX under `jit`, `grad`,
+`jacrev` and `vmap`), `potflow.ffd.FFD` gives smooth design variables (a lattice of control points
+morphing the mesh), and `potflow sensitivity` (the MCP tool `shape_sensitivity`) reports
+coefficients' derivatives and writes their surface sensitivities for ParaView.
+[`examples/optimize`](examples/optimize) twists a wing for least induced drag at fixed lift with
+SciPy or PyTorch, in about 15 solves, and its loading becomes elliptic. A gradient costs 1.7-2.1
+times a first solve on the M4 Max CPU at 10,000-40,000 panels; solvers on GPUs take theirs on the
+CPU for now. The method, what it holds fixed, its accuracy and
+costs are in [`docs/gradients.md`](docs/gradients.md).
 
 ## C++
 
