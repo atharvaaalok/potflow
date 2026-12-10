@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "core/geometry.hpp"
 #include "core/gmres.hpp"
@@ -29,6 +31,30 @@ struct FieldMap {
                 c[3] * q.x + c[4] * q.y + c[5] * q.z + d[1] + e[3] * g.x + e[4] * g.y + e[5] * g.z,
                 c[6] * q.x + c[7] * q.y + c[8] * q.z + d[2] + e[6] * g.x + e[7] * g.y + e[8] * g.z};
     }
+};
+
+// What a gradient (Solver::gradient) weighs, for one solution of the geometry solved: the rows of
+// S sigma - A mu, the velocity at panels' centroids (thin sheets' mean velocity) and at field
+// points, each times a weight, summed. Backend::shape differentiates that sum with respect to the
+// geometry, mu and sigma held fixed.
+struct AdjointSeeds {
+    const double* lambda = nullptr;  // n: each row's weight
+    const Vec3d* g = nullptr;        // n or null: the weight of Backend::velocity's g at each
+                                     // panel's centroid (the panel's own term included)
+    const double* mu = nullptr;      // n
+    const double* sigma = nullptr;   // n
+    const Vec3d* points = nullptr;   // m field points, as Backend::velocity takes them (q)
+    const Vec3d* points_g = nullptr;  // m: the weight of g at each
+    std::size_t m = 0;
+};
+
+// The derivatives Backend::shape adds to: with respect to each panel's vertices (v0, v1, v2; mirror
+// images' too), each wake strip's ends (a, b), the wake direction and the field points.
+struct ShapeGradient {
+    std::vector<Vec3d> panel;   // 3 per panel
+    std::vector<Vec3d> strip;   // 2 per strip
+    Vec3d direction{};
+    std::vector<Vec3d> points;  // m
 };
 
 // Evaluates the discrete operators of the Morino (internal Dirichlet) formulation for one geometry.
@@ -70,6 +96,33 @@ public:
     // For GMRES on the host, M^-1 of a preconditioner of the backend's own whose reach is `radius`
     // panel sizes, built by this call. Empty if the backend has none: the host's ILU then.
     virtual BlockOperator preconditioner(double /*radius*/) { return {}; }
+
+    // For gradients (Solver::gradient). The adjoint operators z = A^T lambda and z = S^T lambda,
+    // as apply and source take k vectors.
+    virtual void apply_transposed(const double* /*lambda*/, double* /*z*/, int /*k*/) {
+        unsupported();
+    }
+    virtual void source_transposed(const double* /*lambda*/, double* /*z*/, int /*k*/) {
+        unsupported();
+    }
+    // velocity's transpose for one solution: z_mu and z_sigma (n each) gain sum_p w_p . dg_p/dmu
+    // and dg_p/dsigma, g_p the gradient velocity forms at point p (as q, the map applied).
+    virtual void velocity_transposed(const Vec3d* /*points*/, std::size_t /*m*/,
+                                     const Vec3d* /*w*/, double* /*z_mu*/,
+                                     double* /*z_sigma*/) {
+        unsupported();
+    }
+    // A preconditioner for A^T, as preconditioner's for A (built by that call if need be). Empty:
+    // the host's ILU, transposed.
+    virtual BlockOperator preconditioner_transposed(double /*radius*/) { return {}; }
+    // Adds to out the derivatives of the sum AdjointSeeds describes (out sized by the caller).
+    virtual void shape(const AdjointSeeds& /*seeds*/, ShapeGradient& /*out*/) { unsupported(); }
+
+private:
+    [[noreturn]] void unsupported() const {
+        throw std::runtime_error("potflow: gradients are not available on the " + name() +
+                                 " backend yet");
+    }
 };
 
 struct BackendOptions {

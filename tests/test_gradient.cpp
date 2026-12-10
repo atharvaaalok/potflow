@@ -8,6 +8,7 @@
 #include <random>
 #include <vector>
 
+#include "core/backend.hpp"
 #include "core/geometry.hpp"
 #include "core/mesh_repair.hpp"
 #include "core/preconditioner.hpp"
@@ -170,4 +171,198 @@ TEST_CASE("the ILU's transposed solve is its solve's transpose") {
         pc.apply_transposed(y.data(), my.data(), k);  // again, the transposed factors made
         CHECK(dot(mx, y) == doctest::Approx(dot(x, my)).epsilon(1e-12));
     }
+}
+
+namespace {
+
+using namespace potflow;
+
+// F = sum_i lambda_i (S sigma - A mu)_i + sum_i g_i . grad(c_i) + sum_p w_p . grad(q_p) on the
+// reference backend for a geometry: what Backend::shape differentiates.
+struct ShapeCase {
+    std::vector<double> lambda, mu, sigma;
+    std::vector<Vec3d> g, points, w;
+
+    double value(const detail::Geometry& geo) const {
+        const auto be = detail::make_reference_backend(geo);
+        const std::size_t n = geo.unknowns();
+        std::vector<double> sm(n), am(n);
+        be->source(sigma.data(), sm.data(), 1);
+        be->apply(mu.data(), am.data(), 1);
+        double f = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            f += lambda[i] * (sm[i] - am[i]);
+        }
+        std::vector<Vec3d> at(n), vel(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            at[i] = geo.body.centroid[i];
+        }
+        be->velocity(at.data(), n, mu.data(), sigma.data(), {}, vel.data());
+        for (std::size_t i = 0; i < n; ++i) {
+            f += dot(g[i], vel[i]);
+        }
+        std::vector<Vec3d> pv(points.size());
+        be->velocity(points.data(), points.size(), mu.data(), sigma.data(), {}, pv.data());
+        for (std::size_t p = 0; p < points.size(); ++p) {
+            f += dot(w[p], pv[p]);
+        }
+        return f;
+    }
+};
+
+// Checks Backend::shape for mesh m (wakes along d, attachments off) against central differences
+// along random moves of the vertices inside its bounding box, of the wake direction and of the
+// field points. sheet_g: velocity weights on thin sheets' panels (where sigma is zero).
+void check_shape(const TriMesh& m, bool sheet_g) {
+    INFO("sheet_g: ", sheet_g);
+    detail::WakeOptions wo;
+    wo.direction = normalized(Vec3d{1, 0, 0.1});
+    wo.attach = false;
+    const detail::Geometry geo = detail::build_geometry(m, true, wo);
+    const std::size_t n = geo.unknowns();
+    ShapeCase c;
+    c.lambda = random_vector(n, 21);
+    c.mu = random_vector(n, 22);
+    c.sigma = random_vector(n, 23);
+    c.g.assign(n, Vec3d{});
+    const std::vector<double> gr = random_vector(3 * n, 24);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (geo.is_sheet(i)) {
+            c.sigma[i] = 0;
+            if (sheet_g) {
+                c.g[i] = {gr[3 * i], gr[3 * i + 1], gr[3 * i + 2]};
+            }
+        }
+    }
+    const std::vector<double> pr = random_vector(6 * 5, 25);
+    for (std::size_t p = 0; p < 5; ++p) {
+        c.points.push_back(Vec3d{pr[6 * p], pr[6 * p + 1], pr[6 * p + 2]} * 1.5);
+        c.w.push_back({pr[6 * p + 3], pr[6 * p + 4], pr[6 * p + 5]});
+    }
+    const auto be = detail::make_reference_backend(geo);
+    detail::ShapeGradient out;
+    out.panel.assign(3 * geo.body.count(), Vec3d{});
+    out.strip.assign(2 * geo.wake.count(), Vec3d{});
+    out.points.assign(c.points.size(), Vec3d{});
+    detail::AdjointSeeds seeds;
+    seeds.lambda = c.lambda.data();
+    seeds.g = c.g.data();
+    seeds.mu = c.mu.data();
+    seeds.sigma = c.sigma.data();
+    seeds.points = c.points.data();
+    seeds.points_g = c.w.data();
+    seeds.m = c.points.size();
+    be->shape(seeds, out);
+
+    // Per vertex, through the faces and the strips' ends.
+    std::vector<Vec3d> grad(m.vertices.size());
+    for (std::size_t f = 0; f < m.faces.size(); ++f) {
+        for (int k = 0; k < 3; ++k) {
+            grad[m.faces[f][k]] += out.panel[3 * f + k];
+        }
+    }
+    for (std::size_t s = 0; s < geo.wake.count(); ++s) {
+        grad[geo.wake.ends[s][0]] += out.strip[2 * s];
+        grad[geo.wake.ends[s][1]] += out.strip[2 * s + 1];
+    }
+    // Moves of vertices off the bounding box's faces (the body frame's origin stays put).
+    Vec3d lo = m.vertices[0], hi = lo;
+    for (const Vec3d& x : m.vertices) {
+        lo = {std::min(lo.x, x.x), std::min(lo.y, x.y), std::min(lo.z, x.z)};
+        hi = {std::max(hi.x, x.x), std::max(hi.y, x.y), std::max(hi.z, x.z)};
+    }
+    const std::vector<double> dr = random_vector(3 * m.vertices.size(), 26);
+    std::vector<Vec3d> move(m.vertices.size());
+    double predicted = 0;
+    for (std::size_t v = 0; v < m.vertices.size(); ++v) {
+        const Vec3d& x = m.vertices[v];
+        const bool edge = x.x == lo.x || x.y == lo.y || x.z == lo.z || x.x == hi.x ||
+                          x.y == hi.y || x.z == hi.z;
+        if (!edge) {
+            move[v] = {dr[3 * v], dr[3 * v + 1], dr[3 * v + 2]};
+            predicted += dot(grad[v], move[v]);
+        }
+    }
+    const double h = 1e-6;
+    const auto at = [&](double t) {
+        TriMesh mt = m;
+        for (std::size_t v = 0; v < mt.vertices.size(); ++v) {
+            mt.vertices[v] += move[v] * t;
+        }
+        return c.value(detail::build_geometry(mt, true, wo));
+    };
+    const double fd = (at(h) - at(-h)) / (2 * h);
+    CHECK(predicted == doctest::Approx(fd).epsilon(1e-6));
+
+    // The wake direction, turned about an axis across it.
+    const Vec3d e = wo.direction, u = normalized(cross(e, Vec3d{0, 1, 0}));
+    const auto turned = [&](double t) {
+        detail::WakeOptions wt = wo;
+        wt.direction = normalized(e + u * t);
+        return c.value(detail::build_geometry(m, true, wt));
+    };
+    CHECK(dot(out.direction, u) ==
+          doctest::Approx((turned(h) - turned(-h)) / (2 * h)).epsilon(1e-6));
+
+    // The field points.
+    ShapeCase moved = c;
+    double predicted_p = 0;
+    for (std::size_t p = 0; p < c.points.size(); ++p) {
+        predicted_p += dot(out.points[p], c.w[p]);
+    }
+    const auto shifted = [&](double t) {
+        for (std::size_t p = 0; p < c.points.size(); ++p) {
+            moved.points[p] = c.points[p] + c.w[p] * t;
+        }
+        return moved.value(geo);
+    };
+    CHECK(predicted_p == doctest::Approx((shifted(h) - shifted(-h)) / (2 * h)).epsilon(1e-6));
+}
+
+}  // namespace
+
+TEST_CASE("reference adjoint operators are the transposes") {
+    TriMesh m = shapes::naca_wing("2412", 1, 4, 8, 6);
+    repair(m);
+    detail::WakeOptions wo;
+    const detail::Geometry geo = detail::build_geometry(m, true, wo);
+    REQUIRE(geo.neumann_rows > 0);
+    const auto be = detail::make_reference_backend(geo);
+    const std::size_t n = geo.unknowns();
+    const int k = 2;
+    const std::vector<double> x = random_vector(n * k, 7), y = random_vector(n * k, 8);
+    std::vector<double> ax(n * k), aty(n * k);
+    be->apply(x.data(), ax.data(), k);
+    be->apply_transposed(y.data(), aty.data(), k);
+    CHECK(dot(ax, y) == doctest::Approx(dot(x, aty)).epsilon(1e-12));
+    be->source(x.data(), ax.data(), k);
+    be->source_transposed(y.data(), aty.data(), k);
+    CHECK(dot(ax, y) == doctest::Approx(dot(x, aty)).epsilon(1e-12));
+
+    // velocity at points, against its transpose.
+    std::vector<Vec3d> pts, w;
+    const std::vector<double> r = random_vector(6 * 7, 9);
+    for (std::size_t p = 0; p < 7; ++p) {
+        pts.push_back(Vec3d{r[6 * p], r[6 * p + 1], r[6 * p + 2]} * 2.0);
+        w.push_back({r[6 * p + 3], r[6 * p + 4], r[6 * p + 5]});
+    }
+    const std::vector<double> mu = random_vector(n, 10), sigma = random_vector(n, 11);
+    std::vector<Vec3d> vel(pts.size());
+    be->velocity(pts.data(), pts.size(), mu.data(), sigma.data(), {}, vel.data());
+    double lhs = 0;
+    for (std::size_t p = 0; p < pts.size(); ++p) {
+        lhs += dot(w[p], vel[p]);
+    }
+    std::vector<double> zm(n, 0.0), zs(n, 0.0);
+    be->velocity_transposed(pts.data(), pts.size(), w.data(), zm.data(), zs.data());
+    CHECK(lhs == doctest::Approx(dot(zm, mu) + dot(zs, sigma)).epsilon(1e-12));
+}
+
+TEST_CASE("reference shape derivatives match finite differences") {
+    TriMesh wing = shapes::naca_wing("2412", 1, 4, 8, 6);
+    repair(wing);
+    check_shape(wing, false);
+    TriMesh plate = shapes::plate(1, 2, 6, 6);
+    repair(plate);
+    check_shape(plate, true);
 }
