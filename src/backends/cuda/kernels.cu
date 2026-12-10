@@ -716,7 +716,8 @@ __device__ __forceinline__ pf::Moments<float> load_moments(const float* __restri
 }
 
 // The leaves' moments from their panels' integrals of h^k about the leaf's centre
-// (pf::panel_integrals): one thread per leaf and vector.
+// (pf::panel_integrals), of sources (doublet 0), doublets (1), or for the flow field doublets of s
+// less sources of sigma (2, k = 1): one thread per leaf and vector.
 extern "C" __global__ void pf_leaf_moments(const unsigned* __restrict__ leaves,
                                            const uint2* __restrict__ range,
                                            const float4* __restrict__ centre,
@@ -724,7 +725,7 @@ extern "C" __global__ void pf_leaf_moments(const unsigned* __restrict__ leaves,
                                            const float* __restrict__ area,
                                            const float* __restrict__ s, float* __restrict__ moments,
                                            unsigned count, unsigned n, unsigned nodes, unsigned k,
-                                           unsigned doublet) {
+                                           unsigned doublet, const float* __restrict__ sigma) {
     const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count * k) {
         return;
@@ -740,17 +741,23 @@ extern "C" __global__ void pf_leaf_moments(const unsigned* __restrict__ leaves,
     for (unsigned j = r.x; j < r.y; ++j) {
         const PanelRecord& p = panels[j];
         const float aj = area[j];
-        pf::Moments<float> layer = pf::panel_integrals(
+        const pf::Moments<float> b = pf::panel_integrals(
             make_v3(p.c[0] - cc.x, p.c[1] - cc.y, p.c[2] - cc.z), v3(p.o0), v3(p.o1), v3(p.o2), aj);
-        if (doublet != 0) {
-            const float inv = 1.0f / aj;
-            layer = pf::doublet_moments(make_v3(p.area[0] * inv, p.area[1] * inv, p.area[2] * inv),
-                                        layer);
-        }
         const float sj = s[c * n + j];
+        if (doublet == 0) {
 #pragma unroll
-        for (unsigned i = 0; i < pf::kExpansionTerms; ++i) {
-            acc.m[i] = fmaf(sj, layer.m[i], acc.m[i]);
+            for (unsigned i = 0; i < pf::kExpansionTerms; ++i) {
+                acc.m[i] = fmaf(sj, b.m[i], acc.m[i]);
+            }
+        } else {
+            const float inv = 1.0f / aj;
+            const pf::Moments<float> layer =
+                pf::doublet_moments(make_v3(p.area[0] * inv, p.area[1] * inv, p.area[2] * inv), b);
+            const float sg = doublet == 2 ? sigma[j] : 0.0f;
+#pragma unroll
+            for (unsigned i = 0; i < pf::kExpansionTerms; ++i) {
+                acc.m[i] = fmaf(sj, layer.m[i], fmaf(-sg, b.m[i], acc.m[i]));
+            }
         }
     }
     float* out = moments + (c * nodes + a) * pf::kExpansionTerms;
@@ -1110,8 +1117,7 @@ struct FieldArgs {
     const int* left;            // children; -1 for leaves
     const int* right;
     const uint2* range;         // per cluster: its panels
-    const float* doublet;       // moments (cluster, term) of the doublet layer
-    const float* source;        // and of the source layer
+    const float* moments;       // (cluster, term): the doublet layer's less the source layer's
     const float* area;          // per panel
     unsigned stride;            // sorted points, padded to a multiple of 32
     float theta;
@@ -1143,14 +1149,6 @@ __device__ __forceinline__ float warp_max(float v) {
     }
     return v;
 }
-
-// A cluster's moments, the doublet layer's less the source layer's, as expansion_gradient reads
-// them.
-struct FieldMoments {
-    const float* __restrict__ d;
-    const float* __restrict__ s;
-    __host__ __device__ float operator[](unsigned k) const { return d[k] - s[k]; }
-};
 
 // The exact velocity kernels of panel j at a field point.
 __device__ __noinline__ V3<float> near_velocity(const PanelRecord* __restrict__ panels, unsigned j,
@@ -1223,7 +1221,7 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             const V3<float> r = make_v3(tg.x - cr.x, tg.y - cr.y, tg.z - cr.z);
             const unsigned off = static_cast<unsigned>(a) * pf::kExpansionTerms;
             add(pf::expansion_gradient(r, rsqrtf(pf::dot(r, r)),
-                                       FieldMoments{fa.doublet + off, fa.source + off}));
+                                       fa.moments + off));
         } else if (__ldg(&fa.left[a]) < 0) {
             const uint2 rg = __ldg(&fa.range[a]);
             for (unsigned j = rg.x; j < rg.y; ++j) {

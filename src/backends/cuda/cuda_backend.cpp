@@ -356,7 +356,7 @@ struct TreeArgs {
 
 // The flow field's arguments, as kernels.cu declares them.
 struct FieldArgs {
-    CUdeviceptr points, order, part, centre, left, right, range, doublet, source, area;
+    CUdeviceptr points, order, part, centre, left, right, range, moments, area;
     std::uint32_t stride;
     float theta;
     CUdeviceptr strip_centre, strip_child, strip_range, strip_moments;
@@ -392,7 +392,7 @@ public:
           fix_col_(dev), fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev),
           near_offset_(dev), near_(dev), area_(dev), moments_(dev), leaves_(dev),
           leaf_range_(dev), left_(dev), right_(dev), level_(dev), range_(dev), field_points_(dev),
-          field_order_(dev), field_part_(dev), field_source_(dev), field_raw_(dev),
+          field_order_(dev), field_part_(dev), field_raw_(dev),
           field_box_(dev), field_key_(dev), field_key2_(dev), field_count_(dev), strip_upper_(dev),
           strip_lower_(dev), strip_centre_(dev), strip_lists_(dev), strip_child_(dev),
           strip_range_(dev), strip_table_offset_(dev), strip_table_(dev), strip_moments_(dev),
@@ -579,10 +579,8 @@ private:
         fa.left = left_.get();
         fa.right = right_.get();
         fa.range = range_.get();
-        compute_moments(t, sigma, 1, false, field_source_);
-        fa.source = field_source_.get();
-        compute_moments(t, mu, 1, true, moments_);
-        fa.doublet = moments_.get();
+        compute_moments(t, mu, 1, 2, moments_, sigma);
+        fa.moments = moments_.get();
         fa.area = area_.get();
         fa.stride = static_cast<std::uint32_t>(S);
         fa.theta = static_cast<float>(t.theta);
@@ -817,12 +815,14 @@ private:
     // The treecode's moments of the k strength vectors s (sorted, on the GPU): the leaves from
     // their panels, then the other nodes a level at a time from the deepest.
     void compute_moments(CUdeviceptr s, int k, bool doublet) {
-        compute_moments(*tree_, s, k, doublet, moments_);
+        compute_moments(*tree_, s, k, doublet ? 1 : 0, moments_);
     }
 
-    // The same for tree t, into the buffer `into`; tree_args_.moments then points to it.
-    void compute_moments(const TreeCode& t, CUdeviceptr s, int k, bool doublet,
-                         DeviceBuffer& into) {
+    // The same for tree t, into the buffer `into`, of sources (mode 0), doublets (1), or for the
+    // flow field doublets of s less sources of sigma (2, k = 1); tree_args_.moments then points
+    // to it.
+    void compute_moments(const TreeCode& t, CUdeviceptr s, int k, std::uint32_t mode,
+                         DeviceBuffer& into, CUdeviceptr sigma = 0) {
         auto blocks = [](std::size_t threads) {
             return static_cast<unsigned>((threads + kGroup - 1) / kGroup);
         };
@@ -832,9 +832,9 @@ private:
         CUdeviceptr panels = panels_.get(), area = area_.get(), mom = tree_args_.moments;
         auto count = static_cast<std::uint32_t>(t.leaves.size());
         auto n = static_cast<std::uint32_t>(d_.n), nodes = static_cast<std::uint32_t>(t.nodes);
-        auto kk = static_cast<std::uint32_t>(k), dbl = static_cast<std::uint32_t>(doublet);
-        void* leaf_args[] = {&leaves, &range, &centre, &panels, &area, &s, &mom, &count, &n,
-                             &nodes,  &kk,    &dbl};
+        auto kk = static_cast<std::uint32_t>(k);
+        void* leaf_args[] = {&leaves, &range, &centre, &panels, &area,  &s,
+                             &mom,    &count, &n,      &nodes,  &kk,    &mode, &sigma};
         dev_.check(dev_.api.cuLaunchKernel(dev_.leaf_moments, blocks(count * kk), 1, 1, kGroup, 1,
                                            1, 0, nullptr, leaf_args, nullptr),
                    "launch");
@@ -941,7 +941,7 @@ private:
     TreeArgs tree_args_{};
     DeviceBuffer centre_, far_offset_, far_, near_offset_, near_, area_, moments_;
     DeviceBuffer leaves_, leaf_range_, left_, right_, level_, range_;
-    DeviceBuffer field_points_, field_order_, field_part_, field_source_;
+    DeviceBuffer field_points_, field_order_, field_part_;
     DeviceBuffer field_raw_, field_box_, field_key_, field_key2_, field_count_;
     DeviceBuffer strip_upper_, strip_lower_;
     DeviceBuffer strip_centre_, strip_lists_, strip_child_, strip_range_, strip_table_offset_;
