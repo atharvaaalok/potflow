@@ -548,7 +548,9 @@ struct Batches {
     template <class F>
     void each_group(F&& f) const {
         if (first == nullptr) {
-            f(std::size_t{0}, all * W);
+            for (std::size_t b = 0; b < all * W; b += kTreeGroup) {
+                f(b, std::min(b + kTreeGroup, all * W));
+            }
             return;
         }
         for (const std::uint32_t* g = first; g != last; ++g) {
