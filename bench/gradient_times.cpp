@@ -2,7 +2,7 @@
 // repeat solve, and Solver::gradient of a lift-and-moment objective after it (the adjoint solve and
 // the shape pass); then the gradient after a design step, from Solver::moved with the mesh
 // stretched by 0.1% along x, whose adjoint solve starts from the first's. Best of 3.
-// Usage: gradient_times [cpu|reference] [max_panels] [tree_theta] (theta below 0: the default)
+// Usage: gradient_times [cpu|metal|cuda|reference] [max_panels] [tree_theta] (theta below 0: the default)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -21,7 +21,10 @@ using Clock = std::chrono::steady_clock;
 int main(int argc, char** argv) {
     SolverOptions o;
     const std::string which = argc > 1 ? argv[1] : "cpu";
-    o.backend = which == "reference" ? Backend::Reference : Backend::Cpu;
+    o.backend = which == "reference" ? Backend::Reference
+                : which == "metal"   ? Backend::Metal
+                : which == "cuda"    ? Backend::Cuda
+                                     : Backend::Cpu;
     const std::size_t max_panels = argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 400000;
     if (argc > 3 && std::atof(argv[3]) >= 0) {
         o.tree_theta = std::atof(argv[3]);
