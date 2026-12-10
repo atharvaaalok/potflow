@@ -354,3 +354,128 @@ TEST_CASE("treecode expansion: moment shifts and doublet layers") {
         CHECK(d.m[i] == doctest::Approx(want).epsilon(1e-12));
     }
 }
+
+namespace {
+
+// A run of trailing-edge segments shedding strips along e, of strengths mu, at a scale: the
+// cluster's moments about its centre in the frame (u1, u2, e), and its expansion's potential,
+// gradient and derivative along q at x, as T.
+struct StripCluster {
+    V3<double> e, u1, u2, c;
+    std::vector<V3<double>> pts;
+    std::vector<double> mu = {0.7, 1.2, 0.9, 1.4, 0.6, 1.1, 1.3, 0.8};
+    double radius = 0;
+    pf::Moments<double> m{};
+
+    explicit StripCluster(double scale) {
+        e = pf::make_v3(1.0, 0.1, 0.05);
+        e = e * (1 / std::sqrt(pf::dot(e, e)));
+        u1 = pf::cross(pf::make_v3(0.0, 0.0, 1.0), e);
+        u1 = u1 * (1 / std::sqrt(pf::dot(u1, u1)));
+        u2 = pf::cross(e, u1);
+        c = pf::make_v3(0.0, 0.0, 0.0);
+        for (int i = 0; i <= 8; ++i) {
+            const double t = -0.1 + 0.025 * i;
+            pts.push_back(pf::make_v3(0.02 * std::sin(3 * t), t, 0.01 * t * t) * scale);
+        }
+        for (int j = 0; j < 8; ++j) {
+            c = c + (pts[j] + pts[j + 1]) * (0.5 / 8);
+        }
+        for (const V3<double>& p : pts) {
+            radius = std::max(radius, std::sqrt(pf::dot(p - c, p - c)));
+        }
+        for (int j = 0; j < 8; ++j) {
+            const pf::Moments<double> sm =
+                pf::strip_moments(rot(pts[j] - c), rot(pts[j + 1] - pts[j]));
+            for (int i = 0; i < pf::kExpansionTerms; ++i) {
+                m.m[i] += mu[j] * sm.m[i];
+            }
+        }
+    }
+    [[nodiscard]] V3<double> rot(V3<double> v) const {
+        return pf::make_v3(pf::dot(u1, v), pf::dot(u2, v), pf::dot(e, v));
+    }
+    [[nodiscard]] double ray_distance(V3<double> x) const {
+        const V3<double> d = x - c;
+        const double u = pf::dot(d, e);
+        const V3<double> w = u > 0 ? d - e * u : d;
+        return std::sqrt(pf::dot(w, w));
+    }
+    [[nodiscard]] double exact(V3<double> x) const {
+        double s = 0;
+        for (int j = 0; j < 8; ++j) {
+            s += mu[j] * pf::solid_angle_strip(x, pts[j], pts[j + 1], e);
+        }
+        return s;
+    }
+    [[nodiscard]] V3<double> exact_grad(V3<double> x) const {
+        V3<double> s = pf::make_v3(0.0, 0.0, 0.0);
+        for (int j = 0; j < 8; ++j) {
+            s = s + pf::solid_angle_strip_grad(x, pts[j], pts[j + 1], e) * mu[j];
+        }
+        return s;
+    }
+    template <class T>
+    [[nodiscard]] std::array<double, 5> expansion(V3<double> x, V3<double> q) const {
+        const V3<double> rd = rot(x - c);
+        const V3<T> r = pf::make_v3(T(rd.x), T(rd.y), T(rd.z));
+        const T inv_r = T(1) / std::sqrt(pf::dot(r, r));
+        T mt[pf::kExpansionTerms];
+        for (int i = 0; i < pf::kExpansionTerms; ++i) {
+            mt[i] = T(m.m[i]);
+        }
+        const pf::Taylor<T> b = pf::strip_taylor(r, inv_r);
+        const V3<double> qd = rot(q);
+        const pf::Taylor<T> bq =
+            pf::strip_taylor_derivative(r, inv_r, pf::make_v3(T(qd.x), T(qd.y), T(qd.z)));
+        double phi = 0, dq = 0;
+        for (int i = 0; i < pf::kExpansionTerms; ++i) {
+            phi += double(b.a[i]) * double(mt[i]);
+            dq += double(bq.a[i]) * double(mt[i]);
+        }
+        const V3<T> g = pf::strip_expansion_gradient(r, inv_r, mt);
+        const V3<double> gw = u1 * double(g.x) + u2 * double(g.y) + e * double(g.z);
+        return {phi, gw.x, gw.y, gw.z, dq};
+    }
+};
+
+}  // namespace
+
+TEST_CASE("treecode expansion: clusters of wake strips against the exact strips") {
+    // The error falls as (radius / distance from the ray c + s e)^p, as a doublet layer's does,
+    // upstream, beside and far downstream, where the strips look two-dimensional.
+    const StripCluster sc(1.0);
+    const V3<double> q = pf::make_v3(0.3, -0.5, 0.8);
+    V3<double> side = pf::cross(sc.e, pf::make_v3(0.0, 0.3, 1.0));
+    side = side * (1 / std::sqrt(pf::dot(side, side)));
+    for (const double ratio : {0.1, 0.25}) {
+        const double d = sc.radius / ratio;
+        for (const V3<double> x : {sc.c - sc.e * d, sc.c + side * d, sc.c + sc.e * 3.0 + side * d,
+                                   sc.c + sc.e * 300.0 + side * d}) {
+            CHECK(sc.ray_distance(x) == doctest::Approx(d).epsilon(0.02));
+            const double phi = sc.exact(x);
+            const V3<double> g = sc.exact_grad(x);
+            const double gn = std::sqrt(pf::dot(g, g));
+            const std::array<double, 5> a = sc.expansion<double>(x, q);
+            const double tol = 3 * std::pow(ratio, detail::kTreeOrder);
+            CHECK(std::abs(a[0] - phi) < tol * std::abs(phi));
+            const V3<double> ga = pf::make_v3(a[1], a[2], a[3]);
+            CHECK(std::sqrt(pf::dot(ga - g, ga - g)) < 2 * tol * gn);
+            CHECK(std::abs(a[4] - pf::dot(q, g)) < 2 * tol * gn);
+        }
+    }
+    // Float agrees with double at any scale: nothing overflows, upstream or just beside the sheet.
+    for (const double scale : {1e-4, 1.0, 1e4}) {
+        const StripCluster s(scale);
+        for (const V3<double> x : {s.c - s.e * (4 * s.radius), s.c + s.e * (50 * s.radius) +
+                                                                  side * (4 * s.radius)}) {
+            const std::array<double, 5> a = s.expansion<double>(x, q);
+            const std::array<double, 5> f = s.expansion<float>(x, q);
+            const double gn = std::sqrt(a[1] * a[1] + a[2] * a[2] + a[3] * a[3]);
+            CHECK(std::abs(f[0] - a[0]) < 1e-5 * std::abs(a[0]));
+            for (int i = 1; i < 5; ++i) {
+                CHECK(std::abs(f[i] - a[i]) < 1e-5 * gn);
+            }
+        }
+    }
+}

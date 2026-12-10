@@ -69,6 +69,106 @@ def recurrence(p, arr, indent="    "):
     return out
 
 
+def monomial_lines(p):
+    """Lines setting b.m[i] = h^k for the terms of order <= p, each from one of lower order."""
+    ks = terms(p)
+    index = {k: i for i, k in enumerate(ks)}
+    out = ["    b.m[0] = T(1.0f);"]
+    for i, k in enumerate(ks[1:], 1):
+        ax = next(a for a in range(3) if k[a] > 0)
+        k1 = list(k)
+        k1[ax] -= 1
+        out.append(f"    b.m[{i}] = b.m[{index[tuple(k1)]}] * h.{'xyz'[ax]};")
+    return out
+
+
+def strip_coefficients(p, arr):
+    """Lines computing arr[i] = b_k, the Taylor coefficients in h of G(r - h) = -ln(R - z) for the
+    terms of order <= p, in the frame where the strips stream along z (a local array a of the 1/R
+    coefficients to order p - 1 is declared). inv_r = 1/|r| and r in scope.
+
+    A strip of unit doublet strength sheds a line of doublets from each point of its edge, and
+    int_0^inf ds / |r - s z| = -ln(R - z) + const: G, the semi-infinite line source. Its z
+    derivative is 1/R, so b_k = -a_(k - e_z) / k_z for k_z >= 1, a the coefficients of 1/R. The
+    others (k_z = 0) follow from G as a function of s = x^2 + y^2 at fixed z: with
+    delta = -2 x h_x - 2 y h_y + h_x^2 + h_y^2, G(s + delta) = sum_j g_j delta^j. In the scaled
+    variable v = delta / x0, x0 = R^2 u and u = 1 - z/R (formed as s / (R (R + z)) downstream,
+    without cancellation), the series of x0 / (R (R - z)) = -2 x0 dG/ds is that of 1 / xh with
+    xh = 1 + (1 + u)/2 v - sum_(j >= 2) c_j u^(j - 1) (z/R) v^j, c_j = binom(1/2, j); so every term
+    is of the size of the result: none overflows float where it does not.
+    """
+    ks = terms(p)
+    index = {k: i for i, k in enumerate(ks)}
+    out = [f"    T a[{len(terms(p - 1))}];", "    const T i2 = inv_r * inv_r;"]
+    out.extend(constants(p))
+    out.append("    a[0] = inv_r;")
+    out.extend(recurrence(p - 1, "a"))
+    sub = {k: i for i, k in enumerate(terms(p - 1))}
+    out.append("    const T s = r.x * r.x + r.y * r.y;")
+    out.append("    const T zeta = r.z * inv_r;")
+    out.append("    const T u = pf_select(r.z > T(0.0f), s * inv_r * pf_div(T(1.0f), "
+               "(s + r.z * r.z) * inv_r + r.z),")
+    out.append("                          T(1.0f) - zeta);")
+    out.append("    const T Z = pf_div(i2, u);")
+    out.append("    const T X = T(-2.0f) * r.x * Z, Y = T(-2.0f) * r.y * Z;")
+    from math import comb, factorial
+    c = [1.0]
+    for j in range(1, p):
+        c.append(c[-1] * (0.5 - (j - 1)) / j)
+    # xh_1 .. xh_(p-1); yh_0 = 1, yh_1 .. yh_(p-1); g_j = -yh_(j-1) / (2 j)
+    out.append("    const T x1 = T(0.5f) * (T(1.0f) + u);")
+    tp = "u"
+    for j in range(2, p):
+        out.append(f"    const T x{j} = T({literal(-c[j])}) * {tp} * zeta;")
+        tp = f"{tp} * u"
+    for j in range(1, p):
+        terms_y = [f"x{i} * y{j - i}" if j - i > 0 else f"x{i}" for i in range(1, j + 1)]
+        out.append(f"    const T y{j} = T(0.0f) - ({' + '.join(terms_y)});")
+    out.append("    const T g1 = T(-0.5f);")
+    for j in range(2, p + 1):
+        out.append(f"    const T g{j} = T({literal(-1 / (2 * j))}) * y{j - 1};")
+    for v, top in (("X", p), ("Y", p), ("Z", p // 2)):  # Z^(C + D), 2 (C + D) <= p
+        for e in range(2, top + 1):
+            out.append(f"    const T {v}{e} = {v}{e - 1 if e > 2 else ''} * {v};")
+    for i, k in enumerate(ks):
+        if k[2] >= 1:
+            k1 = (k[0], k[1], k[2] - 1)
+            coef = "" if k[2] == 1 else f"T({literal(1 / k[2])}) * "
+            out.append(f"    {arr}[{i}] = T(0.0f) - {coef}a[{sub[k1]}];")
+            continue
+        if sum(k) == 0:
+            out.append(f"    {arr}[{i}] = T(0.0f);")
+            continue
+        parts = []
+        for A in range(k[0] + 1):
+            for B in range(k[1] + 1):
+                if (k[0] - A) % 2 or (k[1] - B) % 2:
+                    continue
+                C, D = (k[0] - A) // 2, (k[1] - B) // 2
+                j = A + B + C + D
+                mult = factorial(j) // (factorial(A) * factorial(B) * factorial(C) * factorial(D))
+                f = [f"g{j}"]
+                for v, e in (("X", A), ("Y", B), ("Z", C + D)):
+                    if e:
+                        f.append(v if e == 1 else f"{v}{e}")
+                if mult != 1:
+                    f.insert(0, f"T({mult}.0f)")
+                parts.append(" * ".join(f))
+        line = f"    {arr}[{i}] = {' + '.join(parts)};"
+        if len(line) > 100:
+            lines = [f"    {arr}[{i}] = {parts[0]}"]
+            for piece in parts[1:]:
+                if len(lines[-1]) + len(piece) + 3 > 99:
+                    lines.append(f"        + {piece}")
+                else:
+                    lines[-1] += f" + {piece}"
+            lines[-1] += ";"
+            out.extend(lines)
+        else:
+            out.append(line)
+    return out
+
+
 def main():
     p = int(sys.argv[1]) if len(sys.argv) > 1 else 4
     ks = terms(p)
@@ -219,6 +319,83 @@ PF_FN Moments<T> shift_moments(V3<T> d, Moments<T> m) {""")
         else:
             out.append(line)
     out.append("""    return r;
+}
+
+// The monomials h^k of every term.
+template <class T>
+PF_FN Moments<T> monomials(V3<T> h) {
+    Moments<T> b;""" + "\n" + "\n".join(monomial_lines(p)) + """
+    return b;
+}
+
+// The moments about a centre of a wake strip of unit strength in the frame where it streams along
+// z: its edge from h0 (relative to the centre) to h0 + l is a doublet layer of normal l x z, whose
+// integrals along the edge Gauss-Legendre's 3 points take exactly (to degree 5).
+template <class T>
+PF_FN Moments<T> strip_moments(V3<T> h0, V3<T> l) {
+    const T g = T(0.112701665f), wc = T(0.444444444f), we = T(0.277777778f);
+    const Moments<T> m0 = monomials(h0 + l * g), m1 = monomials(h0 + l * T(0.5f)),
+                     m2 = monomials(h0 + l * (T(1.0f) - g));
+    Moments<T> b;
+    for (int i = 0; i < kExpansionTerms; ++i) {
+        b.m[i] = we * (m0.m[i] + m2.m[i]) + wc * m1.m[i];
+    }
+    return doublet_moments(make_v3(l.y, T(0.0f) - l.x, T(0.0f)), b);
+}
+
+// ---- Wake strips: clusters of semi-infinite doublet strips streaming along one direction, in the
+// frame where it is z. A strip's moments are a doublet layer's along its edge, l x z for normal,
+// and the cluster's potential at x = c + r is sum_k b_k(r) m_k, b_k the coefficients of
+// G(r - h) = -ln(R - z) (strip_coefficients in tools/gen_expansion.py). The series converges with
+// the cluster's radius over x's distance from the ray c + s z, s >= 0, and a doublet layer's
+// error, relative to its potential, as the p-th power of that.
+
+// The coefficients at r, given 1/|r|.
+template <class T>
+PF_FN Taylor<T> strip_taylor(V3<T> r, T inv_r) {""")
+    out.append(f"    T b[{len(ks)}];")
+    out.extend(strip_coefficients(p, "b"))
+    out.append("    Taylor<T> t;")
+    for i in range(len(ks)):
+        out.append(f"    t.a[{i}] = b[{i}];")
+    out.append("""    return t;
+}
+
+// The coefficients of the directional derivative q . grad_x, as taylor_derivative's.
+template <class T>
+PF_FN Taylor<T> strip_taylor_derivative(V3<T> r, T inv_r, V3<T> q) {""")
+    out.append(f"    T b[{len(k1s)}];")
+    out.extend(strip_coefficients(p + 1, "b"))
+    out.append("    Taylor<T> t;")
+    for i, k in enumerate(ks):
+        parts = []
+        for ax in range(3):
+            k1 = list(k)
+            k1[ax] += 1
+            coef = f"T({k[ax] + 1}.0f) * " if k[ax] > 0 else ""
+            parts.append(f"{coef}q.{axes[ax]} * b[{index1[tuple(k1)]}]")
+        out.append(f"    t.a[{i}] = T(0.0f) - ({' + '.join(parts)});")
+    out.append("""    return t;
+}
+
+// The gradient of a strip cluster's potential, as expansion_gradient's.
+template <class T, class M>
+PF_FN V3<T> strip_expansion_gradient(V3<T> r, T inv_r, M m) {""")
+    out.append(f"    T b[{len(k1s)}];")
+    out.extend(strip_coefficients(p + 1, "b"))
+    out.append("    T gx = T(0.0f), gy = T(0.0f), gz = T(0.0f);")
+    for i, k in enumerate(ks):
+        if sum(k) == 0:
+            continue  # a doublet layer has no monopole moment
+        out.append("    {")
+        out.append(f"        const T mk = T(m[{i}]);")
+        for ax in range(3):
+            k1 = list(k)
+            k1[ax] += 1
+            factor = f"(T({k[ax] + 1}.0f) * mk)" if k[ax] > 0 else "mk"
+            out.append(f"        g{axes[ax]} = g{axes[ax]} + b[{index1[tuple(k1)]}] * {factor};")
+        out.append("    }")
+    out.append("""    return make_v3(T(0.0f) - gx, T(0.0f) - gy, T(0.0f) - gz);
 }
 
 }  // namespace pf
