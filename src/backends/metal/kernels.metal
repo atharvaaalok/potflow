@@ -38,7 +38,8 @@ struct Params {
     uint nodes;    // treecode clusters
     uint first;    // the dispatch's first target (operators)
     uint out;      // its outputs' offset in buffer 7, splits x K x stride (operators)
-    uint stride;   // its targets (operators)
+    uint stride;   // its targets (operators); field points' arrays (velocity)
+    float theta;   // the treecode's opening angle (velocity)
 };
 
 constant uint K [[function_constant(0)]];  // right-hand sides per pass
@@ -732,4 +733,120 @@ kernel void pf_velocity(device const PanelRecord* panels [[buffer(0)]],
     g[3 * i] = acc[0];
     g[3 * i + 1] = acc[1];
     g[3 * i + 2] = acc[2];
+}
+
+// The velocity at field points by the treecode: one thread per point, the points sorted in Morton
+// order so that the 32 of a SIMD-group lie close together. The SIMD-group walks the tree itself,
+// with no interaction lists, and takes the same path in every lane: a cluster acts through the
+// gradient of its expansion (moments: the doublet layer's less the source layer's) when it is far
+// from the ball about the group's points, or from each of the balls about its parts' (as
+// group_lists decides); a leaf that is not, panel by panel with the operators' SIMD-group vote;
+// and every wake strip directly. Results go to the points' own order.
+inline V3<float> panel_velocity(device const PanelRecord& p, float a, float mu, float sigma,
+                                float3 th, float3 tl) {
+    const V3<float> area = v3(p.area);
+    const V3<float> c = v3(p.c);
+    const V3<float> t = v3(th);
+    const V3<float> r = t - c;
+    V3<float> gr = pf::solid_angle_grad_far(t, c, area) * mu - pf::source_grad_far(t, c, a) * sigma;
+    const bool near = pf::dot(r, r) <= p.far2;
+    if (metal::simd_any(near)) {
+        if (near) {
+            const Corners cn = corners(p, offset(th, tl, p));
+            const pf::SourceDoublet<float> k =
+                pf::source_doublet_d(cn.d0, cn.d1, cn.d2, area * (1.0f / a), area);
+            gr = pf::solid_angle_grad_d(cn.d0, cn.d1, cn.d2) * mu - k.source_grad * sigma;
+        }
+    }
+    return gr;
+}
+
+// Adds part into the float-float sums every kTile terms.
+inline void add_part(thread float2* acc, thread V3<float>& part, thread uint& count, bool now) {
+    if (now || ++count == kTile) {
+        acc[0] = add_ff(acc[0], part.x);
+        acc[1] = add_ff(acc[1], part.y);
+        acc[2] = add_ff(acc[2], part.z);
+        part = make_v3(0.0f, 0.0f, 0.0f);
+        count = 0;
+    }
+}
+
+kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
+                             device const float* points [[buffer(1)]],
+                             device const float* mu [[buffer(2)]],
+                             device const float* sigma [[buffer(3)]],
+                             device const float* sw [[buffer(4)]],
+                             device const StripRecord* strips [[buffer(5)]],
+                             device const float* area [[buffer(6)]],
+                             device float2* g [[buffer(7)]], constant Params& prm [[buffer(8)]],
+                             device const float4* centre [[buffer(9)]],
+                             device const int* left [[buffer(10)]],
+                             device const int* right [[buffer(11)]],
+                             device const uint2* range [[buffer(12)]],
+                             device const uint* order [[buffer(13)]],
+                             device const float* moments [[buffer(14)]],
+                             device const uchar* parts_of [[buffer(18)]],
+                             uint i [[thread_position_in_grid]]) {
+    const uint S = prm.stride;  // a multiple of kTreeGroup: whole SIMD-groups take part
+    if (i >= S) {
+        return;
+    }
+    const float3 th = float3(points[i], points[S + i], points[2 * S + i]);
+    const float3 tl = float3(points[3 * S + i], points[4 * S + i], points[5 * S + i]);
+    // The balls about the SIMD-group's points, b, and about the part of them this lane's is in, p.
+    float4 b, p;
+    const uint mine = parts_of[i], parts = metal::simd_max(mine) + 1;
+    for (uint q = 0; q <= parts; ++q) {
+        const bool in = q == parts || q == mine;
+        const float3 lo = metal::simd_min(in ? th : float3(INFINITY));
+        const float3 hi = metal::simd_max(in ? th : float3(-INFINITY));
+        const float3 c = 0.5f * (lo + hi);
+        const float r = metal::sqrt(metal::simd_max(in ? metal::distance_squared(th, c) : 0.0f));
+        if (q == parts) {
+            b = float4(c, r);
+        } else if (q == mine) {
+            p = float4(c, r);
+        }
+    }
+    float2 acc[3] = {float2(0.0f), float2(0.0f), float2(0.0f)};
+    V3<float> part = make_v3(0.0f, 0.0f, 0.0f);
+    uint count = 0;
+    int stack[64];
+    int top = 0;
+    stack[top++] = 0;
+    while (top > 0) {
+        const int a = stack[--top];
+        const float4 cr = centre[a];
+        const float3 r = th - cr.xyz;
+        const float r2 = metal::dot(r, r);
+        if (cr.w <= prm.theta * (metal::distance(cr.xyz, b.xyz) - b.w) ||
+            metal::simd_all(cr.w <= prm.theta * (metal::distance(cr.xyz, p.xyz) - p.w))) {
+            part = part + pf::expansion_gradient(v3(r), metal::precise::rsqrt(r2),
+                                                 moments + uint(a) * pf::kExpansionTerms);
+            add_part(acc, part, count, false);
+        } else if (left[a] < 0) {
+            const uint2 rg = range[a];
+            for (uint j = rg.x; j < rg.y; ++j) {
+                part = part + panel_velocity(panels[j], area[j], mu[j], sigma[j], th, tl);
+                add_part(acc, part, count, false);
+            }
+        } else {
+            stack[top++] = right[a];
+            stack[top++] = left[a];
+        }
+    }
+    add_part(acc, part, count, true);
+    const V3<float> e = v3(prm.dir);
+    for (uint w = 0; w < prm.strips; ++w) {
+        const V3<float> da = v3((f3(strips[w].a) - th) + (f3(strips[w].a_lo) - tl));
+        part = part + pf::solid_angle_strip_grad_r(da, v3(f3(strips[w].l)), e) * sw[w];
+    }
+    add_part(acc, part, count, true);
+    if (i < prm.m) {
+        const uint o = order[i];
+        g[3 * o] = acc[0];
+        g[3 * o + 1] = acc[1];
+        g[3 * o + 2] = acc[2];
+    }
 }

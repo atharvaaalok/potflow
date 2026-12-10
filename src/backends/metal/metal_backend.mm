@@ -11,6 +11,7 @@
 #include "backends/panel_data.hpp"
 #include "backends/treecode.hpp"
 #include "core/backend.hpp"
+#include "core/parallel.hpp"
 
 namespace potflow::detail {
 namespace {
@@ -36,6 +37,7 @@ struct Params {
     std::uint32_t n, npad, strips, m;
     float dir[3];
     std::uint32_t nodes, first, out, stride;
+    float theta;
 };
 
 // The device and compiled pipelines, made once per process: compiling takes a few hundred ms.
@@ -54,7 +56,7 @@ struct Device {
     id<MTLLibrary> lib = nil;
     Pipelines plain;
     id<MTLComputePipelineState> leaf_moments = nil, shift_moments = nil;
-    id<MTLComputePipelineState> velocity = nil;
+    id<MTLComputePipelineState> velocity = nil, velocity_tree = nil;
     std::string error;
 
     Device() {
@@ -85,6 +87,7 @@ struct Device {
             }
             plain = pipelines(false);
             velocity = pipeline(@"pf_velocity", 1);
+            velocity_tree = pipeline(@"pf_velocity_tree", 1);
             leaf_moments = pipeline(@"pf_leaf_moments", 1);
             shift_moments = pipeline(@"pf_shift_moments", 1);
         }
@@ -178,6 +181,12 @@ public:
             right_ = buffer(t.right.data(), t.right.size() * sizeof(std::int32_t));
             level_ = buffer(t.level.data(), t.level.size() * sizeof(std::uint32_t));
             params_.nodes = static_cast<std::uint32_t>(t.nodes);
+            std::vector<std::uint32_t> range(2 * t.nodes);
+            for (std::size_t a = 0; a < t.nodes; ++a) {
+                range[2 * a] = d_.tree[a].begin;
+                range[2 * a + 1] = d_.tree[a].end;
+            }
+            range_ = buffer(range.data(), range.size() * sizeof(std::uint32_t));
             tree_splits_ = kTreeSplits;
         }
         // Small problems split each target's panel sum over several thread groups, so that the
@@ -284,27 +293,77 @@ public:
         if (m == 0) {
             return;
         }
-        float* p = floats(points_, 6 * m);
-        for (std::size_t i = 0; i < m; ++i) {
-            split(points[i], &p[6 * i], &p[6 * i + 3]);
-        }
         float* s = floats(s_, d_.n);
         gather_sorted(d_, mu, 1, s);
         strip_strengths(d_, s, 1, floats(sw_, d_.strips.size() + 1));
         gather_sorted(d_, sigma, 1, floats(sigma_, d_.n));
         ensure(out_, 3 * m * 2 * sizeof(float));
         params_.m = static_cast<std::uint32_t>(m);
-        run(dev_.velocity, nullptr, static_cast<int>(m), 1,
-            {panels_, points_, s_, sigma_, sw_, strips_, nil, out_});
+        if (tree_) {
+            velocity_tree(points, m);
+        } else {
+            float* p = floats(points_, 6 * m);
+            for (std::size_t i = 0; i < m; ++i) {
+                split(points[i], &p[6 * i], &p[6 * i + 3]);
+            }
+            run(dev_.velocity, nullptr, static_cast<int>(m), 1,
+                {panels_, points_, s_, sigma_, sw_, strips_, nil, out_});
+        }
         const auto* o = static_cast<const float*>(out_.contents);
-        for (std::size_t i = 0; i < m; ++i) {
+        parallel_for(m, [&](std::size_t i) {
             const float* q = o + 6 * i;
             grad[i] = {double(q[0]) + double(q[1]), double(q[2]) + double(q[3]),
                        double(q[4]) + double(q[5])};
-        }
+        });
     }
 
 private:
+    // The velocity at m field points by the treecode (pf_velocity_tree), for mu and sigma in s_ and
+    // sigma_, into out_ in the points' order: the points sorted in Morton order, as six arrays.
+    void velocity_tree(const Vec3d* points, std::size_t m) {
+        const TreeCode& t = *tree_;
+        const FieldPoints fp = sort_points(points, m);
+        const std::size_t size = t.nodes * kTreeTerms;
+        std::vector<float> ms(size);
+        float* mo = floats(field_moments_, size);
+        tree_moments(d_, t, static_cast<const float*>(s_.contents), 1, true, mo, work_);
+        tree_moments(d_, t, static_cast<const float*>(sigma_.contents), 1, false, ms.data(), work_);
+        float* p = floats(points_, 6 * fp.mpad);
+        ensure(field_order_, fp.m * sizeof(std::uint32_t));
+        auto* order = static_cast<std::uint32_t*>(field_order_.contents);
+        const std::vector<float>* src[6] = {&fp.x, &fp.y, &fp.z, &fp.lx, &fp.ly, &fp.lz};
+        parallel_for(8, [&](std::size_t c) {
+            if (c < 6) {
+                std::memcpy(p + c * fp.mpad, src[c]->data(), fp.mpad * sizeof(float));
+            } else if (c == 6) {
+                std::memcpy(order, fp.order.data(), fp.m * sizeof(std::uint32_t));
+            } else {
+                for (std::size_t i = 0; i < size; ++i) {
+                    mo[i] -= ms[i];
+                }
+            }
+        });
+        // Each point's part of its group: how many of the group's cuts come at or before it.
+        ensure(field_part_, fp.mpad);
+        auto* part = static_cast<std::uint8_t*>(field_part_.contents);
+        parallel_for(fp.mpad / kTreeGroup, [&](std::size_t g) {
+            const std::size_t b = g * kTreeGroup;
+            auto cut = std::lower_bound(fp.cuts.begin(), fp.cuts.end(), b);
+            std::uint8_t q = 0;
+            for (std::size_t s = b; s < b + kTreeGroup; ++s) {
+                for (; cut != fp.cuts.end() && *cut == s; ++cut) {
+                    ++q;
+                }
+                part[s] = q;
+            }
+        });
+        params_.stride = static_cast<std::uint32_t>(fp.mpad);
+        params_.theta = static_cast<float>(t.theta);
+        run(dev_.velocity_tree, nullptr, static_cast<int>(fp.mpad), 1,
+            {panels_, points_, s_, sigma_, sw_, strips_, area_, out_, nil, centre_, left_, right_,
+             range_, field_order_, field_moments_, nil, nil, nil, field_part_});
+    }
+
     id<MTLBuffer> buffer(const void* data, std::size_t bytes) {
         id<MTLBuffer> b = [dev_.device newBufferWithLength:std::max<std::size_t>(bytes, 16)
                                                    options:MTLResourceStorageModeShared];
@@ -510,6 +569,8 @@ private:
     id<MTLBuffer> area_ = nil, moments_ = nil;
     id<MTLBuffer> basis_ = nil, leaves_ = nil, leaf_range_ = nil, left_ = nil, right_ = nil;
     id<MTLBuffer> level_ = nil;
+    id<MTLBuffer> range_ = nil, field_order_ = nil, field_moments_ = nil, field_part_ = nil;
+    std::vector<double> work_;  // tree_moments' scratch
 };
 
 } // namespace
