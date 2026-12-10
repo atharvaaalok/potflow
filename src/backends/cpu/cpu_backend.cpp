@@ -216,9 +216,7 @@ public:
     // The shape derivatives, as the kernels evaluate each term (cpu_shape.cpp), and the terms the
     // kernels leave out here: each target's own panel, the target moving with it, and a thin
     // sheet's Neumann scale q (row_scale) moving with its panel. The wake direction's follows from
-    // the others: the operators and the flow field turn with the geometry (the treecode's frozen
-    // centres aside, at its accuracy), so the derivatives of a rotation sum to the turn of the
-    // weighted velocities, sum_x x x g_x + e x g_e = sum_p v_p x w_p.
+    // the strips' terms' (below).
     void shape(const AdjointSeeds& seeds, ShapeGradient& out) override {
         using D9 = pf::Dual<double, 9>;
         const cpu::ShapeKernels& sk = k_.shape();
