@@ -14,7 +14,7 @@ using D6 = pf::Dual<float, 6>;
 using D9 = pf::Dual<float, 9>;
 
 template <class T>
-inline V3<T> constant3(V3<float> x) {
+inline V3<T> fixed3(V3<float> x) {
     return make_v3(T::fixed(x.x), T::fixed(x.y), T::fixed(x.z));
 }
 // x as variables first, first + 1, first + 2.
@@ -28,12 +28,6 @@ inline float3 derivative3(T x, int first) {
     return float3(x.d[first], x.d[first + 1], x.d[first + 2]);
 }
 inline float3 to3(V3<float> v) { return float3(v.x, v.y, v.z); }
-
-template <class T>
-inline V3<T> to_frame(Frame f, V3<T> r) {
-    return make_v3(pf::dot(constant3<T>(v3(f.u1)), r), pf::dot(constant3<T>(v3(f.u2)), r),
-                   pf::dot(constant3<T>(v3(f.e)), r));
-}
 
 // A Neumann row's kernels from a panel whose vertices are at o0, o1, o2 from its reference point,
 // the target at dd from it: the derivatives along q of the doublet's and (source) the source's,
@@ -97,6 +91,21 @@ inline void counted(thread Sums9& s) {
     }
 }
 
+// A Neumann row's term from a source is q . G(t), G the gradient of the source's potential: so
+// d/dq is G, and d/dt is H q (H = grad G, symmetric), G's derivative along q, which a dual number
+// with q its one tangent gives with G (D1 below, where the D6 of t and q would cost several times
+// more).
+using D1 = pf::Dual<float, 1>;
+
+// x moving along v.
+inline V3<D1> along(float3 x, float3 v) {
+    V3<D1> r = fixed3<D1>(v3(x));
+    r.x.d[0] = v.x, r.y.d[0] = v.y, r.z.d[0] = v.z;
+    return r;
+}
+inline float3 value3(V3<D1> g) { return float3(g.x.v, g.y.v, g.z.v); }
+inline float3 tangent3(V3<D1> g) { return float3(g.x.d[0], g.y.d[0], g.z.d[0]); }
+
 // Panel j's term at target i (its area aj as the operators take it).
 inline void target_panel(thread Sums9& s, Target t, uint i, uint j, device const PanelRecord& p,
                          float aj, float mu, float sigma, float lam) {
@@ -107,19 +116,35 @@ inline void target_panel(thread Sums9& s, Target t, uint i, uint j, device const
     const float3 r = t.t - f3(p.c);
     const float r2 = metal::dot(r, r);
     const bool near = r2 <= p.far2 * t.far_scale;
+    const float3 a = f3(p.area);
     if (kSheets && t.neumann) {
-        const V3<float> dd = v3(offset(t.t, t.tl, p));
-        const PairT<D6> k = neumann_pair(
-            variable3<D6>(dd, 0), variable3<D6>(v3(t.q), 3), constant3<D6>(v3(f3(p.o0))),
-            constant3<D6>(v3(f3(p.o1))), constant3<D6>(v3(f3(p.o2))), near, sigma != 0.0f);
-        const D6 f = k.source * D6(sigma) - k.doublet * D6(mu);
-        s.st += derivative3(f, 0) * lam;
-        s.sq += derivative3(f, 3) * lam;
+        const V3<D1> rv = along(r, t.q);
+        const D1 inv = pf::pf_rsqrt(pf::dot(rv, rv));
+        const D1 inv3 = inv * inv * inv;
+        const V3<D1> av = fixed3<D1>(v3(a));
+        V3<D1> gd = av * inv3 - rv * (D1(3.0f) * pf::dot(av, rv) * inv3 * inv * inv);
+        V3<D1> gs = rv * (D1(-aj) * inv3);
+        if (metal::simd_any(near)) {
+            if (near) {
+                // The vertices relative to the target, which moves along q.
+                const float3 dd = offset(t.t, t.tl, p);
+                const V3<D1> d0 = along(f3(p.o0) - dd, -t.q), d1 = along(f3(p.o1) - dd, -t.q),
+                             d2 = along(f3(p.o2) - dd, -t.q);
+                gd = pf::solid_angle_grad_d(d0, d1, d2);
+                if (sigma != 0.0f) {
+                    gs = pf::source_doublet_d(d0, d1, d2, fixed3<D1>(v3(a) * (1.0f / aj)),
+                                              fixed3<D1>(v3(a)))
+                             .source_grad;
+                }
+            }
+        }
+        const V3<D1> g = gs * D1(sigma) - gd * D1(mu);
+        s.st += tangent3(g) * lam;
+        s.sq += value3(g) * lam;
         return;
     }
     const float inv = metal::fast::rsqrt(r2);
     const float inv3 = inv * inv * inv;
-    const float3 a = f3(p.area);
     float3 gd = a * inv3 - r * (3.0f * metal::dot(a, r) * inv3 * inv * inv);
     float3 gs = r * (-aj * inv3);
     if (metal::simd_any(near)) {
@@ -140,15 +165,10 @@ inline void target_cluster(thread float3& st, thread float3& sq, Target t, float
                            device const float* m, float lam) {
     const float3 r = t.t - c.xyz;
     if (kSheets && t.neumann) {
-        const V3<D6> rv = variable3<D6>(v3(r), 0);
-        const pf::Taylor<D6> ak =
-            pf::taylor_derivative(rv, pf::pf_rsqrt(pf::dot(rv, rv)), variable3<D6>(v3(t.q), 3));
-        D6 f = ak.a[0] * D6(m[0]);
-        for (uint k = 1; k < pf::kExpansionTerms; ++k) {
-            f = f + ak.a[k] * D6(m[k]);
-        }
-        st -= derivative3(f, 0) * lam;
-        sq -= derivative3(f, 3) * lam;
+        const V3<D1> rv = along(r, t.q);
+        const V3<D1> g = pf::expansion_gradient(rv, pf::pf_rsqrt(pf::dot(rv, rv)), m);
+        st -= tangent3(g) * lam;
+        sq -= value3(g) * lam;
         return;
     }
     st -= to3(pf::expansion_gradient(v3(r), metal::precise::rsqrt(metal::dot(r, r)), m)) * lam;
@@ -157,22 +177,20 @@ inline void target_cluster(thread float3& st, thread float3& sq, Target t, float
 // Strip s's term, weight -lambda times its strength.
 inline void target_strip(thread float3& st, thread float3& sq, thread float3& sm, Target t,
                          device const StripRecord& s, V3<float> e, float weight) {
-    const V3<float> da = v3((f3(s.a) - t.t) + (f3(s.a_lo) - t.tl));
+    const float3 da = (f3(s.a) - t.t) + (f3(s.a_lo) - t.tl);
     const V3<float> l = v3(f3(s.l));
-    const float3 ta = -to3(da);
     if (kSheets && t.neumann) {
-        const V3<D6> dav = constant3<D6>(da) - variable3<D6>(make_v3(0.0f, 0.0f, 0.0f), 0);
-        const D6 f = pf::dot(variable3<D6>(v3(t.q), 3),
-                             pf::solid_angle_strip_grad_r(dav, constant3<D6>(l), constant3<D6>(e)));
-        const float3 gt = derivative3(f, 0) * weight, gq = derivative3(f, 3) * weight;
+        const V3<D1> g =
+            pf::solid_angle_strip_grad_r(along(da, -t.q), fixed3<D1>(l), fixed3<D1>(e));
+        const float3 gt = tangent3(g) * weight, gq = value3(g) * weight;
         st += gt;
         sq += gq;
-        sm += metal::cross(ta, gt) + metal::cross(t.q, gq);
+        sm += metal::cross(-da, gt) + metal::cross(t.q, gq);
         return;
     }
-    const float3 gt = to3(pf::solid_angle_strip_grad_r(da, l, e)) * weight;
+    const float3 gt = to3(pf::solid_angle_strip_grad_r(v3(da), l, e)) * weight;
     st += gt;
-    sm += metal::cross(ta, gt);
+    sm += metal::cross(-da, gt);
 }
 
 // Strip cluster c's expansion (moments mc), in the strips' frame f.
@@ -180,14 +198,9 @@ inline void target_strip_cluster(thread float3& st, thread float3& sq, thread fl
                                  Target t, Frame f, float4 c, device const float* mc, float lam) {
     const float3 r = t.t - c.xyz;
     if (kSheets && t.neumann) {
-        const V3<D6> rf = to_frame(f, variable3<D6>(v3(r), 0));
-        const pf::Taylor<D6> ak = pf::strip_taylor_derivative(
-            rf, pf::pf_rsqrt(pf::dot(rf, rf)), to_frame(f, variable3<D6>(v3(t.q), 3)));
-        D6 v = ak.a[1] * D6(mc[1]);  // a doublet layer has no monopole moment
-        for (uint k = 2; k < pf::kExpansionTerms; ++k) {
-            v = v + ak.a[k] * D6(mc[k]);
-        }
-        const float3 gt = derivative3(v, 0) * -lam, gq = derivative3(v, 3) * -lam;
+        const V3<D1> rf = along(to3(f.to(r)), to3(f.to(t.q)));
+        const V3<D1> gr = pf::strip_expansion_gradient(rf, pf::pf_rsqrt(pf::dot(rf, rf)), mc);
+        const float3 gt = f.from(v3(tangent3(gr))) * -lam, gq = f.from(v3(value3(gr))) * -lam;
         st += gt;
         sq += gq;
         sm += metal::cross(r, gt) + metal::cross(t.q, gq);
@@ -352,7 +365,7 @@ kernel void pf_shape_sources(device const Chunk* chunks [[buffer(0)]],
                 const bool near = metal::dot(rr, rr) <= p.far2 * t.far_scale;
                 if (kSheets && t.neumann) {
                     const PairT<D9> k = neumann_pair(
-                        constant3<D9>(v3(offset(t.t, t.tl, p))), constant3<D9>(v3(t.q)),
+                        fixed3<D9>(v3(offset(t.t, t.tl, p))), fixed3<D9>(v3(t.q)),
                         variable3<D9>(o0, 0), variable3<D9>(o1, 3), variable3<D9>(o2, 6), near,
                         sj != 0.0f);
                     const D9 f = k.source * D9(sj) - k.doublet * D9(mj);
@@ -432,11 +445,11 @@ kernel void pf_shape_strips(device const Chunk* chunks [[buffer(0)]],
             const float weight = -lam * s;
             const V3<float> da = v3((f3(rec.a) - t.t) + (f3(rec.a_lo) - t.tl));
             if (kSheets && t.neumann) {
-                const V3<D6> dav = constant3<D6>(da) + variable3<D6>(zero, 0);
+                const V3<D6> dav = fixed3<D6>(da) + variable3<D6>(zero, 0);
                 const V3<D6> lv =
-                    constant3<D6>(l) + variable3<D6>(zero, 3) - variable3<D6>(zero, 0);
-                const D6 f = pf::dot(constant3<D6>(v3(t.q)),
-                                     pf::solid_angle_strip_grad_r(dav, lv, constant3<D6>(e)));
+                    fixed3<D6>(l) + variable3<D6>(zero, 3) - variable3<D6>(zero, 0);
+                const D6 f = pf::dot(fixed3<D6>(v3(t.q)),
+                                     pf::solid_angle_strip_grad_r(dav, lv, fixed3<D6>(e)));
                 ga += derivative3(f, 0) * weight;
                 gb += derivative3(f, 3) * weight;
             } else {
