@@ -72,7 +72,8 @@ if(POTFLOW_METAL)
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/shape.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/kernels.metal
         ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/adjoint.metal
-        ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/shape.metal)
+        ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/shape.metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/backends/metal/field.metal)
     set(metal_source ${CMAKE_CURRENT_BINARY_DIR}/generated/metal_source.inc)
     string(REPLACE ";" "|" metal_inputs_arg "${metal_inputs}")
     add_custom_command(OUTPUT ${metal_source}

@@ -404,6 +404,25 @@ kernel void pf_shape_sources(device const Chunk* chunks [[buffer(0)]],
     }
 }
 
+// d/da and d/db of strip rec's term at target t, times weight, added into ga and gb.
+inline void strip_pair(thread float3& ga, thread float3& gb, Target t,
+                       device const StripRecord& rec, V3<float> e, float weight) {
+    const V3<float> da = v3((f3(rec.a) - t.t) + (f3(rec.a_lo) - t.tl)), l = v3(f3(rec.l));
+    if (kSheets && t.neumann) {
+        const V3<float> zero = make_v3(0.0f, 0.0f, 0.0f);
+        const V3<D6> dav = fixed3<D6>(da) + variable3<D6>(zero, 0);
+        const V3<D6> lv = fixed3<D6>(l) + variable3<D6>(zero, 3) - variable3<D6>(zero, 0);
+        const D6 f =
+            pf::dot(fixed3<D6>(v3(t.q)), pf::solid_angle_strip_grad_r(dav, lv, fixed3<D6>(e)));
+        ga += derivative3(f, 0) * weight;
+        gb += derivative3(f, 3) * weight;
+    } else {
+        const pf::EndGrad<float> g = pf::strip_end_grad(da, l, e);
+        ga += to3(g.a) * weight;
+        gb += to3(g.b) * weight;
+    }
+}
+
 kernel void pf_shape_strips(device const Chunk* chunks [[buffer(0)]],
                             device const uint* list [[buffer(1)]],
                             device const StripRecord* strips [[buffer(2)]],
@@ -427,29 +446,12 @@ kernel void pf_shape_strips(device const Chunk* chunks [[buffer(0)]],
     float3 ga = float3(0.0f), gb = float3(0.0f);
     if (s != 0.0f) {
         device const StripRecord& rec = strips[c.item];
-        const V3<float> e = v3(prm.dir), l = v3(f3(rec.l));
-        const V3<float> zero = make_v3(0.0f, 0.0f, 0.0f);
+        const V3<float> e = v3(prm.dir);
         for (uint q = c.begin; q < c.end; ++q) {
             const uint i = list[q] * 32 + lane;
             const float lam = lambda[i];
-            if (lam == 0.0f) {
-                continue;
-            }
-            const Target t = target(tx, ty, tz, tlo, qn, i);
-            const float weight = -lam * s;
-            const V3<float> da = v3((f3(rec.a) - t.t) + (f3(rec.a_lo) - t.tl));
-            if (kSheets && t.neumann) {
-                const V3<D6> dav = fixed3<D6>(da) + variable3<D6>(zero, 0);
-                const V3<D6> lv =
-                    fixed3<D6>(l) + variable3<D6>(zero, 3) - variable3<D6>(zero, 0);
-                const D6 f = pf::dot(fixed3<D6>(v3(t.q)),
-                                     pf::solid_angle_strip_grad_r(dav, lv, fixed3<D6>(e)));
-                ga += derivative3(f, 0) * weight;
-                gb += derivative3(f, 3) * weight;
-            } else {
-                const pf::EndGrad<float> g = pf::strip_end_grad(da, l, e);
-                ga += to3(g.a) * weight;
-                gb += to3(g.b) * weight;
+            if (lam != 0.0f) {
+                strip_pair(ga, gb, target(tx, ty, tz, tlo, qn, i), rec, e, -lam * s);
             }
         }
     }

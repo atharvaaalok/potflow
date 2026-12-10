@@ -394,8 +394,10 @@ public:
         });
     }
 
-    // Gradients' adjoint solve on the GPU, and the operators' shape derivatives (shape, below); the
-    // flow field's come from a CPU backend.
+    // Gradients: the adjoint solve on the GPU, the operators' shape derivatives (shape, below) and
+    // the flow field's terms, which walk its tree as pf_velocity_tree does (field.metal). With
+    // dense sums asked for, a CPU backend takes the flow field's.
+    [[nodiscard]] bool has_gradients() const override { return field_theta_ > 0; }
     void apply_transposed(const double* lambda, double* z, int k) override {
         transposed(lambda, z, k, true);
     }
@@ -407,6 +409,57 @@ public:
             return {};
         }
         return [this](const double* r, double* z, int k) { precondition_transposed(r, z, k); };
+    }
+    // The walk's sums into the panels and strips and the clusters' adjoint expansions, which the
+    // leaves and the strips take as the operators' transposes' do.
+    void velocity_transposed(const Vec3d* points, std::size_t m, const Vec3d* w, double* z_mu,
+                             double* z_sigma) override {
+        if (m == 0) {
+            return;
+        }
+        const TreeCode& t = gradient_field_tree();
+        Adjoint& a = adjoint();
+        const std::size_t n = d_.n, ns = d_.strips.size();
+        const FieldWalk walk = field_points(t, points, m, w, nullptr);
+        zeroed(a.fL, t.nodes * kTreeTerms);
+        const float* SL = zeroed(a.fSL, t.strip_nodes * kTreeTerms + 1);
+        const float* zm = zeroed(a.f0, n);
+        const float* zs = zeroed(a.f1, n);
+        const float* zw = zeroed(a.f2, ns + 1);
+        const float* zd = floats(a.fzd, n);
+        const float* zsl = floats(a.fzs, n);
+        submit([&](id<MTLComputeCommandEncoder> enc) {
+            encode_field(enc, @"pf_field_t", walk.prm, nil, {a.fL, a.fSL, a.f0, a.f1, a.f2, nil});
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode_push_down(enc, t, a.fL, 1);
+            encode_leaves(enc, t, a.fL, a.fzd, 1, true);
+            encode_leaves(enc, t, a.fL, a.fzs, 1, false);
+        });
+        std::vector<double> sm(n), ss(n), sw(ns + 1, 0.0);
+        for (std::size_t j = 0; j < n; ++j) {
+            sm[j] = double(zm[j]) + double(zd[j]);
+            ss[j] = double(zs[j]) + double(zsl[j]);
+        }
+        if (ns > 0) {
+            for (std::size_t k = 0; k < ns; ++k) {
+                sw[k] = zw[k];
+            }
+            if (t.strip_nodes > 0) {
+                const std::vector<double> SLd(SL, SL + t.strip_nodes * kTreeTerms);
+                strip_moments_transposed(d_, t, SLd.data(), 1, sw.data());
+            }
+            strip_strengths_transposed(d_, sw.data(), 1, sm.data());
+        }
+        // Into the unknowns: ss holds w . grad S's terms, the velocity's -sigma's.
+        std::vector<double> y(d_.m);
+        gather_sorted_transposed(d_, sm.data(), 1, y.data());
+        for (std::size_t i = 0; i < d_.m; ++i) {
+            z_mu[i] += y[i];
+        }
+        gather_sorted_transposed(d_, ss.data(), 1, y.data());
+        for (std::size_t i = 0; i < d_.m; ++i) {
+            z_sigma[i] -= y[i];
+        }
     }
 
 private:
@@ -625,6 +678,10 @@ private:
         id<MTLBuffer> lambda = nil, far_out = nil, near_out = nil, strip_near_out = nil;
         id<MTLBuffer> strip_far_out = nil, L = nil, zf = nil;
         id<MTLBuffer> shape_out = nil, shape_strip_out = nil; // shape's
+        // The flow field's walk's (field.metal): per sorted point its weight, own panel and
+        // outputs; the clusters' and strip clusters' expansions, its sums, and the leaves' terms.
+        id<MTLBuffer> fw = nil, fself = nil, fgx = nil, fL = nil, fSL = nil;
+        id<MTLBuffer> f0 = nil, f1 = nil, f2 = nil, fzd = nil, fzs = nil;
     };
 
     Adjoint& adjoint() {
@@ -740,10 +797,8 @@ private:
             if (tree_) {
                 ensure(a.L, kz * nodes * kTreeTerms * sizeof(float));
             }
-            struct MomentParams {
-                std::uint32_t count, n, nodes, k, doublet;
-            } mp{0, static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(nodes), kv,
-                 doublet ? 1u : 0u};
+            const MomentParams mp{0, static_cast<std::uint32_t>(n),
+                                  static_cast<std::uint32_t>(nodes), kv, 0};
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc =
@@ -783,34 +838,8 @@ private:
                     [enc dispatchThreads:MTLSizeMake(nodes * kz * kTreeTerms, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    [enc setComputePipelineState:dev_.adjoint(@"pf_push_t", 1)];
-                    [enc setBuffer:level_ offset:0 atIndex:0];
-                    [enc setBuffer:left_ offset:0 atIndex:1];
-                    [enc setBuffer:right_ offset:0 atIndex:2];
-                    [enc setBuffer:centre_ offset:0 atIndex:3];
-                    [enc setBuffer:a.L offset:0 atIndex:4];
-                    for (std::size_t lv = tree_->level_offset.size() - 1; lv-- > 0;) {
-                        mp.count = tree_->level_offset[lv + 1] - tree_->level_offset[lv];
-                        if (mp.count == 0) {
-                            continue;
-                        }
-                        [enc setBufferOffset:tree_->level_offset[lv] * sizeof(std::uint32_t)
-                                     atIndex:0];
-                        [enc setBytes:&mp length:sizeof(mp) atIndex:5];
-                        [enc dispatchThreads:MTLSizeMake(mp.count * kz, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    }
-                    mp.count = static_cast<std::uint32_t>(tree_->leaves.size());
-                    [enc setComputePipelineState:dev_.adjoint(@"pf_leaf_t", 1)];
-                    NSUInteger index = 0;
-                    for (id<MTLBuffer> b :
-                         {leaves_, leaf_range_, centre_, panels_, area_, a.L, a.zf}) {
-                        [enc setBuffer:b offset:0 atIndex:index++];
-                    }
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-                    [enc dispatchThreads:MTLSizeMake(mp.count * kz, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    encode_push_down(enc, *tree_, a.L, kv);
+                    encode_leaves(enc, *tree_, a.L, a.zf, kv, doublet);
                 }
                 [enc endEncoding];
                 [cb commit];
@@ -869,16 +898,36 @@ private:
         }
     }
 
-    // The operators' shape derivatives (shape.metal; the flow field's are a CPU backend's): the
-    // targets' side a thread per target in splits, as apply; the sources' side over the
-    // transposes' chunks, with the clusters' adjoint expansions L as there; then on the host the
-    // terms through the moments and each target's own (shape_terms), as the CPU backend's.
+    // The shape derivatives (shape.metal): the targets' side a thread per target in splits, as
+    // apply; the sources' side over the transposes' chunks, with the clusters' adjoint expansions L
+    // as there; the flow field's terms by its walk (field.metal); then on the host the terms
+    // through the moments and each target's own (shape_terms), as the CPU backend's.
     [[nodiscard]] bool has_operator_shapes() const override { return true; }
     void shape(const AdjointSeeds& seeds, ShapeGradient& out) override {
         Adjoint& a = adjoint();
         const std::size_t n = d_.n, m = d_.m, ns = d_.strips.size();
-        const std::size_t nodes = tree_ ? tree_->nodes : 0;
-        const std::size_t strip_nodes = tree_ ? tree_->strip_nodes : 0;
+        // The flow field's points: the thin sheets' centroids where g weighs their velocity (their
+        // own panels' terms add_target_terms'), and the field points.
+        std::vector<Vec3d> sheet_at, sheet_g;
+        std::vector<std::int32_t> sheet_self;
+        if (seeds.g != nullptr && !d_.reach.empty()) {
+            for (std::size_t s = 0; s < m; ++s) {
+                const Vec3d& g = seeds.g[d_.order[s]];
+                if (d_.reach[s] > 1.0f && dot(g, g) > 0) {
+                    sheet_at.push_back({double(d_.tx[s]) + d_.lx[s], double(d_.ty[s]) + d_.ly[s],
+                                        double(d_.tz[s]) + d_.lz[s]});
+                    sheet_g.push_back(g);
+                    sheet_self.push_back(static_cast<std::int32_t>(s));
+                }
+            }
+        }
+        const bool field = !sheet_at.empty() || seeds.m > 0;
+        const TreeCode* ft = field ? &gradient_field_tree() : nullptr;
+        // The tree whose clusters' expansions the moments' terms take: the operators', else the
+        // flow field's own.
+        const TreeCode* tc = tree_ ? tree_.get() : ft;
+        const std::size_t nodes = tc != nullptr ? tc->nodes : 0;
+        const std::size_t strip_nodes = tc != nullptr ? tc->strip_nodes : 0;
         scatter_sorted_transposed(d_, seeds.lambda, 1, floats(a.lambda, d_.npad));
         float* mu = floats(s_, n);
         gather_sorted(d_, seeds.mu, 1, mu);
@@ -892,9 +941,11 @@ private:
         const float* gs_out = floats(a.shape_strip_out, a.strip_near.count * 6 + 1);
         const float* far = nullptr;
         const float* strip_far = nullptr;
+        if (tc != nullptr) {
+            strip_moments(d_, *tc, sw, 1, floats(strip_moments_, strip_nodes * kTreeTerms + 1));
+        }
         if (tree_) {
             ensure_moments(1);
-            strip_moments(d_, *tree_, sw, 1, floats(strip_moments_, strip_nodes * kTreeTerms + 1));
             far = floats(a.far_out, a.far.count * kTreeTerms + 1);
             strip_far = floats(a.strip_far_out, a.strip_far.count * kTreeTerms + 1);
         }
@@ -949,6 +1000,49 @@ private:
             }
         }
 
+        // The flow field's terms: into its expansions and sums (fL, fSL, f0, f1), and per point
+        // (in their own order) d/dx and the strips' terms' moments.
+        std::vector<double> at_sheets, at_points;
+        if (field) {
+            zeroed(a.fL, nodes * kTreeTerms + 1);
+            zeroed(a.fSL, strip_nodes * kTreeTerms + 1);
+            zeroed(a.f0, 9 * n);
+            zeroed(a.f1, 6 * ns + 1);
+            bool fresh = !tree_; // the flow field's own tree's moments, made first
+            if (fresh) {
+                ensure(field_moments_, nodes * kTreeTerms * sizeof(float));
+            }
+            id<MTLBuffer> moments = tree_ ? moments_ : field_moments_;
+            const auto walk = [&](const Vec3d* points, std::size_t count, const Vec3d* w,
+                                  const std::int32_t* self) {
+                const FieldWalk fw = field_points(*ft, points, count, w, self);
+                const float* gx = floats(a.fgx, 12 * std::size_t{fw.prm.stride});
+                submit([&](id<MTLComputeCommandEncoder> enc) {
+                    if (fresh) {
+                        encode_moments(enc, *ft, 1, 2, moments); // doublets less sources
+                        fresh = false;
+                    }
+                    encode_field(enc, @"pf_field_shape", fw.prm, moments,
+                                 {a.fL, a.fSL, a.f0, a.f1, nil, a.fgx});
+                });
+                std::vector<double> at(6 * count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    for (std::size_t c = 0; c < 6; ++c) {
+                        const float* x = gx + 2 * (6 * i + c);
+                        at[6 * fw.order[i] + c] = double(x[0]) + double(x[1]);
+                    }
+                }
+                return at;
+            };
+            if (!sheet_at.empty()) {
+                at_sheets =
+                    walk(sheet_at.data(), sheet_at.size(), sheet_g.data(), sheet_self.data());
+            }
+            if (seeds.m > 0) {
+                at_points = walk(seeds.points, seeds.m, seeds.points_g, nullptr);
+            }
+        }
+
         // The targets' sums over their splits, as scatter's: d/dt, d/dq, and the strips' terms'
         // moments.
         std::vector<double> gt(3 * m, 0.0), gq(3 * m, 0.0), tq(3 * m, 0.0);
@@ -975,6 +1069,16 @@ private:
         for (std::size_t s = 0; s < m; ++s) {
             moment += Vec3d{tq[3 * s], tq[3 * s + 1], tq[3 * s + 2]};
         }
+        for (std::size_t k = 0; k < sheet_self.size(); ++k) {
+            const auto s = static_cast<std::size_t>(sheet_self[k]);
+            for (std::size_t c = 0; c < 3; ++c) {
+                gt[3 * s + c] += at_sheets[6 * k + c];
+            }
+            moment += Vec3d{at_sheets[6 * k + 3], at_sheets[6 * k + 4], at_sheets[6 * k + 5]};
+        }
+        for (std::size_t p = 0; p < seeds.m; ++p) {
+            moment += Vec3d{at_points[6 * p + 3], at_points[6 * p + 4], at_points[6 * p + 5]};
+        }
 
         // The sources' chunks' slots, in a fixed order.
         std::vector<double> gv(9 * n, 0.0), gs(6 * ns + 1, 0.0);
@@ -989,6 +1093,16 @@ private:
                 }
             }
         });
+        if (field) {
+            const auto* f0 = static_cast<const float*>(a.f0.contents);
+            const auto* f1 = static_cast<const float*>(a.f1.contents);
+            for (std::size_t j = 0; j < 9 * n; ++j) {
+                gv[j] += f0[j];
+            }
+            for (std::size_t k = 0; k < 6 * ns; ++k) {
+                gs[k] += f1[k];
+            }
+        }
         for (std::size_t w = 0; w < ns; ++w) {
             for (std::uint32_t slot = a.strip_near.first[w]; slot < a.strip_near.first[w + 1];
                  ++slot) {
@@ -1003,8 +1117,8 @@ private:
             moment += cross(l, Vec3d{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]});
         }
 
-        // The far field, through the moments.
-        if (tree_) {
+        // The far field, through the moments: the operators' expansions and the flow field's.
+        if (tc != nullptr) {
             const auto adjoint_expansions = [](const Chunks& c, const float* x, std::size_t items) {
                 std::vector<double> L(items * kTreeTerms, 0.0);
                 parallel_for(items, [&](std::size_t q) {
@@ -1016,11 +1130,25 @@ private:
                 });
                 return L;
             };
-            std::vector<double> L = adjoint_expansions(a.far, far, nodes);
-            tree_moments_shape(d_, *tree_, L.data(), mu, sigma, gv.data());
+            const auto with_field = [&](std::vector<double> L, id<MTLBuffer> f) {
+                if (field) {
+                    const auto* x = static_cast<const float*>(f.contents);
+                    for (std::size_t t = 0; t < L.size(); ++t) {
+                        L[t] += x[t];
+                    }
+                }
+                return L;
+            };
+            std::vector<double> L = with_field(tree_ ? adjoint_expansions(a.far, far, nodes)
+                                                     : std::vector<double>(nodes * kTreeTerms, 0.0),
+                                               a.fL);
+            tree_moments_shape(d_, *tc, L.data(), mu, sigma, gv.data());
             if (strip_nodes > 0) {
-                std::vector<double> SL = adjoint_expansions(a.strip_far, strip_far, strip_nodes);
-                moment += strip_moments_shape(d_, *tree_, SL.data(), sw, gs.data());
+                std::vector<double> SL =
+                    with_field(tree_ ? adjoint_expansions(a.strip_far, strip_far, strip_nodes)
+                                     : std::vector<double>(strip_nodes * kTreeTerms, 0.0),
+                               a.fSL);
+                moment += strip_moments_shape(d_, *tc, SL.data(), sw, gs.data());
             }
         }
 
@@ -1028,10 +1156,139 @@ private:
         for (std::size_t j = 0; j < 3 * n; ++j) {
             grad[j] = {gv[3 * j], gv[3 * j + 1], gv[3 * j + 2]};
         }
-        AdjointSeeds operators = seeds;
-        operators.g = nullptr;
-        add_target_terms(d_, operators, gt.data(), d_.qx.empty() ? nullptr : gq.data(), grad);
+        add_target_terms(d_, seeds, gt.data(), d_.qx.empty() ? nullptr : gq.data(), grad);
         store_shape(d_, seeds, grad, gs.data(), moment, out);
+        for (std::size_t p = 0; p < seeds.m; ++p) {
+            out.points[p] += Vec3d{at_points[6 * p], at_points[6 * p + 1], at_points[6 * p + 2]};
+        }
+    }
+
+    // adjoint.metal's moment passes' parameters (and encode_moments').
+    struct MomentParams {
+        std::uint32_t count, n, nodes, k, doublet;
+    };
+
+    // Encodes the push of the clusters' adjoint expansions L (k vectors) down tree t's levels to
+    // its leaves (pf_push_t), barriers after.
+    void encode_push_down(id<MTLComputeCommandEncoder> enc, const TreeCode& t, id<MTLBuffer> L,
+                          std::uint32_t k) {
+        MomentParams mp{0, static_cast<std::uint32_t>(d_.n), static_cast<std::uint32_t>(t.nodes), k,
+                        0};
+        [enc setComputePipelineState:dev_.adjoint(@"pf_push_t", 1)];
+        [enc setBuffer:level_ offset:0 atIndex:0];
+        [enc setBuffer:left_ offset:0 atIndex:1];
+        [enc setBuffer:right_ offset:0 atIndex:2];
+        [enc setBuffer:centre_ offset:0 atIndex:3];
+        [enc setBuffer:L offset:0 atIndex:4];
+        for (std::size_t lv = t.level_offset.size() - 1; lv-- > 0;) {
+            mp.count = t.level_offset[lv + 1] - t.level_offset[lv];
+            if (mp.count == 0) {
+                continue;
+            }
+            [enc setBufferOffset:t.level_offset[lv] * sizeof(std::uint32_t) atIndex:0];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(std::size_t{mp.count} * k, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+    }
+
+    // Encodes z (k vectors, per panel) = tree t's leaves' panels' shares of L, pushed down to the
+    // leaves: of their doublet layers (doublet) or their source layers (pf_leaf_t).
+    void encode_leaves(id<MTLComputeCommandEncoder> enc, const TreeCode& t, id<MTLBuffer> L,
+                       id<MTLBuffer> z, std::uint32_t k, bool doublet) {
+        const MomentParams mp{static_cast<std::uint32_t>(t.leaves.size()),
+                              static_cast<std::uint32_t>(d_.n), static_cast<std::uint32_t>(t.nodes),
+                              k, doublet ? 1u : 0u};
+        [enc setComputePipelineState:dev_.adjoint(@"pf_leaf_t", 1)];
+        NSUInteger index = 0;
+        for (id<MTLBuffer> b : {leaves_, leaf_range_, centre_, panels_, area_, L, z}) {
+            [enc setBuffer:b offset:0 atIndex:index++];
+        }
+        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
+        [enc dispatchThreads:MTLSizeMake(std::size_t{mp.count} * k, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+
+    // count floats of b, zeroed.
+    float* zeroed(id<MTLBuffer> __strong& b, std::size_t count) {
+        float* x = floats(b, count);
+        std::fill_n(x, count, 0.0f);
+        return x;
+    }
+
+    // The flow field's tree, which its gradients' terms walk (has_gradients).
+    const TreeCode& gradient_field_tree() {
+        const TreeCode* t = field_tree();
+        if (t == nullptr) {
+            throw std::logic_error("potflow: the Metal backend's flow field has no tree");
+        }
+        return *t;
+    }
+
+    // field.metal's walk over count points (the problem solved's frame), sorted as velocity_tree
+    // sorts them into points_ and field_part_, with weights w (in the points' order) and own
+    // panels self (sorted panels; null: none) in the adjoint's fw and fself: the points' sorted
+    // order and the walk's parameters, tree t's.
+    struct FieldWalk {
+        std::vector<std::uint32_t> order;
+        Params prm;
+    };
+    FieldWalk field_points(const TreeCode& t, const Vec3d* points, std::size_t count,
+                           const Vec3d* w, const std::int32_t* self) {
+        Adjoint& a = adjoint();
+        FieldPoints fp =
+            sort_points(points, count, FieldMap{}, floats(points_, 6 * field_padded(count)));
+        ensure(field_part_, fp.mpad);
+        std::memcpy(field_part_.contents, fp.part.data(), fp.mpad);
+        float* wf = zeroed(a.fw, 4 * fp.mpad);
+        ensure(a.fself, fp.mpad * sizeof(std::int32_t));
+        auto* sf = static_cast<std::int32_t*>(a.fself.contents);
+        std::fill_n(sf, fp.mpad, -1);
+        for (std::size_t i = 0; i < count; ++i) {
+            const Vec3d& x = w[fp.order[i]];
+            wf[4 * i] = static_cast<float>(x.x);
+            wf[4 * i + 1] = static_cast<float>(x.y);
+            wf[4 * i + 2] = static_cast<float>(x.z);
+            if (self != nullptr) {
+                sf[i] = self[fp.order[i]];
+            }
+        }
+        FieldWalk walk{std::move(fp.order), params_};
+        walk.prm.m = static_cast<std::uint32_t>(count);
+        walk.prm.stride = static_cast<std::uint32_t>(fp.mpad);
+        walk.prm.theta = static_cast<float>(t.theta);
+        walk.prm.strip_theta = static_cast<float>(t.theta * kStripTheta);
+        return walk;
+    }
+
+    // Encodes field.metal's kernel `name` over the points field_points set (parameters prm), with
+    // the tree's moments in `moments`, into out: L, SL, o0, o1, o2, gx (nil: none).
+    void encode_field(id<MTLComputeCommandEncoder> enc, NSString* name, const Params& prm,
+                      id<MTLBuffer> moments, std::initializer_list<id<MTLBuffer>> out) {
+        Adjoint& a = adjoint();
+        [enc setComputePipelineState:dev_.adjoint(name, 1, true)];
+        NSUInteger index = 0;
+        for (id<MTLBuffer> b : {panels_, points_, s_, sigma_, sw_, strips_, area_}) {
+            [enc setBuffer:bound(b) offset:0 atIndex:index++];
+        }
+        [enc setBytes:&prm length:sizeof(prm) atIndex:8];
+        index = 9;
+        for (id<MTLBuffer> b : {centre_, left_, right_, range_}) {
+            [enc setBuffer:b offset:0 atIndex:index++];
+        }
+        [enc setBuffer:bound(moments) offset:0 atIndex:14];
+        index = 18;
+        for (id<MTLBuffer> b : {field_part_, strip_centre_, strip_child_, strip_range_,
+                                strip_moments_, a.fw, a.fself}) {
+            [enc setBuffer:bound(b) offset:0 atIndex:index++];
+        }
+        for (id<MTLBuffer> b : out) {
+            [enc setBuffer:bound(b) offset:0 atIndex:index++];
+        }
+        const std::size_t whole = (std::size_t{prm.stride} + kGroup - 1) / kGroup * kGroup;
+        [enc dispatchThreads:MTLSizeMake(whole, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
     }
 
     // The velocity at m field points by the treecode (pf_velocity_tree), for mu and sigma in s_ and
@@ -1234,10 +1491,9 @@ private:
     // leaves', then the other nodes' a level at a time from the deepest.
     void encode_moments(id<MTLComputeCommandEncoder> enc, const TreeCode& t, int k,
                         std::uint32_t mode, id<MTLBuffer> moments) {
-        struct MomentParams {
-            std::uint32_t count, n, nodes, k, doublet;
-        } mp{static_cast<std::uint32_t>(t.leaves.size()), static_cast<std::uint32_t>(d_.n),
-             static_cast<std::uint32_t>(t.nodes), static_cast<std::uint32_t>(k), mode};
+        MomentParams mp{static_cast<std::uint32_t>(t.leaves.size()),
+                        static_cast<std::uint32_t>(d_.n), static_cast<std::uint32_t>(t.nodes),
+                        static_cast<std::uint32_t>(k), mode};
         [enc setComputePipelineState:dev_.leaf_moments];
         NSUInteger index = 0;
         for (id<MTLBuffer> b : {leaves_, leaf_range_, centre_, panels_, area_, s_, moments}) {
