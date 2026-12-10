@@ -120,6 +120,7 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
         const double l2 = dot(l, l);
         rec.inv_l2 = l2 > 0 ? static_cast<float>(1 / l2) : 0.0f;
         d.strips.push_back(rec);
+        d.strip_order.push_back(s);
         d.strip_upper.push_back(d.rank[wk.upper[s]]);
         d.strip_lower.push_back(wk.lower[s] != kNoPanel ? d.rank[wk.lower[s]] : kNoPanel);
     }

@@ -8,6 +8,9 @@
 #include "backends/cpu/cpu_kernels.hpp"
 #include "core/backend.hpp"
 #include "core/parallel.hpp"
+#include "core/row_scale.hpp"
+#include "kernels/dual.hpp"
+#include "kernels/panel.hpp"
 
 namespace potflow::detail {
 namespace cpu {
@@ -209,6 +212,216 @@ public:
         }
     }
 
+    // The shape derivatives, as the kernels evaluate each term (cpu_shape.cpp), and the terms the
+    // kernels leave out here: each target's own panel, the target moving with it, and a thin
+    // sheet's Neumann scale q (row_scale) moving with its panel. The wake direction's follows from
+    // the others: the operators and the flow field turn with the geometry (the treecode's frozen
+    // centres aside, at its accuracy), so the derivatives of a rotation sum to the turn of the
+    // weighted velocities, sum_x x x g_x + e x g_e = sum_p v_p x w_p.
+    void shape(const AdjointSeeds& seeds, ShapeGradient& out) override {
+        using D9 = pf::Dual<double, 9>;
+        const cpu::ShapeKernels& sk = k_.shape();
+        const std::size_t n = d_.n, m = d_.m, ns = d_.strips.size();
+        std::vector<float> lam(d_.npad), mu(n), sigma(n), sw(ns + 1);
+        scatter_sorted_transposed(d_, seeds.lambda, 1, lam.data());
+        gather_sorted(d_, seeds.mu, 1, mu.data());
+        gather_sorted(d_, seeds.sigma, 1, sigma.data());
+        strip_strengths(d_, mu.data(), 1, sw.data());
+        cpu::ShapeSeeds base{lam.data(), mu.data(), sigma.data(), sw.data()};
+
+        // The operators.
+        std::vector<double> gt(3 * m, 0.0), gq(3 * m, 0.0), gv(9 * n, 0.0), gs(6 * ns + 1, 0.0);
+        std::vector<double> L, SL;
+        std::vector<float> mo, smo;
+        cpu::ShapeSeeds op = base;
+        if (tree_) {
+            moments_of(*tree_, mu, sigma, false, mo, smo, sw);
+            op.moments = mo.data();
+            op.strip_moments = smo.data();
+            if (!inverse_) {
+                inverse_ = std::make_unique<InverseLists>(
+                    invert_lists(d_, *tree_, *tree_, d_.npad / kTreeGroup));
+            }
+            L.assign(tree_->nodes * kTreeTerms, 0.0);
+            SL.assign(tree_->strip_nodes * kTreeTerms, 0.0);
+        }
+        sk.targets(d_, tree_.get(), op, gt.data(), d_.qx.empty() ? nullptr : gq.data());
+        sk.sources(d_, tree_.get(), inverse_.get(), op, gv.data(), gs.data(), L.data(),
+                   SL.data());
+
+        // The flow field at the thin sheets' centroids (all of them, as Solver's finish asks for
+        // them) and at the points.
+        std::vector<std::uint32_t> sheets;  // sorted positions, in their panels' order
+        if (seeds.g != nullptr) {
+            for (std::size_t i = 0; i < m; ++i) {
+                const std::uint32_t s = d_.rank[i];
+                if (!d_.reach.empty() && d_.reach[s] > 1.0f) {
+                    sheets.push_back(s);
+                }
+            }
+        }
+        std::vector<Vec3d> at(sheets.size()), wt(sheets.size()), gx_sheets, gx_points;
+        std::vector<std::int32_t> self(sheets.size());
+        for (std::size_t k = 0; k < sheets.size(); ++k) {
+            const std::uint32_t s = sheets[k];
+            at[k] = target(s);
+            wt[k] = seeds.g[d_.order[s]];
+            self[k] = static_cast<std::int32_t>(s);
+        }
+        std::vector<double> Lf, SLf;
+        const TreeCode* ft = (sheets.empty() && seeds.m == 0) ? nullptr : field_tree();
+        if (ft != nullptr) {
+            Lf.assign(ft->nodes * kTreeTerms, 0.0);
+            SLf.assign(ft->strip_nodes * kTreeTerms, 0.0);
+        }
+        std::vector<float> fmo, fsmo;
+        cpu::ShapeSeeds field = base;
+        if (ft != nullptr) {
+            moments_of(*ft, mu, sigma, true, fmo, fsmo, sw);
+            field.moments = fmo.data();
+            field.strip_moments = fsmo.data();
+        }
+        if (!sheets.empty()) {
+            field_shape(ft, at.data(), at.size(), wt.data(), self.data(), field, gx_sheets, gv,
+                        gs, Lf, SLf);
+        }
+        if (seeds.m > 0) {
+            field_shape(ft, seeds.points, seeds.m, seeds.points_g, nullptr, field, gx_points, gv,
+                        gs, Lf, SLf);
+        }
+
+        // The far field, through the moments: the operators' L weighs lambda's S sigma - A mu,
+        // the field's its velocity, A mu - S sigma.
+        if (tree_ && ft == tree_.get()) {
+            for (std::size_t i = 0; i < L.size(); ++i) {
+                L[i] -= Lf[i];
+            }
+            for (std::size_t i = 0; i < SL.size(); ++i) {
+                SL[i] -= SLf[i];
+            }
+        } else if (ft != nullptr) {
+            for (double& x : Lf) {
+                x = -x;
+            }
+            for (double& x : SLf) {
+                x = -x;
+            }
+            tree_moments_shape(d_, *ft, Lf.data(), mu.data(), sigma.data(), gv.data());
+            strip_moments_shape(d_, *ft, SLf.data(), sw.data(), gs.data());
+        }
+        if (tree_) {
+            tree_moments_shape(d_, *tree_, L.data(), mu.data(), sigma.data(), gv.data());
+            strip_moments_shape(d_, *tree_, SL.data(), sw.data(), gs.data());
+        }
+
+        // Per sorted panel's vertices: the sources' side, each target (its panel's centroid) and
+        // Neumann scale, and its own panel's terms.
+        std::vector<Vec3d> grad(3 * n);
+        for (std::size_t j = 0; j < 3 * n; ++j) {
+            grad[j] = {gv[3 * j], gv[3 * j + 1], gv[3 * j + 2]};
+        }
+        for (std::size_t k = 0; k < sheets.size(); ++k) {
+            for (int v = 0; v < 3; ++v) {
+                grad[3 * sheets[k] + static_cast<std::size_t>(v)] += gx_sheets[k] * (1.0 / 3.0);
+            }
+        }
+        parallel_for(m, [&](std::size_t s) {
+            const std::size_t i = d_.order[s];
+            const Vec3d t{gt[3 * s], gt[3 * s + 1], gt[3 * s + 2]};
+            for (int v = 0; v < 3; ++v) {
+                grad[3 * s + static_cast<std::size_t>(v)] += t * (1.0 / 3.0);
+            }
+            const bool neumann =
+                !d_.qx.empty() && (d_.qx[s] != 0 || d_.qy[s] != 0 || d_.qz[s] != 0);
+            const bool sheet = !d_.reach.empty() && d_.reach[s] > 1.0f;
+            const double li = seeds.lambda[i], mi = seeds.mu[i], si = seeds.sigma[i];
+            const Vec3d gi = seeds.g != nullptr && sheet ? seeds.g[i] : Vec3d{};
+            const bool own = (li != 0 && si != 0) || dot(gi, gi) > 0;
+            if (!neumann && !own) {
+                return;
+            }
+            const Vec3d x[3] = {vertex(s, 0), vertex(s, 1), vertex(s, 2)};
+            pf::V3<D9> v[3];
+            for (int k = 0; k < 3; ++k) {
+                v[k] = pf::make_v3(D9::variable(x[k].x, 3 * k), D9::variable(x[k].y, 3 * k + 1),
+                                   D9::variable(x[k].z, 3 * k + 2));
+            }
+            const pf::V3<D9> c = (v[0] + v[1] + v[2]) * D9(1.0 / 3.0);
+            const pf::V3<D9> area = pf::cross(v[1] - v[0], v[2] - v[0]) * D9(0.5);
+            const pf::V3<D9> normal = area * pf::pf_rsqrt(pf::dot(area, area));
+            D9 f(0.0);
+            if (neumann) {
+                const pf::V3<D9> q = row_scale(v[0], v[1], v[2]);
+                const Vec3d g{gq[3 * s], gq[3 * s + 1], gq[3 * s + 2]};
+                f = f + D9(g.x) * q.x + D9(g.y) * q.y + D9(g.z) * q.z;
+                // Its own source's limit, 2 pi q.n; its own doublet's, q.grad Omega, is -2 pi.
+                if (li != 0 && si != 0) {
+                    f = f + D9(li * si * 2 * std::numbers::pi) * pf::dot(q, normal);
+                }
+            } else if (li != 0 && si != 0) {
+                // Its own source at its centroid; its own doublet's is -2 pi.
+                f = f + D9(li * si) * pf::source_doublet(c, v[0], v[1], v[2], normal, area).source;
+            }
+            if (dot(gi, gi) > 0) {
+                // Its own doublet's velocity at its centroid (a sheet's sigma is zero).
+                const pf::V3<D9> u = pf::solid_angle_grad(c, v[0], v[1], v[2]);
+                f = f + D9(mi) * (D9(gi.x) * u.x + D9(gi.y) * u.y + D9(gi.z) * u.z);
+            }
+            for (int k = 0; k < 3; ++k) {
+                grad[3 * s + static_cast<std::size_t>(k)] +=
+                    Vec3d{f.d[3 * k], f.d[3 * k + 1], f.d[3 * k + 2]};
+            }
+        });
+
+        // Into the geometry's order, and the wake direction's.
+        Vec3d torque{};  // sum_x (x - x0) x g_x - sum_p v_p x w_p
+        Vec3d x0{};
+        for (std::size_t s = 0; s < m; ++s) {
+            x0 += target(s) * (1.0 / static_cast<double>(m));
+        }
+        for (std::size_t s = 0; s < n; ++s) {
+            for (int k = 0; k < 3; ++k) {
+                const Vec3d& g = grad[3 * s + static_cast<std::size_t>(k)];
+                out.panel[3 * d_.order[s] + static_cast<std::size_t>(k)] += g;
+                torque += cross(vertex(s, k) - x0, g);
+            }
+        }
+        for (std::size_t w = 0; w < ns; ++w) {
+            const StripRecord& r = d_.strips[w];
+            const Vec3d a{r.a[0] + double(r.a_lo[0]), r.a[1] + double(r.a_lo[1]),
+                          r.a[2] + double(r.a_lo[2])};
+            const Vec3d b = a + Vec3d{r.l[0] + double(r.l_lo[0]), r.l[1] + double(r.l_lo[1]),
+                                      r.l[2] + double(r.l_lo[2])};
+            const Vec3d ga{gs[6 * w], gs[6 * w + 1], gs[6 * w + 2]};
+            const Vec3d gb{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]};
+            out.strip[2 * d_.strip_order[w]] += ga;
+            out.strip[2 * d_.strip_order[w] + 1] += gb;
+            torque += cross(a - x0, ga) + cross(b - x0, gb);
+        }
+        for (std::size_t p = 0; p < seeds.m; ++p) {
+            out.points[p] += gx_points[p];
+            torque += cross(seeds.points[p] - x0, gx_points[p]);
+        }
+        if (ns == 0) {
+            return;
+        }
+        std::vector<Vec3d> v(std::max(at.size(), seeds.m));
+        const auto turn = [&](const Vec3d* pts, std::size_t count, const Vec3d* w) {
+            if (count == 0) {
+                return;
+            }
+            velocity(pts, count, seeds.mu, seeds.sigma, {}, v.data());
+            for (std::size_t p = 0; p < count; ++p) {
+                torque -= cross(v[p], w[p]);
+            }
+        };
+        turn(at.data(), at.size(), wt.data());
+        turn(seeds.points, seeds.m, seeds.points_g);
+        Vec3d e{d_.dir[0], d_.dir[1], d_.dir[2]};
+        e = e * (1 / norm(e));
+        out.direction += cross(e, torque);
+    }
+
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
                   const FieldMap& map, Vec3d* v) override {
         if (m == 0) {
@@ -280,6 +493,108 @@ private:
             field_tree_ = std::make_unique<TreeCode>(make_treecode(d_, field_theta_, kTreeBasis));
         }
         return field_tree_.get();
+    }
+
+    // Sorted target s's position, and vertex k of sorted panel s, to about 48 bits.
+    [[nodiscard]] Vec3d target(std::size_t s) const {
+        return {double(d_.tx[s]) + d_.lx[s], double(d_.ty[s]) + d_.ly[s],
+                double(d_.tz[s]) + d_.lz[s]};
+    }
+    [[nodiscard]] Vec3d vertex(std::size_t s, int k) const {
+        const PanelRecord& p = d_.panels[s];
+        const PanelLo& lo = d_.lo[s];
+        const float* o = k == 0 ? p.o0 : k == 1 ? p.o1 : p.o2;
+        const float* ol = k == 0 ? lo.o0 : k == 1 ? lo.o1 : lo.o2;
+        return {double(p.c[0]) + o[0] + double(ol[0]), double(p.c[1]) + o[1] + double(ol[1]),
+                double(p.c[2]) + o[2] + double(ol[2])};
+    }
+
+    // Tree t's moments of the strengths: S sigma's less A mu's for the operators, the reverse for
+    // the flow field (velocity_tree's), and the strips'.
+    void moments_of(const TreeCode& t, const std::vector<float>& mu,
+                    const std::vector<float>& sigma, bool field, std::vector<float>& mo,
+                    std::vector<float>& smo, const std::vector<float>& sw) {
+        const std::size_t size = t.nodes * kTreeTerms;
+        std::vector<float> ms(size);
+        mo.resize(size);
+        tree_moments(d_, t, mu.data(), 1, true, mo.data(), work_);
+        tree_moments(d_, t, sigma.data(), 1, false, ms.data(), work_);
+        for (std::size_t i = 0; i < size; ++i) {
+            mo[i] = field ? mo[i] - ms[i] : ms[i] - mo[i];
+        }
+        smo.resize(t.strip_nodes * kTreeTerms + 1);
+        strip_moments(d_, t, sw.data(), 1, smo.data());
+    }
+
+    // The flow field's shape derivatives at points (in the problem solved) weighted by w, self[i]
+    // the sorted panel whose centroid point i is (null: none), by tree t (dense if null): gx gets
+    // the points', gv and gs gain the sources', and Lf and SLf t's clusters'.
+    void field_shape(const TreeCode* t, const Vec3d* points, std::size_t count, const Vec3d* w,
+                     const std::int32_t* self, const cpu::ShapeSeeds& seeds,
+                     std::vector<Vec3d>& gx, std::vector<double>& gv, std::vector<double>& gs,
+                     std::vector<double>& Lf, std::vector<double>& SLf) {
+        const cpu::ShapeKernels& sk = k_.shape();
+        gx.assign(count, Vec3d{});
+        if (t == nullptr) {
+            const std::size_t pad = (count + static_cast<std::size_t>(k_.width) - 1) /
+                                    static_cast<std::size_t>(k_.width) *
+                                    static_cast<std::size_t>(k_.width);
+            std::vector<float> xyz(6 * pad), wf(3 * pad, 0.0f);
+            std::vector<std::int32_t> sf(pad, -1);
+            for (std::size_t i = 0; i < pad; ++i) {
+                float hi[3], lo[3];
+                split(points[std::min(i, count - 1)], hi, lo);
+                for (std::size_t c = 0; c < 3; ++c) {
+                    xyz[c * pad + i] = hi[c];
+                    xyz[(c + 3) * pad + i] = lo[c];
+                }
+                if (i < count) {
+                    wf[i] = static_cast<float>(w[i].x);
+                    wf[pad + i] = static_cast<float>(w[i].y);
+                    wf[2 * pad + i] = static_cast<float>(w[i].z);
+                    sf[i] = self != nullptr ? self[i] : -1;
+                }
+            }
+            const cpu::FieldChunk f{xyz.data(), wf.data(), sf.data(), pad};
+            std::vector<double> g(3 * pad, 0.0);
+            sk.field_points(d_, nullptr, nullptr, f, seeds, g.data());
+            for (std::size_t i = 0; i < count; ++i) {
+                gx[i] = {g[3 * i], g[3 * i + 1], g[3 * i + 2]};
+            }
+            sk.field_sources(d_, nullptr, nullptr, f, seeds, gv.data(), gs.data(), nullptr,
+                             nullptr);
+            return;
+        }
+        const FieldPoints p = sort_points(points, count);
+        constexpr std::size_t kChunk = 1 << 15;  // as velocity_tree's
+        const std::size_t groups = p.mpad / kTreeGroup;
+        for (std::size_t g0 = 0; g0 < groups; g0 += kChunk) {
+            const std::size_t g1 = std::min(groups, g0 + kChunk);
+            const FieldLists l = field_lists(d_, *t, p, g0, g1);
+            const InverseLists v = invert_lists(d_, *t, l, g1 - g0);
+            const std::size_t cnt = (g1 - g0) * kTreeGroup, first = g0 * kTreeGroup;
+            std::vector<float> xyz(6 * cnt), wf(3 * cnt, 0.0f);
+            std::vector<std::int32_t> sf(cnt, -1);
+            for (std::size_t c = 0; c < 6; ++c) {
+                std::copy_n(p.xyz + c * p.mpad + first, cnt, xyz.data() + c * cnt);
+            }
+            const std::size_t last = std::min(first + cnt, count);
+            for (std::size_t s = first; s < last; ++s) {
+                const std::uint32_t o = p.order[s];
+                wf[s - first] = static_cast<float>(w[o].x);
+                wf[cnt + s - first] = static_cast<float>(w[o].y);
+                wf[2 * cnt + s - first] = static_cast<float>(w[o].z);
+                sf[s - first] = self != nullptr ? self[o] : -1;
+            }
+            const cpu::FieldChunk f{xyz.data(), wf.data(), sf.data(), cnt};
+            std::vector<double> g(3 * cnt, 0.0);
+            sk.field_points(d_, t, &l, f, seeds, g.data());
+            for (std::size_t s = first; s < last; ++s) {
+                const std::size_t k = s - first;
+                gx[p.order[s]] = {g[3 * k], g[3 * k + 1], g[3 * k + 2]};
+            }
+            sk.field_sources(d_, t, &v, f, seeds, gv.data(), gs.data(), Lf.data(), SLf.data());
+        }
     }
 
     // z = A^T lambda (doublet) or S^T lambda.

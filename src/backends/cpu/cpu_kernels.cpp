@@ -551,10 +551,19 @@ void solve_blocks(const Data& d, const Factors& f, const double* r, double* z, i
 
 const Kernels& POTFLOW_CAT(kernels_, POTFLOW_ISA)() {
 #if defined(__aarch64__)
-    static const Kernels k{"neon",        W,           apply,        source,
-                           apply_tree,    source_tree,  velocity,     velocity_tree,
-                           factor_blocks, solve_blocks, POTFLOW_CAT(adjoint_kernels_, POTFLOW_ISA)};
     // NEON is baseline on arm64
+    static const Kernels k{"neon",
+                           W,
+                           apply,
+                           source,
+                           apply_tree,
+                           source_tree,
+                           velocity,
+                           velocity_tree,
+                           factor_blocks,
+                           solve_blocks,
+                           POTFLOW_CAT(adjoint_kernels_, POTFLOW_ISA),
+                           POTFLOW_CAT(shape_kernels_, POTFLOW_ISA)};
 #else
     static const Kernels k{POTFLOW_STR(POTFLOW_ISA),
                            W,
@@ -566,7 +575,8 @@ const Kernels& POTFLOW_CAT(kernels_, POTFLOW_ISA)() {
                            velocity_tree,
                            factor_blocks,
                            solve_blocks,
-                           POTFLOW_CAT(adjoint_kernels_, POTFLOW_ISA)};
+                           POTFLOW_CAT(adjoint_kernels_, POTFLOW_ISA),
+                           POTFLOW_CAT(shape_kernels_, POTFLOW_ISA)};
 #endif
     return k;
 }

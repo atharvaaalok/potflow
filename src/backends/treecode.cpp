@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "core/parallel.hpp"
+#include "kernels/dual.hpp"
 
 namespace potflow::detail {
 namespace {
@@ -586,9 +587,12 @@ template InverseLists invert_lists(const PanelData&, const TreeCode&, const Tree
 template InverseLists invert_lists(const PanelData&, const TreeCode&, const FieldLists&,
                                    std::size_t);
 
-void tree_moments_transposed(const PanelData& d, const TreeCode& t, double* L, int k,
-                             double* doublet, double* source) {
-    const auto kk = static_cast<std::size_t>(k);
+namespace {
+
+// L (k vectors, per node) pushed down the tree by the moment shifts transposed, leaf(a) called
+// for each leaf once its L is complete.
+template <class Leaf>
+void push_down(const TreeCode& t, double* L, std::size_t kk, Leaf&& leaf) {
     const auto at = [&](std::size_t c, std::size_t a) {
         return L + (c * t.nodes + a) * kTreeTerms;
     };
@@ -597,23 +601,7 @@ void tree_moments_transposed(const PanelData& d, const TreeCode& t, double* L, i
     };
     top_down(t, [&](std::size_t a) {
         if (t.left[a] < 0) {
-            for (std::uint32_t j = d.tree[a].begin; j < d.tree[a].end; ++j) {
-                for (double* z : {doublet, source}) {
-                    if (z == nullptr) {
-                        continue;
-                    }
-                    double layer[kTreeTerms];
-                    panel_layer(d, t, j, z == doublet, layer);
-                    for (std::size_t c = 0; c < kk; ++c) {
-                        const double* la = at(c, a);
-                        double v = 0;
-                        for (std::size_t i = 0; i < kTreeTerms; ++i) {
-                            v += la[i] * layer[i];
-                        }
-                        z[c * d.n + j] += v;
-                    }
-                }
-            }
+            leaf(a);
             return;
         }
         for (const std::int32_t ch : {t.left[a], t.right[a]}) {
@@ -637,6 +625,77 @@ void tree_moments_transposed(const PanelData& d, const TreeCode& t, double* L, i
     });
 }
 
+}  // namespace
+
+void tree_moments_transposed(const PanelData& d, const TreeCode& t, double* L, int k,
+                             double* doublet, double* source) {
+    const auto kk = static_cast<std::size_t>(k);
+    push_down(t, L, kk, [&](std::size_t a) {
+        for (std::uint32_t j = d.tree[a].begin; j < d.tree[a].end; ++j) {
+            for (double* z : {doublet, source}) {
+                if (z == nullptr) {
+                    continue;
+                }
+                double layer[kTreeTerms];
+                panel_layer(d, t, j, z == doublet, layer);
+                for (std::size_t c = 0; c < kk; ++c) {
+                    const double* la = L + (c * t.nodes + a) * kTreeTerms;
+                    double v = 0;
+                    for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                        v += la[i] * layer[i];
+                    }
+                    z[c * d.n + j] += v;
+                }
+            }
+        }
+    });
+}
+
+void tree_moments_shape(const PanelData& d, const TreeCode& t, double* L, const float* mu,
+                        const float* sigma, double* gv) {
+    using D9 = pf::Dual<double, 9>;
+    push_down(t, L, 1, [&](std::size_t a) {
+        const double* la = L + a * kTreeTerms;
+        const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
+        for (std::uint32_t j = d.tree[a].begin; j < d.tree[a].end; ++j) {
+            if (mu[j] == 0 && sigma[j] == 0) {
+                continue;
+            }
+            const PanelRecord& p = d.panels[j];
+            const PanelLo& lo = d.lo[j];
+            const Vec3d ref = Vec3d{p.c[0], p.c[1], p.c[2]} - c;
+            pf::V3<D9> v[3];
+            const float* o[3] = {p.o0, p.o1, p.o2};
+            const float* ol[3] = {lo.o0, lo.o1, lo.o2};
+            for (int k = 0; k < 3; ++k) {
+                v[k] = pf::make_v3(D9::variable(ref.x + o[k][0] + double(ol[k][0]), 3 * k),
+                                   D9::variable(ref.y + o[k][1] + double(ol[k][1]), 3 * k + 1),
+                                   D9::variable(ref.z + o[k][2] + double(ol[k][2]), 3 * k + 2));
+            }
+            const pf::V3<D9> g = (v[0] + v[1] + v[2]) * D9(1.0 / 3.0);
+            const pf::V3<D9> area = pf::cross(v[1] - v[0], v[2] - v[0]) * D9(0.5);
+            const D9 size = pf::pf_sqrt(pf::dot(area, area));
+            const pf::V3<D9> n = area * (D9(1.0) / size);
+            const pf::Moments<D9> m = pf::panel_integrals(g, v[0] - g, v[1] - g, v[2] - g, size);
+            const D9 nn[3] = {n.x, n.y, n.z};
+            D9 f(0.0);
+            for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                D9 dbl(0.0);
+                for (std::size_t x = 0; x < 3; ++x) {
+                    const int lower = kTerms.minus1[i][x];
+                    if (lower < kTreeTerms) {
+                        dbl = dbl + nn[x] * D9(double(kTerms.k[i][x])) * m.m[lower];
+                    }
+                }
+                f = f + D9(la[i]) * (m.m[i] * D9(double(sigma[j])) - dbl * D9(double(mu[j])));
+            }
+            for (int q = 0; q < 9; ++q) {
+                gv[9 * j + static_cast<std::size_t>(q)] += f.d[q];
+            }
+        }
+    });
+}
+
 void strip_moments_transposed(const PanelData& d, const TreeCode& t, const double* L, int k,
                               double* zw) {
     const std::size_t ns = d.strips.size();
@@ -655,6 +714,53 @@ void strip_moments_transposed(const PanelData& d, const TreeCode& t, const doubl
             }
         }
     }
+}
+
+void strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL, const float* sw,
+                         double* gs) {
+    using D6 = pf::Dual<double, 6>;
+    const auto lift = [](const Vec3d& x) { return pf::make_v3(D6(x.x), D6(x.y), D6(x.z)); };
+    Vec3d f[3];
+    for (std::size_t r = 0; r < 3; ++r) {
+        f[r] = {t.frame[3 * r], t.frame[3 * r + 1], t.frame[3 * r + 2]};
+    }
+    const auto rot = [&](const pf::V3<D6>& v) {
+        return pf::make_v3(pf::dot(lift(f[0]), v), pf::dot(lift(f[1]), v), pf::dot(lift(f[2]), v));
+    };
+    parallel_for(d.strips.size(), [&](std::size_t j) {
+        if (sw[j] == 0) {
+            return;
+        }
+        const StripRecord& s = d.strips[j];
+        const Vec3d a{s.a[0] + double(s.a_lo[0]), s.a[1] + double(s.a_lo[1]),
+                      s.a[2] + double(s.a_lo[2])};
+        const Vec3d b = a + Vec3d{s.l[0] + double(s.l_lo[0]), s.l[1] + double(s.l_lo[1]),
+                                  s.l[2] + double(s.l_lo[2])};
+        const pf::V3<D6> av = pf::make_v3(D6::variable(a.x, 0), D6::variable(a.y, 1),
+                                          D6::variable(a.z, 2));
+        const pf::V3<D6> bv = pf::make_v3(D6::variable(b.x, 3), D6::variable(b.y, 4),
+                                          D6::variable(b.z, 5));
+        D6 sum(0.0);
+        // The clusters holding strip j.
+        for (std::size_t c = 0; c < t.strip_nodes; ++c) {
+            if (j < t.strip_range[2 * c] || j >= t.strip_range[2 * c + 1]) {
+                continue;
+            }
+            const double* la = SL + c * kTreeTerms;
+            if (std::all_of(la, la + kTreeTerms, [](double x) { return x == 0; })) {
+                continue;  // in no target's far list
+            }
+            const Vec3d ctr{t.strip_center[4 * c], t.strip_center[4 * c + 1],
+                            t.strip_center[4 * c + 2]};
+            const pf::Moments<D6> m = pf::strip_moments(rot(av - lift(ctr)), rot(bv - av));
+            for (std::size_t i = 1; i < kTreeTerms; ++i) {
+                sum = sum + D6(la[i]) * m.m[i];
+            }
+        }
+        for (int q = 0; q < 6; ++q) {
+            gs[6 * j + static_cast<std::size_t>(q)] -= double(sw[j]) * sum.d[q];
+        }
+    });
 }
 
 void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, bool doublet,

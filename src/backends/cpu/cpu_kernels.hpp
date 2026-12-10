@@ -53,6 +53,48 @@ struct AdjointKernels {
     void (*solve_blocks)(const Data&, const BlockFactors& f, const double* r, double* buf, int k);
 };
 
+// The shape derivatives (cpu_shape.cpp; Backend::shape): of lambda^T (S sigma - A mu) and of
+// weighted flow-field velocities, with respect to the targets, the panels' vertices and the strips'
+// ends, as the kernels evaluate them. Each target's own panel is left out (the backend takes those
+// pairs whole). Floats, sorted: lambda (npad, zero past the targets), mu and sigma (n), sw
+// (strips); with a treecode, moments (per node) and strip_moments (per strip node) of the
+// strengths: S sigma's less A mu's for the operators, the doublets' less the sources' for the
+// field.
+struct ShapeSeeds {
+    const float* lambda = nullptr;
+    const float* mu = nullptr;
+    const float* sigma = nullptr;
+    const float* sw = nullptr;
+    const float* moments = nullptr;
+    const float* strip_moments = nullptr;
+};
+// A chunk of field points (sorted, count of them, padded): their positions as velocity's kernels
+// take them (x, y, z, then their rounding errors, count each), their weights w on the velocity (3 x
+// count) and self, the sorted panel whose centroid each is, or -1.
+struct FieldChunk {
+    const float* xyz = nullptr;
+    const float* w = nullptr;
+    const std::int32_t* self = nullptr;
+    std::size_t count = 0;
+};
+struct ShapeKernels {
+    // The targets' parts: gt (3 per sorted target, d/dt) and gq (3, d/dq, at Neumann rows), with
+    // the operators' lists (tc; dense if null).
+    void (*targets)(const Data&, const TreeCode* tc, const ShapeSeeds&, double* gt, double* gq);
+    // The sources': gv (9 per sorted panel, d/dv_k) and gs (6 per strip, d/da and d/db) from the
+    // near field, and the cotangents of the moments of the far field's clusters, L and SL (as the
+    // transposes form them, weighted by lambda), by the lists turned around (v).
+    void (*sources)(const Data&, const TreeCode* tc, const InverseLists* v, const ShapeSeeds&,
+                    double* gv, double* gs, double* L, double* SL);
+    // The field's, a chunk at a time: the points' (gx, 3 per point of the chunk) by its lists l,
+    // and the sources' (gv, gs, and the clusters' L and SL weighted by w) by them turned around.
+    void (*field_points)(const Data&, const TreeCode* tc, const FieldLists* l,
+                         const FieldChunk& f, const ShapeSeeds&, double* gx);
+    void (*field_sources)(const Data&, const TreeCode* tc, const InverseLists* v,
+                          const FieldChunk& f, const ShapeSeeds&, double* gv, double* gs,
+                          double* L, double* SL);
+};
+
 struct Kernels {
     const char* isa;
     int width;
@@ -86,15 +128,19 @@ struct Kernels {
     // z (k x m) = M^-1 r (k x m), both in the unknowns' original order, with f factored.
     void (*solve_blocks)(const Data&, const BlockFactors& f, const double* r, double* z, int k);
     const AdjointKernels& (*adjoint)();
+    const ShapeKernels& (*shape)();
 };
 
 const Kernels& kernels_generic();
 const AdjointKernels& adjoint_kernels_generic();
+const ShapeKernels& shape_kernels_generic();
 #if defined(__x86_64__) || defined(_M_X64)
 const Kernels& kernels_avx2();
 const Kernels& kernels_avx512();
 const AdjointKernels& adjoint_kernels_avx2();
 const AdjointKernels& adjoint_kernels_avx512();
+const ShapeKernels& shape_kernels_avx2();
+const ShapeKernels& shape_kernels_avx512();
 #endif
 
 // The widest kernels this CPU runs; POTFLOW_CPU_ISA=generic|avx2|avx512 overrides.

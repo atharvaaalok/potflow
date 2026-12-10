@@ -783,3 +783,236 @@ TEST_CASE("CPU adjoint operators are the transposes") {
         }
     }
 }
+
+namespace {
+
+double relative(const std::vector<Vec3d>& x, const std::vector<Vec3d>& y) {
+    double num = 0, den = 0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        num += dot(x[i] - y[i], x[i] - y[i]);
+        den += dot(x[i], x[i]);
+    }
+    return den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+// The CPU backend's shape derivatives against the reference backend's, for random seeds (no
+// smoothness to hide a wrong pair): each part's difference relative to its size. The wake
+// direction's comes from the rotation identity, a sum of moments sum (x - x0) x g_x that cancels
+// to a small remainder, so its difference is relative to that sum's size.
+void compare_shapes(const detail::Geometry& geo, const detail::BackendOptions& bo, double tol,
+                    double direction_tol) {
+    const std::size_t n = geo.unknowns();
+    std::vector<double> lambda = random_vector(n, 31), mu = random_vector(n, 32),
+                        sigma = random_vector(n, 33);
+    std::vector<Vec3d> g(n);
+    const std::vector<double> gr = random_vector(3 * n, 34);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (geo.is_sheet(i)) {
+            sigma[i] = 0;
+            g[i] = {gr[3 * i], gr[3 * i + 1], gr[3 * i + 2]};
+        }
+    }
+    std::vector<Vec3d> points, w;
+    const std::vector<double> pr = random_vector(6 * 40, 35);
+    for (std::size_t p = 0; p < 40; ++p) {
+        points.push_back(Vec3d{pr[6 * p], pr[6 * p + 1] * 3, pr[6 * p + 2]} * 1.5);
+        w.push_back({pr[6 * p + 3], pr[6 * p + 4], pr[6 * p + 5]});
+    }
+    detail::AdjointSeeds seeds;
+    seeds.lambda = lambda.data();
+    seeds.g = g.data();
+    seeds.mu = mu.data();
+    seeds.sigma = sigma.data();
+    seeds.points = points.data();
+    seeds.points_g = w.data();
+    seeds.m = points.size();
+    const auto run = [&](detail::Backend& be) {
+        detail::ShapeGradient out;
+        out.panel.assign(3 * geo.body.count(), Vec3d{});
+        out.strip.assign(2 * geo.wake.count(), Vec3d{});
+        out.points.assign(points.size(), Vec3d{});
+        be.shape(seeds, out);
+        return out;
+    };
+    const auto ref = detail::make_reference_backend(geo);
+    const auto cpu = detail::make_cpu_backend(geo, bo);
+    const detail::ShapeGradient a = run(*ref), b = run(*cpu);
+    INFO(cpu->name());
+    CHECK(relative(a.panel, b.panel) <= tol);
+    CHECK(relative(a.strip, b.strip) <= tol);
+    CHECK(relative(a.points, b.points) <= tol);
+    if (geo.wake.count() == 0) {
+        return;
+    }
+    const detail::PanelSet& body = geo.body;
+    Vec3d x0{};
+    for (std::size_t j = 0; j < body.count(); ++j) {
+        x0 += body.centroid[j] * (1.0 / static_cast<double>(body.count()));
+    }
+    double size = 0;
+    for (std::size_t j = 0; j < body.count(); ++j) {
+        const Vec3d v[3] = {body.v0[j], body.v1[j], body.v2[j]};
+        for (std::size_t k = 0; k < 3; ++k) {
+            size += norm(v[k] - x0) * norm(a.panel[3 * j + k]);
+        }
+    }
+    for (std::size_t k = 0; k < geo.wake.count(); ++k) {
+        size += norm(geo.wake.a[k] - x0) * norm(a.strip[2 * k]) +
+                norm(geo.wake.b[k] - x0) * norm(a.strip[2 * k + 1]);
+    }
+    for (std::size_t p = 0; p < points.size(); ++p) {
+        size += norm(points[p] - x0) * norm(a.points[p]);
+    }
+    const Vec3d e = geo.wake.direction;
+    const Vec3d d = a.direction - b.direction;
+    CHECK(norm(d - e * dot(e, d)) <= direction_tol * size);
+}
+
+}  // namespace
+
+TEST_CASE("CPU shape derivatives match the reference's") {
+    TriMesh wing = shapes::naca_wing("2412", 1, 4, 16, 12);
+    repair(wing);
+    TriMesh half;
+    half.vertices = wing.vertices;
+    for (const auto& f : wing.faces) {
+        if (std::ranges::all_of(f, [&](std::uint32_t v) { return wing.vertices[v].y >= 0; })) {
+            half.faces.push_back(f);
+        }
+    }
+    TriMesh plate = shapes::plate(1, 2, 12, 10);
+    repair(plate);
+    struct Case {
+        const char* what;
+        const TriMesh* mesh;
+        bool mirrored;
+    };
+    for (const Case& c : {Case{"wing", &wing, false}, Case{"plate", &plate, false},
+                          Case{"half wing", &half, true}}) {
+        TriMesh mesh = *c.mesh;
+        std::size_t copies = 1;
+        if (c.mirrored) {
+            const Plane planes[1] = {{{0, 0, 0}, {0, 1, 0}}};
+            detail::Mirrored mr = detail::mirror(mesh, planes);
+            mesh = std::move(mr.all);
+            copies = mr.copies;
+        }
+        detail::WakeOptions wo;
+        wo.direction = normalized(Vec3d{1, 0, 0.1});
+        wo.attach = false;
+        detail::Geometry geo = detail::build_geometry(mesh, true, wo);
+        geo.copies = copies;
+        INFO(std::string(c.what));
+        // Every pair exact: to float accuracy.
+        detail::BackendOptions exact;
+        exact.far_field_ratio = 1e6;
+        exact.tree_theta = 0.0;
+        compare_shapes(geo, exact, 2e-5, 5e-8);
+        // Point forms and the field's treecode: to their accuracy.
+        detail::BackendOptions defaults;
+        defaults.tree_theta = 0.4;
+        compare_shapes(geo, defaults, 3e-3, 2e-6);
+    }
+}
+
+TEST_CASE("CPU shape derivatives through the treecode match the reference's") {
+    // Long enough that each tip sees the other's panels and wake strips as clusters.
+    for (const bool sheet : {false, true}) {
+        TriMesh mesh =
+            sheet ? shapes::plate(1, 10, 6, 60) : shapes::naca_wing("0012", 1, 10, 48, 8);
+        repair(mesh);
+        detail::WakeOptions wo;
+        wo.direction = normalized(Vec3d{1, 0, 0.1});
+        wo.attach = false;
+        const detail::Geometry geo = detail::build_geometry(mesh, true, wo);
+        INFO("sheet: ", sheet);
+        detail::BackendOptions tree;
+        tree.far_field_ratio = 1e6;
+        tree.tree_theta = 0.25;
+        compare_shapes(geo, tree, 2e-5, 5e-8);
+    }
+}
+
+namespace {
+
+// Solver::gradient on the CPU backend against the reference backend's, for an objective of the
+// kind optimization uses: force, moment, smoothly weighted Cp and velocity, and field points. (Of
+// one with independent random weights on every face, the adjoint is rough, and the float solve's
+// rounding grows in the shape derivatives as the mesh is refined.)
+void compare_gradients(const TriMesh& mesh, SolverOptions opt, const Conditions& c, double tol) {
+    opt.tolerance = 1e-10;
+    opt.far_field = 1e6;
+    opt.tree_theta = 0.0;
+    std::vector<Gradient> g;
+    for (const Backend b : {Backend::Reference, Backend::Cpu}) {
+        opt.backend = b;
+        Solver solver(mesh, opt);
+        const Result r = solver.solve(c);
+        REQUIRE(r.cp.size() == mesh.faces.size());
+        Cotangents ct;
+        for (const auto& f : mesh.faces) {
+            const Vec3d x =
+                (mesh.vertices[f[0]] + mesh.vertices[f[1]] + mesh.vertices[f[2]]) * (1.0 / 3);
+            ct.cp.push_back(0.1 * std::cos(2 * x.x + x.y));
+            ct.velocity.push_back(Vec3d{0.2, 0, 0.1} * std::sin(x.y));
+            if (!r.cp_back.empty()) {
+                ct.cp_back.push_back(0.1 * x.x);
+            }
+        }
+        ct.force = {0.1, 0.02, 1};
+        ct.moment = {0, 0.3, 0};
+        ct.points = {{-0.5, 0, 0.3}, {1.5, 0.5, -0.3}, {0.5, 1, 0.5}, {2, 0, -0.3}};
+        ct.field.assign(ct.points.size(), Vec3d{0, 0.1, 1});
+        g.push_back(solver.gradient({&r, 1}, {&ct, 1})[0]);
+    }
+    CHECK(relative(g[0].vertices, g[1].vertices) <= tol);
+    const double scale = norm(g[0].velocity) + norm(g[0].rotation) +
+                         norm(g[0].reference_point) + std::abs(g[0].mach) +
+                         std::abs(g[0].density);
+    const auto close = [&](const char* what, const Vec3d& a, const Vec3d& b) {
+        INFO(std::string(what), ": ", a.x, " ", a.y, " ", a.z, " against ", b.x, " ", b.y, " ",
+             b.z);
+        CHECK(norm(a - b) <= tol * scale);
+    };
+    close("velocity", g[0].velocity, g[1].velocity);
+    close("rotation", g[0].rotation, g[1].rotation);
+    close("reference point", g[0].reference_point, g[1].reference_point);
+    CHECK(std::abs(g[0].mach - g[1].mach) <= tol * scale);
+    CHECK(std::abs(g[0].density - g[1].density) <= tol * scale);
+}
+
+}  // namespace
+
+TEST_CASE("gradients on the CPU backend match the reference backend's") {
+    Conditions c;
+    c.velocity = {1, 0.05, 0.08};
+    c.rotation = {0.02, 0.1, -0.03};
+    c.reference_point = {0.25, 0, 0};
+    c.mach = 0.3;
+    SolverOptions opt;
+    SUBCASE("a wing, free wakes") {
+        compare_gradients(shapes::naca_wing("2412", 1, 4, 16, 12), opt, c, 2e-4);
+    }
+    SUBCASE("a wing, a fixed wake") {
+        opt.wake_direction = Vec3d{1, 0, 0};
+        compare_gradients(shapes::naca_wing("2412", 1, 4, 16, 12), opt, c, 2e-4);
+    }
+    SUBCASE("a half wing") {
+        opt.symmetry_planes = {Plane{{0, 0, 0}, {0, 1, 0}}};
+        c.velocity.y = 0;
+        c.rotation = {0, 0.1, 0};
+        TriMesh wing = shapes::naca_wing("2412", 1, 4, 16, 12);
+        TriMesh half;
+        half.vertices = wing.vertices;
+        for (const auto& f : wing.faces) {
+            if (std::ranges::all_of(f, [&](std::uint32_t v) { return wing.vertices[v].y >= 0; })) {
+                half.faces.push_back(f);
+            }
+        }
+        compare_gradients(half, opt, c, 2e-4);
+    }
+    SUBCASE("a thin plate") {
+        c.velocity = {1, 0, 0.1};
+        compare_gradients(shapes::plate(1, 2, 12, 10), opt, c, 2e-4);
+    }
+}

@@ -88,6 +88,7 @@ struct PanelData {
     // Wake strips in the order of a k-d tree over their edges' midpoints, strip_tree.
     std::vector<StripRecord> strips;
     std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions; lower may be kNoPanel
+    std::vector<std::uint32_t> strip_order;               // sorted strip -> the wake's strip
     std::vector<KdTree::Node> strip_tree;
     float dir[3] = {1, 0, 0};                             // wake direction
 };
