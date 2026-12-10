@@ -66,8 +66,8 @@ using Barriers = std::vector<std::array<bool, 3>>;
 
 // Appends face p's gradient stencil (neighbours and weights) to index and weight; ring is scratch.
 void stencil(const Geometry& g, const Neighbours& nb, const Barriers& barrier, std::uint32_t p,
-             std::vector<std::uint32_t>& ring, std::vector<std::uint32_t>& index,
-             std::vector<Vec3d>& weight) {
+             std::vector<std::uint32_t>& ring, std::vector<double>& xyw,
+             std::vector<std::uint32_t>& index, std::vector<Vec3d>& weight) {
     const Vec3d np = g.body.normal[p];
     const Vec3d e1 = any_perpendicular(np), e2 = cross(np, e1);
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -90,24 +90,26 @@ void stencil(const Geometry& g, const Neighbours& nb, const Barriers& barrier, s
             }
             begin = end;
         }
-        // Weighted least squares in the tangent plane of p.
+        // Weighted least squares in the tangent plane of p: each neighbour's offset (x, y) and
+        // weight once, in xyw.
         double m11 = 0, m12 = 0, m22 = 0;
+        xyw.resize(3 * ring.size());
         for (std::size_t i = 1; i < ring.size(); ++i) {
             const Vec3d dx = g.body.centroid[ring[i]] - g.body.centroid[p];
             const double w = 1.0 / dot(dx, dx);
             const double x = dot(dx, e1), y = dot(dx, e2);
             m11 += w * x * x, m12 += w * x * y, m22 += w * y * y;
+            xyw[3 * i] = x, xyw[3 * i + 1] = y, xyw[3 * i + 2] = w;
         }
         const double det = m11 * m22 - m12 * m12;
         if (ring.size() < 3 || !(det > 1e-6 * (m11 + m22) * (m11 + m22))) {
             continue;
         }
+        const double inv = 1.0 / det;
         for (std::size_t i = 1; i < ring.size(); ++i) {
-            const Vec3d dx = g.body.centroid[ring[i]] - g.body.centroid[p];
-            const double w = 1.0 / dot(dx, dx);
-            const double x = dot(dx, e1), y = dot(dx, e2);
-            const double gx = w * (m22 * x - m12 * y) / det;
-            const double gy = w * (m11 * y - m12 * x) / det;
+            const double x = xyw[3 * i], y = xyw[3 * i + 1], w = xyw[3 * i + 2] * inv;
+            const double gx = w * (m22 * x - m12 * y);
+            const double gy = w * (m11 * y - m12 * x);
             index.push_back(ring[i]);
             weight.push_back(e1 * gx + e2 * gy);
         }
@@ -917,9 +919,12 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
     g.grad_offset.assign(n + 1, 0);
     parallel_for(chunks, [&](std::size_t c) {
         std::vector<std::uint32_t> ring;
+        std::vector<double> xyw;
+        chunk_index[c].reserve(10 * kChunk);  // some 9 neighbours a face
+        chunk_weight[c].reserve(10 * kChunk);
         for (std::size_t p = c * kChunk, pe = std::min(n, p + kChunk); p < pe; ++p) {
             const std::size_t before = chunk_index[c].size();
-            stencil(g, nb, barrier, static_cast<std::uint32_t>(p), ring, chunk_index[c],
+            stencil(g, nb, barrier, static_cast<std::uint32_t>(p), ring, xyw, chunk_index[c],
                     chunk_weight[c]);
             g.grad_offset[p + 1] = static_cast<std::uint32_t>(chunk_index[c].size() - before);
         }
