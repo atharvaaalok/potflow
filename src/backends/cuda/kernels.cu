@@ -48,6 +48,14 @@ struct TreeArgs {
     const unsigned* near;    // panel ranges (begin, end)
     const float* moments;    // (vector, cluster, term)
     unsigned nodes;
+    // The wake strips' clusters, in the frame whose rows u1, u2, e frame holds, and for the groups
+    // their lists as one array: far offsets (groups + 1), near offsets (groups + 1), then the
+    // lists, the offsets counting from its start.
+    const float4* strip_centre;
+    const unsigned* strip_lists;
+    const float* strip_moments;  // (vector, cluster, term)
+    unsigned strip_nodes, groups;
+    float frame[9];
 };
 
 namespace {
@@ -367,6 +375,65 @@ __device__ __forceinline__ void strip_sums(const Target& t, const StripRecord* _
     }
 }
 
+// v in the strips' frame (rows f), where the wake streams along z.
+__device__ __forceinline__ V3<float> to_frame(const float* f, float x, float y, float z) {
+    return make_v3(fmaf(f[0], x, fmaf(f[1], y, f[2] * z)), fmaf(f[3], x, fmaf(f[4], y, f[5] * z)),
+                   fmaf(f[6], x, fmaf(f[7], y, f[8] * z)));
+}
+
+// Group g's wake strips by the treecode, added into acc: its strip clusters' expansions, values or
+// at Neumann rows derivatives along q, and its near strips directly.
+template <unsigned K, bool Sheets>
+__device__ __forceinline__ void strip_tree_sums(const Target& t,
+                                                const StripRecord* __restrict__ strips,
+                                                const float* __restrict__ sw, const Params& prm,
+                                                const TreeArgs& ta, unsigned g, double* acc) {
+    const unsigned* __restrict__ sl = ta.strip_lists;
+    float part[K];
+#pragma unroll
+    for (unsigned c = 0; c < K; ++c) {
+        part[c] = 0.0f;
+    }
+    const V3<float> q = to_frame(ta.frame, t.q.x, t.q.y, t.q.z);
+    for (unsigned k = sl[g]; k < sl[g + 1]; ++k) {
+        const unsigned a = sl[k];
+        const float4 cc = __ldg(&ta.strip_centre[a]);
+        const float rx = t.x - cc.x, ry = t.y - cc.y, rz = t.z - cc.z;
+        const V3<float> r = to_frame(ta.frame, rx, ry, rz);
+        const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
+        pf::Taylor<float> ak;
+        if (Sheets && t.neumann) {
+            ak = pf::strip_taylor_derivative(r, inv_r, q);
+        } else {
+            ak = pf::strip_taylor(r, inv_r);
+        }
+#pragma unroll
+        for (unsigned c = 0; c < K; ++c) {
+            const float* m = ta.strip_moments + (c * ta.strip_nodes + a) * pf::kExpansionTerms;
+            float v = 0.0f;
+#pragma unroll
+            for (unsigned i = 1; i < pf::kExpansionTerms; ++i) {  // no monopole moment
+                v = fmaf(ak.a[i], __ldg(&m[i]), v);
+            }
+            part[c] += v;
+        }
+    }
+    const V3<float> e = v3(prm.dir);
+    for (unsigned k = sl[ta.groups + 1 + g]; k < sl[ta.groups + 2 + g]; k += 2) {
+        for (unsigned w = sl[k]; w < sl[k + 1]; ++w) {
+            const float om = strip_at<Sheets>(t, strips[w], e);
+#pragma unroll
+            for (unsigned c = 0; c < K; ++c) {
+                part[c] = fmaf(om, __ldg(&sw[c * prm.strips + w]), part[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned c = 0; c < K; ++c) {
+        acc[c] += part[c];
+    }
+}
+
 // y (K x npad, double, zeroed) += A mu for K vectors s (K x n, float); the splits add atomically.
 template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
@@ -541,7 +608,7 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
         },
         [&](unsigned j) { return near_doublet_at<Sheets>(panels, j, i, t); });
     if (blockIdx.y == 0 && prm.strips > 0) {
-        strip_sums<K, Sheets>(t, strips, sw, prm, acc);
+        strip_tree_sums<K, Sheets>(t, strips, sw, prm, ta, i / kTreeGroup, acc);
     }
 #pragma unroll
     for (unsigned c = 0; c < K; ++c) {
@@ -612,6 +679,30 @@ PF_BOTH_VERSIONS(3)
 PF_BOTH_VERSIONS(4)
 PF_BOTH_VERSIONS(5)
 PF_BOTH_VERSIONS(6)
+
+// The strip clusters' moments (vector, cluster, term) for k strength vectors sw (k x strips): per
+// cluster, one weighted sum of its strips' rows of unit moments (table, from its table_offset).
+// Grid: (clusters, vectors); a thread per term.
+extern "C" __global__ void pf_strip_moments(const uint2* __restrict__ range,
+                                            const unsigned* __restrict__ table_offset,
+                                            const float* __restrict__ table,
+                                            const float* __restrict__ sw,
+                                            float* __restrict__ moments, unsigned strips,
+                                            unsigned nodes) {
+    const unsigned a = blockIdx.x, c = blockIdx.y, i = threadIdx.x;
+    if (i >= pf::kExpansionTerms) {
+        return;
+    }
+    constexpr unsigned T = pf::kExpansionTerms;
+    const uint2 rg = range[a];
+    const float* __restrict__ rows = table + static_cast<size_t>(table_offset[a]) * T;
+    const float* __restrict__ w = sw + static_cast<size_t>(c) * strips;
+    double acc = 0.0;
+    for (unsigned j = rg.x; j < rg.y; ++j) {
+        acc += static_cast<double>(__ldg(&w[j])) * __ldg(&rows[(j - rg.x) * T + i]);
+    }
+    moments[(static_cast<size_t>(c) * nodes + a) * T + i] = static_cast<float>(acc);
+}
 
 // ---- The treecode's upward pass: moments (vector, cluster, term) of k strength vectors s (k x n).
 
@@ -780,6 +871,15 @@ struct FieldArgs {
     const float* area;          // per panel
     unsigned stride;            // sorted points, padded to a multiple of 32
     float theta;
+    // The wake strips' clusters (strip_nodes; children and strip ranges as the panels') in the
+    // frame whose rows u1, u2, e frame holds, with their moments and opening angle.
+    const float4* strip_centre;
+    const int2* strip_child;
+    const uint2* strip_range;
+    const float* strip_moments;
+    unsigned strip_nodes;
+    float strip_theta;
+    float frame[9];
 };
 
 namespace {
@@ -903,15 +1003,47 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             stack[top++] = __ldg(&fa.left[a]);
         }
     }
-    acc[0] += part.x, acc[1] += part.y, acc[2] += part.z;
+    // The strips' tree likewise, far from the ray from a cluster's centre along the wake.
     const V3<float> e = v3(prm.dir);
-    part = make_v3(0.0f, 0.0f, 0.0f);
-    for (unsigned w = 0; w < prm.strips; ++w) {
-        const StripRecord& s = strips[w];
-        const V3<float> da = make_v3((s.a[0] - tg.x) + (s.a_lo[0] - tg.xl),
-                                     (s.a[1] - tg.y) + (s.a_lo[1] - tg.yl),
-                                     (s.a[2] - tg.z) + (s.a_lo[2] - tg.zl));
-        part = part + pf::solid_angle_strip_grad_r(da, v3(s.l), e) * __ldg(&sw[w]);
+    const float* f = fa.frame;
+    const auto ray = [&](float vx, float vy, float vz) {
+        const float u = fmaf(f[6], vx, fmaf(f[7], vy, f[8] * vz));
+        if (u > 0.0f) {
+            vx -= u * f[6], vy -= u * f[7], vz -= u * f[8];
+        }
+        return sqrtf(fmaf(vx, vx, fmaf(vy, vy, vz * vz)));
+    };
+    top = fa.strip_nodes > 0 ? 1 : 0;
+    stack[0] = 0;
+    while (top > 0) {
+        const int a = stack[--top];
+        const float4 cr = __ldg(&fa.strip_centre[a]);
+        const bool far_all =
+            cr.w <= fa.strip_theta * (ray(b.x - cr.x, b.y - cr.y, b.z - cr.z) - b.w);
+        const bool far_part =
+            cr.w <= fa.strip_theta * (ray(p.x - cr.x, p.y - cr.y, p.z - cr.z) - p.w);
+        if (far_all || __all_sync(0xffffffffu, far_part)) {
+            const float rx = tg.x - cr.x, ry = tg.y - cr.y, rz = tg.z - cr.z;
+            const V3<float> gr = pf::strip_expansion_gradient(
+                to_frame(f, rx, ry, rz), rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz))),
+                fa.strip_moments + static_cast<unsigned>(a) * pf::kExpansionTerms);
+            add(make_v3(fmaf(f[0], gr.x, fmaf(f[3], gr.y, f[6] * gr.z)),
+                        fmaf(f[1], gr.x, fmaf(f[4], gr.y, f[7] * gr.z)),
+                        fmaf(f[2], gr.x, fmaf(f[5], gr.y, f[8] * gr.z))));
+        } else if (__ldg(&fa.strip_child[a]).x < 0) {
+            const uint2 rg = __ldg(&fa.strip_range[a]);
+            for (unsigned w = rg.x; w < rg.y; ++w) {
+                const StripRecord& s = strips[w];
+                const V3<float> da = make_v3((s.a[0] - tg.x) + (s.a_lo[0] - tg.xl),
+                                             (s.a[1] - tg.y) + (s.a_lo[1] - tg.yl),
+                                             (s.a[2] - tg.z) + (s.a_lo[2] - tg.zl));
+                add(pf::solid_angle_strip_grad_r(da, v3(s.l), e) * __ldg(&sw[w]));
+            }
+        } else {
+            const int2 ch = __ldg(&fa.strip_child[a]);
+            stack[top++] = ch.y;
+            stack[top++] = ch.x;
+        }
     }
     if (i < prm.m) {
         const unsigned o = fa.order[i];

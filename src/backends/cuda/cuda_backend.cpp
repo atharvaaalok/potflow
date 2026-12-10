@@ -134,7 +134,7 @@ struct Device {
     Driver api{};
     CUcontext ctx = nullptr;
     Operators plain, sheets;  // without and with Neumann rows
-    CUfunction leaf_moments = nullptr, shift_moments = nullptr;
+    CUfunction leaf_moments = nullptr, shift_moments = nullptr, strip_moments = nullptr;
     CUfunction velocity = nullptr, velocity_tree = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
     CUfunction to_float = nullptr, strip_strengths = nullptr, pair_omega = nullptr,
@@ -210,6 +210,7 @@ struct Device {
             {&velocity_tree, "pf_velocity_tree"},
             {&leaf_moments, "pf_leaf_moments"},
             {&shift_moments, "pf_shift_moments"},
+            {&strip_moments, "pf_strip_moments"},
             {&block_assemble, "pf_block_assemble"},
             {&block_lu, "pf_block_lu"},
             {&block_solve, "pf_block_solve"},
@@ -337,6 +338,9 @@ private:
 struct TreeArgs {
     CUdeviceptr centre, far_offset, far, near_offset, near, moments;
     std::uint32_t nodes;
+    CUdeviceptr strip_centre, strip_lists, strip_moments;
+    std::uint32_t strip_nodes, groups;
+    float frame[9];
 };
 
 // The flow field's arguments, as kernels.cu declares them.
@@ -344,6 +348,10 @@ struct FieldArgs {
     CUdeviceptr points, order, part, centre, left, right, range, doublet, source, area;
     std::uint32_t stride;
     float theta;
+    CUdeviceptr strip_centre, strip_child, strip_range, strip_moments;
+    std::uint32_t strip_nodes;
+    float strip_theta;
+    float frame[9];
 };
 
 // The block preconditioner's arguments, as kernels.cu declares them.
@@ -374,7 +382,9 @@ public:
           near_offset_(dev), near_(dev), area_(dev), moments_(dev), basis_(dev), leaves_(dev),
           leaf_range_(dev), left_(dev), right_(dev), level_(dev), range_(dev), field_points_(dev),
           field_order_(dev), field_part_(dev), field_source_(dev), strip_upper_(dev),
-          strip_lower_(dev), hs_(dev), hsw_(dev), hpts_(dev), hout_(dev) {
+          strip_lower_(dev), strip_centre_(dev), strip_lists_(dev), strip_child_(dev),
+          strip_range_(dev), strip_table_offset_(dev), strip_table_(dev), strip_moments_(dev),
+          hs_(dev), hsw_(dev), hpts_(dev), hout_(dev) {
         // Small problems split each target's panel sum over several blocks, so that the GPU has
         // about twice the threads it can hold resident.
         splits_ = std::clamp<std::size_t>(2 * dev.threads / d_.npad, 1,
@@ -435,6 +445,19 @@ public:
             tree_args_.near_offset = near_offset_.upload(
                 t.near_offset.data(), t.near_offset.size() * sizeof(std::uint32_t));
             tree_args_.near = near_.upload(t.near.data(), t.near.size() * sizeof(std::uint32_t));
+            // The strip lists as one array: far offsets, near offsets, far, near.
+            const std::size_t groups = t.strip_far_offset.size() - 1;
+            std::vector<std::uint32_t> sl(2 * (groups + 1));
+            const auto base_far = static_cast<std::uint32_t>(sl.size());
+            const auto base_near = static_cast<std::uint32_t>(base_far + t.strip_far.size());
+            for (std::size_t q = 0; q <= groups; ++q) {
+                sl[q] = base_far + t.strip_far_offset[q];
+                sl[groups + 1 + q] = base_near + t.strip_near_offset[q];
+            }
+            sl.insert(sl.end(), t.strip_far.begin(), t.strip_far.end());
+            sl.insert(sl.end(), t.strip_near.begin(), t.strip_near.end());
+            tree_args_.strip_lists = strip_lists_.upload(sl);
+            tree_args_.groups = static_cast<std::uint32_t>(groups);
             // Each group's lists are split over several warps, which keeps the GPU full and evens
             // out the groups' unequal work (L40S, 129k panels: 7.6 ms unsplit, 2.6 in 16 splits;
             // 37k: 3.6 and 0.8).
@@ -512,7 +535,7 @@ public:
         Params prm = params_;
         prm.m = static_cast<std::uint32_t>(m);
         if (const TreeCode* t = field_tree()) {
-            FieldArgs fa = field_args(*t, points, m, dmu, dsg);
+            FieldArgs fa = field_args(*t, points, m, dmu, dsg, dsw);
             void* args[] = {&dp, &dmu, &dsg, &dsw, &dst, &dout, &prm, &fa};
             run(dev_.velocity_tree, groups(fa.stride), 1, args);
         } else {
@@ -534,7 +557,7 @@ private:
     // The arguments of pf_velocity_tree for m field points and mu and sigma (sorted, on the GPU):
     // the points in Morton order, as six arrays, and the clusters' moments of both layers.
     FieldArgs field_args(const TreeCode& t, const Vec3d* points, std::size_t m, CUdeviceptr mu,
-                         CUdeviceptr sigma) {
+                         CUdeviceptr sigma, CUdeviceptr sw) {
         const FieldPoints fp = sort_points(points, m, hpts_.ensure(6 * field_padded(m)));
         FieldArgs fa{};
         fa.points = field_points_.upload(fp.xyz, 6 * fp.mpad * sizeof(float));
@@ -551,6 +574,14 @@ private:
         fa.area = area_.get();
         fa.stride = static_cast<std::uint32_t>(fp.mpad);
         fa.theta = static_cast<float>(t.theta);
+        compute_strip_moments(t, sw, 1);
+        fa.strip_centre = tree_args_.strip_centre;
+        fa.strip_child = strip_child_.get();
+        fa.strip_range = strip_range_.get();
+        fa.strip_moments = tree_args_.strip_moments;
+        fa.strip_nodes = static_cast<std::uint32_t>(t.strip_nodes);
+        fa.strip_theta = static_cast<float>(t.theta * kStripTheta);
+        std::memcpy(fa.frame, t.frame, sizeof(fa.frame));
         return fa;
     }
 
@@ -612,6 +643,7 @@ private:
         CUdeviceptr dout = out_.ensure(out_count(k) * sizeof(double));
         if (tree_) {
             compute_moments(ds, k, true);
+            compute_strip_moments(*tree_, dsw, k);
             void* args[] = {&dp,  &dx,   &dy,      &dz,         &ds, &dst,
                             &dsw, &dout, &params_, &tree_args_, &dq_};
             launch(&Operators::apply_tree, k, args, tree_splits_);
@@ -765,6 +797,25 @@ private:
         }
     }
 
+    // The strip clusters' moments for the k strength vectors sw (k x strips, on the GPU), into
+    // strip_moments_ (tree_args_.strip_moments).
+    void compute_strip_moments(const TreeCode& t, CUdeviceptr sw, int k) {
+        if (t.strip_nodes == 0) {
+            return;
+        }
+        CUdeviceptr range = strip_range_.get(), offset = strip_table_offset_.get();
+        CUdeviceptr table = strip_table_.get();
+        CUdeviceptr mom = strip_moments_.ensure(static_cast<std::size_t>(k) * t.strip_nodes *
+                                                kTreeTerms * sizeof(float));
+        tree_args_.strip_moments = mom;
+        auto strips = static_cast<std::uint32_t>(d_.strips.size());
+        auto nodes = static_cast<std::uint32_t>(t.strip_nodes);
+        void* args[] = {&range, &offset, &table, &sw, &mom, &strips, &nodes};
+        dev_.check(dev_.api.cuLaunchKernel(dev_.strip_moments, nodes, static_cast<unsigned>(k), 1,
+                                           64, 1, 1, 0, nullptr, args, nullptr),
+                   "launch");
+    }
+
     // The clusters on the GPU, for the operators' kernels, the upward pass and the flow field's
     // tree walk; and the panels' areas.
     void upload_clusters(const TreeCode& t) {
@@ -783,6 +834,23 @@ private:
             range[2 * a + 1] = d_.tree[a].end;
         }
         range_.upload(range);
+        // The strips' clusters: centres, children and ranges, their unit moments' table, frame.
+        tree_args_.strip_nodes = static_cast<std::uint32_t>(t.strip_nodes);
+        std::memcpy(tree_args_.frame, t.frame, sizeof(tree_args_.frame));
+        if (t.strip_nodes == 0) {
+            return;
+        }
+        tree_args_.strip_centre =
+            strip_centre_.upload(t.strip_center.data(), t.strip_center.size() * sizeof(float));
+        std::vector<std::int32_t> child(2 * t.strip_nodes);
+        for (std::size_t a = 0; a < t.strip_nodes; ++a) {
+            child[2 * a] = t.strip_left[a];
+            child[2 * a + 1] = t.strip_right[a];
+        }
+        strip_child_.upload(child);
+        strip_range_.upload(t.strip_range);
+        strip_table_offset_.upload(t.strip_table_offset);
+        strip_table_.upload(t.strip_table);
     }
 
     // The tree for the flow field: the operators', else one of its own without their lists, made
@@ -824,6 +892,8 @@ private:
     DeviceBuffer basis_, leaves_, leaf_range_, left_, right_, level_, range_;
     DeviceBuffer field_points_, field_order_, field_part_, field_source_;
     DeviceBuffer strip_upper_, strip_lower_;
+    DeviceBuffer strip_centre_, strip_lists_, strip_child_, strip_range_, strip_table_offset_;
+    DeviceBuffer strip_table_, strip_moments_;
     std::unique_ptr<Blocks> blocks_;
     HostBuffer<float> hs_, hsw_, hpts_;
     HostBuffer<double> hout_;
