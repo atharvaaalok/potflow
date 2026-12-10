@@ -6,6 +6,7 @@
 
 #include "core/backend.hpp"
 #include "core/parallel.hpp"
+#include "core/row_scale.hpp"
 #include "kernels/dual.hpp"
 #include "kernels/panel.hpp"
 
@@ -66,10 +67,7 @@ Row<T> make_row(const Tri<T>& t, bool neumann, double lambda, const Vec3d* g) {
     r.c = (t.v0 + t.v1 + t.v2) * T(1.0 / 3.0);
     r.neumann = neumann;
     if (neumann) {
-        const pf::V3<T> a = area_of(t);
-        const pf::V3<T> n = a * pf::pf_rsqrt(pf::dot(a, a));
-        const pf::V3<T> own = pf::solid_angle_grad(r.c, t.v0, t.v1, t.v2);
-        r.q = n * pf::pf_div(T(-2 * kPi), pf::dot(n, own));
+        r.q = row_scale(t.v0, t.v1, t.v2);
     }
     r.lambda = lambda;
     r.has_g = g != nullptr && dot(*g, *g) > 0;

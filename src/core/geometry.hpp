@@ -117,6 +117,9 @@ struct Geometry {
     // over a sheet these telescope to its trailing edges' circulation, as Kutta-Joukowski's lift.
     std::vector<std::uint32_t> sheet_grad_offset, sheet_grad_index;
     std::vector<Vec3d> sheet_grad_weight;
+    // For gradients, each weight's makeup: bits 2k and 2k + 1 hold how many halves of edge k's
+    // term, cross(v[k + 1] - v[k], normal) / area, it takes.
+    std::vector<std::uint8_t> sheet_grad_halves;
 };
 
 // Builds panels from a repaired mesh, finds trailing edges and sheds wakes along the wake direction,

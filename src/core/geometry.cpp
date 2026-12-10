@@ -11,6 +11,7 @@
 
 #include "core/edge_sort.hpp"
 #include "core/parallel.hpp"
+#include "core/row_scale.hpp"
 #include "kernels/panel.hpp"
 
 namespace potflow::detail {
@@ -591,13 +592,11 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     }
 }
 
-// A Neumann row's scale (Geometry::sheet, Geometry::neumann): the panel's normal times -2 pi over
-// the normal velocity its own vortex ring induces at its centroid.
+// A Neumann row's scale (Geometry::sheet, Geometry::neumann).
 Vec3d sheet_scale(const PanelSet& b, std::size_t f) {
     const auto v = [](const Vec3d& p) { return pf::make_v3(p.x, p.y, p.z); };
-    const auto grad = pf::solid_angle_grad(v(b.centroid[f]), v(b.v0[f]), v(b.v1[f]), v(b.v2[f]));
-    const double self = dot(b.normal[f], Vec3d{grad.x, grad.y, grad.z});
-    return b.normal[f] * (-2 * std::numbers::pi / self);
+    const auto q = row_scale(v(b.v0[f]), v(b.v1[f]), v(b.v2[f]));
+    return {q.x, q.y, q.z};
 }
 
 // Marks the panels of open pieces as thin sheets: pieces of faces joined across edges two faces
@@ -777,18 +776,23 @@ void sheet_gradients(const TriMesh& mesh, const Neighbours& nb,
             const double inv_a = 1 / norm(b.area[f]);
             const Vec3d v[3] = {b.v0[f], b.v1[f], b.v2[f]};
             Vec3d own{};
+            std::uint8_t own_halves = 0;
             for (std::uint32_t k = 0; k < 3; ++k) {
                 const Vec3d out = cross(v[(k + 1) % 3] - v[k], b.normal[f]) * inv_a;  // nu l / A
                 if (const std::uint32_t o = nb[f][k]; o != kNone) {
                     own += out * 0.5;
+                    own_halves += static_cast<std::uint8_t>(1u << (2 * k));
                     g.sheet_grad_index.push_back(o);
                     g.sheet_grad_weight.push_back(out * 0.5);
+                    g.sheet_grad_halves.push_back(static_cast<std::uint8_t>(1u << (2 * k)));
                 } else if (sheds[f][k]) {
                     own += out;
+                    own_halves += static_cast<std::uint8_t>(2u << (2 * k));
                 }
             }
             g.sheet_grad_index.push_back(f);
             g.sheet_grad_weight.push_back(own);
+            g.sheet_grad_halves.push_back(own_halves);
         }
         g.sheet_grad_offset[f + 1] = static_cast<std::uint32_t>(g.sheet_grad_index.size());
     }
