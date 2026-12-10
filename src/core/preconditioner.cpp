@@ -348,20 +348,29 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.unknowns
     });
 }
 
-// sum of val_[e] * x[col_[e]] for e in [b, e): four partial sums, so that the row's products do
-// not wait on one another (the solves are otherwise bound by the latency of one long chain).
-double Preconditioner::row_dot(std::size_t b, std::size_t e, const double* x) const {
+namespace {
+
+// sum of val[e] * x[col[e]] for e in [b, e): four partial sums, so that the row's products do not
+// wait on one another (the solves are otherwise bound by the latency of one long chain).
+double dot_range(const double* val, const std::uint32_t* col, std::size_t b, std::size_t e,
+                 const double* x) {
     double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     for (; b + 4 <= e; b += 4) {
-        s0 += val_[b] * x[col_[b]];
-        s1 += val_[b + 1] * x[col_[b + 1]];
-        s2 += val_[b + 2] * x[col_[b + 2]];
-        s3 += val_[b + 3] * x[col_[b + 3]];
+        s0 += val[b] * x[col[b]];
+        s1 += val[b + 1] * x[col[b + 1]];
+        s2 += val[b + 2] * x[col[b + 2]];
+        s3 += val[b + 3] * x[col[b + 3]];
     }
     for (; b < e; ++b) {
-        s0 += val_[b] * x[col_[b]];
+        s0 += val[b] * x[col[b]];
     }
     return (s0 + s1) + (s2 + s3);
+}
+
+}  // namespace
+
+double Preconditioner::row_dot(std::size_t b, std::size_t e, const double* x) const {
+    return dot_range(val_.data(), col_.data(), b, e, x);
 }
 
 void Preconditioner::apply(const double* r, double* z, int k) const {
@@ -398,6 +407,77 @@ void Preconditioner::apply(const double* r, double* z, int k) const {
                 const std::size_t b = diag_[i] + 1, e = row_[i + 1];
                 const double s = x[i] * val_[diag_[i]];
                 x[i] = b < e ? s - row_dot(b + 1, e, x) - val_[b] * x[col_[b]] : s;
+            }
+        });
+    }
+    parallel_for_chunks(n_, 4096, [&](std::size_t first, std::size_t last) {
+        for (std::size_t c = 0; c < kk; ++c) {
+            for (std::size_t i = first; i < last; ++i) {
+                z[c * n_ + order_[i]] = xs[c * n_ + i];
+            }
+        }
+    });
+}
+
+void Preconditioner::apply_transposed(const double* r, double* z, int k) const {
+    // M^T = U^T L^T. Row j of U^T holds U's column j: from row i < j, U_ij = val_ / its diagonal's
+    // val_ (U's rows were divided by their diagonals, which hold the reciprocals); row j of L^T
+    // holds L's column j. The pattern is symmetric, so each transposed row has the columns its
+    // own row has, in the same order, and the stages order the solves as they do apply's.
+    std::call_once(transposed_once_, [this] {
+        t_.row.assign(n_ + 1, 0);
+        for (const std::uint32_t c : col_) {
+            ++t_.row[c + 1];
+        }
+        for (std::size_t i = 0; i < n_; ++i) {
+            t_.row[i + 1] += t_.row[i];
+        }
+        t_.col.resize(col_.size());
+        t_.val.resize(col_.size());
+        t_.diag.resize(n_);
+        std::vector<std::size_t> next(t_.row.begin(), t_.row.end() - 1);
+        for (std::size_t i = 0; i < n_; ++i) {
+            for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
+                const std::uint32_t j = col_[e];
+                const std::size_t at = next[j]++;
+                t_.col[at] = static_cast<std::uint32_t>(i);
+                if (e == diag_[i]) {
+                    t_.diag[i] = at;
+                    t_.val[at] = val_[e];
+                } else {
+                    t_.val[at] = e > diag_[i] ? val_[e] / val_[diag_[i]] : val_[e];
+                }
+            }
+        }
+    });
+    const auto kk = static_cast<std::size_t>(k);
+    std::vector<double> xs(kk * n_);
+    parallel_for_chunks(n_, 4096, [&](std::size_t first, std::size_t last) {
+        for (std::size_t c = 0; c < kk; ++c) {
+            for (std::size_t i = first; i < last; ++i) {
+                xs[c * n_ + i] = r[c * n_ + order_[i]];
+            }
+        }
+    });
+    const double* val = t_.val.data();
+    const std::uint32_t* col = t_.col.data();
+    for (const auto& stage : stages_) {  // U^T: lower, its diagonal's reciprocal stored
+        parallel_for(kk * stage.size(), [&](std::size_t task) {
+            double* x = xs.data() + (task / stage.size()) * n_;
+            const auto [first, last] = stage[task % stage.size()];
+            for (std::size_t i = first; i < last; ++i) {
+                const std::size_t d = t_.diag[i];
+                x[i] = (x[i] - dot_range(val, col, t_.row[i], d, x)) * val[d];
+            }
+        });
+    }
+    for (auto st = stages_.rbegin(); st != stages_.rend(); ++st) {  // L^T: upper, unit diagonal
+        const auto& stage = *st;
+        parallel_for(kk * stage.size(), [&](std::size_t task) {
+            double* x = xs.data() + (task / stage.size()) * n_;
+            const auto [first, last] = stage[task % stage.size()];
+            for (std::size_t i = last; i-- > first;) {
+                x[i] -= dot_range(val, col, t_.diag[i] + 1, t_.row[i + 1], x);
             }
         });
     }

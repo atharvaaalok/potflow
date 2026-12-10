@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include "core/geometry.hpp"
@@ -27,6 +28,10 @@ public:
     // z = M^-1 r for k vectors of length n stored one after another.
     void apply(const double* r, double* z, int k) const;
 
+    // z = M^-T r, for the adjoint's A^T: the factors' transposes (copied on first use) solved as
+    // apply solves, the pattern being symmetric.
+    void apply_transposed(const double* r, double* z, int k) const;
+
     [[nodiscard]] std::size_t nonzeros() const { return col_.size(); }
 
 private:
@@ -43,6 +48,16 @@ private:
     // Ranges of rows [first, second) by stage: the ranges of a stage depend only on earlier
     // stages' rows (and the factors' L parts on nothing later), so they run in parallel.
     std::vector<std::vector<std::pair<std::size_t, std::size_t>>> stages_;
+
+    // The transposed factors U^T (with the reciprocal diagonal) and L^T (unit diagonal), in CSR
+    // as row_ .. diag_ are, made by apply_transposed's first call.
+    struct Transposed {
+        std::vector<std::size_t> row, diag;
+        std::vector<std::uint32_t> col;
+        std::vector<double> val;
+    };
+    mutable std::once_flag transposed_once_;
+    mutable Transposed t_;
 };
 
 }  // namespace potflow::detail

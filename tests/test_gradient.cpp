@@ -10,6 +10,7 @@
 
 #include "core/geometry.hpp"
 #include "core/mesh_repair.hpp"
+#include "core/preconditioner.hpp"
 #include "core/symmetry.hpp"
 #include "kernels/dual.hpp"
 #include "kernels/panel.hpp"
@@ -18,6 +19,24 @@
 using pf::V3;
 
 namespace {
+
+std::vector<double> random_vector(std::size_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u(-1.0, 1.0);
+    std::vector<double> v(n);
+    for (double& x : v) {
+        x = u(rng);
+    }
+    return v;
+}
+
+double dot(const std::vector<double>& a, const std::vector<double>& b) {
+    double s = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
 
 using D12 = pf::Dual<double, 12>;
 
@@ -127,5 +146,25 @@ TEST_CASE("repair, mirror and wakes keep the maps back to the given mesh") {
     for (std::size_t s = 0; s < g.wake.edges.size(); ++s) {
         CHECK(norm(g.wake.a[s] - (m.vertices[g.wake.ends[s][0]] - g.origin)) < 1e-15);
         CHECK(norm(g.wake.b[s] - (m.vertices[g.wake.ends[s][1]] - g.origin)) < 1e-15);
+    }
+}
+
+TEST_CASE("the ILU's transposed solve is its solve's transpose") {
+    using namespace potflow;
+    for (const int size : {10, 60}) {  // one stage, and nested dissection's several
+        TriMesh m = shapes::naca_wing("2412", 1, 4, size + 2, size);
+        repair(m);
+        detail::WakeOptions wo;
+        const detail::Geometry g = detail::build_geometry(m, true, wo);
+        const detail::Preconditioner pc(g, 2.0);
+        const std::size_t n = g.unknowns();
+        const int k = 3;
+        const std::vector<double> x = random_vector(n * k, 5), y = random_vector(n * k, 6);
+        std::vector<double> mx(n * k), my(n * k);
+        pc.apply(x.data(), mx.data(), k);
+        pc.apply_transposed(y.data(), my.data(), k);
+        CHECK(dot(mx, y) == doctest::Approx(dot(x, my)).epsilon(1e-12));
+        pc.apply_transposed(y.data(), my.data(), k);  // again, the transposed factors made
+        CHECK(dot(mx, y) == doctest::Approx(dot(x, my)).epsilon(1e-12));
     }
 }
