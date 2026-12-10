@@ -1,5 +1,6 @@
-// What the CPU SIMD kernels (cpu_kernels.cpp) and their transposes (cpu_adjoint.cpp) share: the
-// batches of targets and the kernels for one source panel or strip. Included once per instruction
+// What the CPU SIMD kernels (cpu_kernels.cpp), their transposes (cpu_adjoint.cpp) and the shape
+// derivatives (cpu_shape.cpp) share: the batches of targets and the kernels for one source panel
+// or strip. Included once per instruction
 // set by those files, which define POTFLOW_WIDTH.
 #pragma once
 
@@ -517,7 +518,7 @@ inline VelocityKernels panel_velocity_kernels(const Data& d, std::size_t j, cons
 // ---- Shared by the transposes (cpu_adjoint.cpp) and the shape derivatives (cpu_shape.cpp) ----
 
 // A batch's lanes summed in double.
-double lanes(B x) {
+inline double lanes(B x) {
     double s = 0;
     for (int l = 0; l < W; ++l) {
         s += x[l];
