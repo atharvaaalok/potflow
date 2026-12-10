@@ -228,12 +228,12 @@ plates, default options ([`bench/gradient_times.cpp`](../bench/gradient_times.cp
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 8 | 7 | 27 | 3.40 | 27 | 3.37 |
-| Sphere | 20,480 | 25 | 21 | 53 | 2.15 | 54 | 2.16 |
-| Wing | 12,476 | 56 | 47 | 92 | 1.66 | 69 | 1.23 |
-| Wing | 37,244 | 288 | 261 | 454 | 1.58 | 321 | 1.11 |
-| Plate | 9,216 | 76 | 71 | 132 | 1.73 | 107 | 1.41 |
-| Plate | 36,864 | 536 | 518 | 823 | 1.54 | 571 | 1.07 |
+| Sphere | 5,120 | 8 | 7 | 29 | 3.40 | 29 | 3.49 |
+| Sphere | 20,480 | 26 | 21 | 56 | 2.14 | 56 | 2.12 |
+| Wing | 12,476 | 59 | 50 | 98 | 1.65 | 71 | 1.20 |
+| Wing | 37,244 | 302 | 278 | 484 | 1.60 | 329 | 1.09 |
+| Plate | 9,216 | 75 | 72 | 107 | 1.43 | 81 | 1.08 |
+| Plate | 36,864 | 559 | 531 | 725 | 1.30 | 478 | 0.86 |
 
 The adjoint solve takes about as many iterations as the solve, and after a design step, starting
 from the last one's solution, about half as many (spheres converge in 3 either way, so the shape
@@ -244,15 +244,15 @@ created on the first gradient, and a few vectors per objective.
 On Apple GPUs (Metal) the adjoint solve and the operators' shape pass run on the GPU, the
 transposes and the shape pass's sources' side gathered over the inverted lists as on the CPU. The
 flow field's terms (thin sheets' mean velocity, field points) run on a CPU backend made when an
-objective needs them, for now, which is most of a plate's gradient. On the M4 Max's GPU:
+objective needs them, for now: about half of a plate's gradient. On the M4 Max's GPU:
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 6 | 4 | 10 | 1.74 | 10 | 1.74 |
-| Sphere | 20,480 | 11 | 6 | 22 | 1.99 | 21 | 1.85 |
-| Wing | 12,476 | 24 | 15 | 35 | 1.48 | 26 | 1.10 |
-| Wing | 37,244 | 57 | 36 | 72 | 1.27 | 55 | 0.97 |
-| Plate | 9,216 | 29 | 24 | 65 | 2.22 | 61 | 2.07 |
-| Plate | 36,864 | 101 | 73 | 227 | 2.26 | 198 | 1.97 |
+| Sphere | 5,120 | 6 | 4 | 10 | 1.71 | 10 | 1.75 |
+| Sphere | 20,480 | 12 | 7 | 23 | 1.97 | 22 | 1.94 |
+| Wing | 12,476 | 22 | 14 | 32 | 1.48 | 22 | 1.02 |
+| Wing | 37,244 | 53 | 33 | 65 | 1.23 | 49 | 0.92 |
+| Plate | 9,216 | 28 | 23 | 54 | 1.93 | 48 | 1.70 |
+| Plate | 36,864 | 99 | 65 | 172 | 1.74 | 147 | 1.49 |
 
 CUDA solvers take their gradients on a CPU backend, for now.
