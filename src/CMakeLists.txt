@@ -13,6 +13,7 @@ add_library(potflow_core STATIC
     core/preconditioner.cpp
     core/reference_backend.cpp
     core/shapes.cpp
+    core/gradient.cpp
     core/solver.cpp
     core/symmetry.cpp
 )

@@ -77,8 +77,8 @@ Mirrored mirror(const TriMesh& mesh, std::span<const Plane> planes) {
     if (m.own.faces.empty()) {
         throw std::invalid_argument("potflow: every face lies on a symmetry plane");
     }
-    m.on = on;
-    m.normal = normal;
+    m.map.on = on;
+    m.map.normal = normal;
 
     // Copy k reflects across the planes whose bits k has. A vertex's image across planes it lies
     // on is itself, so it takes the index of the copy without those reflections.
@@ -97,8 +97,8 @@ Mirrored mirror(const TriMesh& mesh, std::span<const Plane> planes) {
             }
             i = static_cast<std::uint32_t>(m.all.vertices.size());
             m.all.vertices.push_back(x);
-            m.source.push_back(v);
-            m.copy.push_back(static_cast<std::uint8_t>(c));
+            m.map.source.push_back(v);
+            m.map.copy.push_back(static_cast<std::uint8_t>(c));
         }
         return i;
     };
@@ -111,6 +111,24 @@ Mirrored mirror(const TriMesh& mesh, std::span<const Plane> planes) {
         }
     }
     return m;
+}
+
+void MirrorMap::pull_back(std::span<const Vec3d> all_bar, std::span<Vec3d> own_bar) const {
+    // Reflections and projections onto the planes, which are at right angles, are symmetric and
+    // commute: the transpose of reflecting a projected vertex is projecting a reflected cotangent.
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        Vec3d x = all_bar[i];
+        const std::uint32_t v = source[i];
+        for (std::size_t p = 0; p < normal.size(); ++p) {
+            if ((copy[i] >> p) & 1) {
+                x -= normal[p] * (2 * dot(x, normal[p]));
+            }
+            if ((on[v] >> p) & 1) {
+                x -= normal[p] * dot(x, normal[p]);
+            }
+        }
+        own_bar[v] += x;
+    }
 }
 
 bool symmetric(const Conditions& c, std::span<const Plane> planes) {

@@ -119,6 +119,28 @@ struct Result {
     Conditions conditions;          // what was solved for
 };
 
+// An objective's derivatives with respect to a result's outputs, for Solver::gradient: each
+// sized as the output it goes with, or left empty (or zero) where the objective ignores it.
+struct Cotangents {
+    std::vector<double> cp, cp_back, potential;  // per face
+    std::vector<Vec3d> velocity, velocity_back;  // per face
+    Vec3d force{}, moment{};
+    double dynamic_pressure = 0;
+    // Velocities in the flow, as velocity_at gives them: the points, and the objective's
+    // derivative with respect to the velocity at each.
+    std::vector<Vec3d> points, field;
+};
+
+// An objective's derivatives with respect to the design and the conditions.
+struct Gradient {
+    std::vector<Vec3d> vertices;  // per vertex of the mesh given to the Solver, before repair
+    Vec3d velocity{}, rotation{}, reference_point{};
+    double density = 0, mach = 0;
+    std::vector<Vec3d> points;  // per point of Cotangents::points
+    int iterations = 0;         // the adjoint solve's
+    double residual = 0;
+};
+
 // Facts about a solver's problem: all but panels and repair once it has solved or prepare()d. With
 // symmetry planes, the mesh's own (not its images').
 struct Stats {
@@ -160,6 +182,18 @@ public:
 
     // Velocity at points in the flow, for a result of this solver.
     std::vector<Vec3d> velocity_at(std::span<const Vec3d> points, const Result& result);
+
+    // Gradients of objectives: for each result of this solver, with cotangents[i] an objective's
+    // derivatives with respect to results[i]'s outputs, the objective's derivatives with respect
+    // to the vertices and the conditions (the chain rule through the solve: a discrete adjoint).
+    // Results that share a problem, as solve_all's conditions do, share one adjoint solve, which
+    // costs about what the solve did. These are the derivatives of the problem as discretized,
+    // with its discrete choices held: the mesh's repair, which edges shed wakes and where wakes
+    // join bodies (whose vertices' moves onto the wake count as fixed offsets), thin sheets,
+    // Neumann rows and stencils, and the fast backends' treecode lists. Exact to the solves'
+    // tolerance otherwise.
+    std::vector<Gradient> gradient(std::span<const Result> results,
+                                   std::span<const Cotangents> cotangents);
 
     // The mesh as solved (after repair, without faces on symmetry planes), whose faces the per-face
     // results follow.

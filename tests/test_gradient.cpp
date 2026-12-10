@@ -2,10 +2,12 @@
 // operators and preconditioners, and whole gradients against finite differences.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <functional>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "core/backend.hpp"
@@ -134,10 +136,10 @@ TEST_CASE("repair, mirror and wakes keep the maps back to the given mesh") {
         v.y = std::abs(v.y);
     }
     const detail::Mirrored mr = detail::mirror(half, planes);
-    REQUIRE(mr.source.size() == mr.all.vertices.size());
+    REQUIRE(mr.map.source.size() == mr.all.vertices.size());
     for (std::size_t i = 0; i < mr.all.vertices.size(); ++i) {
-        Vec3d x = mr.own.vertices[mr.source[i]];
-        if (mr.copy[i] & 1) {
+        Vec3d x = mr.own.vertices[mr.map.source[i]];
+        if (mr.map.copy[i] & 1) {
             x.y = -x.y;
         }
         CHECK(norm(mr.all.vertices[i] - x) == 0.0);
@@ -365,4 +367,246 @@ TEST_CASE("reference shape derivatives match finite differences") {
     TriMesh plate = shapes::plate(1, 2, 6, 6);
     repair(plate);
     check_shape(plate, true);
+}
+
+namespace {
+
+// An objective linear in every output of a result, with random weights: its cotangents are the
+// weights. For a mesh with sheets, the back sides' too; m field points around the body.
+struct Objective {
+    Cotangents ct;
+
+    Objective(const Result& r, std::size_t m, unsigned seed) {
+        const std::size_t n = r.cp.size();
+        const std::vector<double> x = random_vector(16 * n + 6 * m + 7, seed);
+        std::size_t k = 0;
+        const auto vec = [&] {
+            const Vec3d v{x[k], x[k + 1], x[k + 2]};
+            k += 3;
+            return v;
+        };
+        for (std::size_t i = 0; i < n; ++i) {
+            ct.cp.push_back(x[k++]);
+            ct.potential.push_back(x[k++]);
+            ct.velocity.push_back(vec());
+            if (!r.cp_back.empty()) {
+                ct.cp_back.push_back(x[k++]);
+                ct.velocity_back.push_back(vec());
+            }
+        }
+        ct.force = vec();
+        ct.moment = vec();
+        ct.dynamic_pressure = x[k++];
+        for (std::size_t p = 0; p < m; ++p) {
+            ct.points.push_back(vec() * 1.5 + Vec3d{0.5, 0, 0});
+            ct.field.push_back(vec());
+        }
+    }
+
+    double operator()(Solver& s, const Result& r) const {
+        double j = 0;
+        for (std::size_t i = 0; i < r.cp.size(); ++i) {
+            j += ct.cp[i] * r.cp[i] + ct.potential[i] * r.potential[i] +
+                 dot(ct.velocity[i], r.velocity[i]);
+            if (!ct.cp_back.empty()) {
+                j += ct.cp_back[i] * r.cp_back[i] + dot(ct.velocity_back[i], r.velocity_back[i]);
+            }
+        }
+        j += dot(ct.force, r.force) + dot(ct.moment, r.moment) +
+             ct.dynamic_pressure * r.dynamic_pressure;
+        const std::vector<Vec3d> v = s.velocity_at(ct.points, r);
+        for (std::size_t p = 0; p < v.size(); ++p) {
+            j += dot(ct.field[p], v[p]);
+        }
+        return j;
+    }
+};
+
+// Checks Solver::gradient on the reference backend against central differences: along a random
+// move of the vertices (planar_on: those on a symmetry plane y = 0 stay on it), and of each
+// condition.
+void check_gradient(const TriMesh& mesh, SolverOptions opt, const Conditions& c, std::size_t m) {
+    opt.backend = Backend::Reference;
+    opt.tolerance = 1e-13;
+    Solver solver(mesh, opt);
+    const Result r = solver.solve(c);
+    const Objective j(r, m, 31);
+    const std::vector<Gradient> gs = solver.gradient({&r, 1}, {&j.ct, 1});
+    const Gradient& g = gs[0];
+    REQUIRE(g.vertices.size() == mesh.vertices.size());
+    const auto value = [&](const TriMesh& mm, const Conditions& cc, const Objective& jj) {
+        Solver s(mm, opt);
+        return jj(s, s.solve(cc));
+    };
+    const double h = 1e-5;
+
+    // Translation: moving everything (along the symmetry plane y = 0, if any) moves nothing.
+    Vec3d sum = g.reference_point;
+    for (const Vec3d& v : g.vertices) {
+        sum += v;
+    }
+    for (const Vec3d& v : g.points) {
+        sum += v;
+    }
+    double scale = norm(g.reference_point);
+    for (const Vec3d& v : g.vertices) {
+        scale += norm(v);
+    }
+    if (!opt.symmetry_planes.empty()) {
+        sum.y = 0;
+    }
+    CHECK(norm(sum) <= 1e-9 * scale);
+
+    // The vertices.
+    const std::vector<double> d = random_vector(3 * mesh.vertices.size(), 32);
+    std::vector<Vec3d> move(mesh.vertices.size());
+    double predicted = 0;
+    for (std::size_t v = 0; v < move.size(); ++v) {
+        move[v] = {d[3 * v], d[3 * v + 1], d[3 * v + 2]};
+        if (!opt.symmetry_planes.empty() && std::abs(mesh.vertices[v].y) < 1e-9) {
+            move[v].y = 0;
+        }
+        predicted += dot(g.vertices[v], move[v]);
+    }
+    const auto moved = [&](double t) {
+        TriMesh mm = mesh;
+        for (std::size_t v = 0; v < move.size(); ++v) {
+            mm.vertices[v] += move[v] * t;
+        }
+        return value(mm, c, j);
+    };
+    CHECK(predicted == doctest::Approx((moved(h) - moved(-h)) / (2 * h)).epsilon(1e-6));
+
+    // The conditions, one at a time.
+    const auto along = [&](const char* what, double grad, const auto& change) {
+        INFO(std::string(what));
+        Conditions plus = c, minus = c;
+        change(plus, h);
+        change(minus, -h);
+        const double fd = (value(mesh, plus, j) - value(mesh, minus, j)) / (2 * h);
+        CHECK(grad == doctest::Approx(fd).epsilon(1e-6).scale(1 + std::abs(fd)));
+    };
+    const Vec3d e[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (int k = 0; k < 3; ++k) {
+        const Vec3d ek = e[k];
+        const bool off_plane = !opt.symmetry_planes.empty() && k == 1;
+        if (!off_plane) {
+            along("velocity", dot(g.velocity, ek), [&](Conditions& cc, double t) {
+                cc.velocity += ek * t;
+            });
+        }
+        if (opt.symmetry_planes.empty() || k == 1) {
+            along("rotation", dot(g.rotation, ek), [&](Conditions& cc, double t) {
+                cc.rotation += ek * t;
+            });
+        }
+        along("reference point", dot(g.reference_point, ek), [&](Conditions& cc, double t) {
+            cc.reference_point += ek * t;
+        });
+    }
+    along("density", g.density, [](Conditions& cc, double t) { cc.density += t; });
+    if (c.mach > 0) {
+        along("mach", g.mach, [](Conditions& cc, double t) { cc.mach += t; });
+    }
+
+    // The field points.
+    if (m > 0) {
+        double pp = 0;
+        Objective jm = j;
+        for (std::size_t p = 0; p < m; ++p) {
+            pp += dot(g.points[p], j.ct.field[p]);
+        }
+        const auto shifted = [&](double t) {
+            for (std::size_t p = 0; p < m; ++p) {
+                jm.ct.points[p] = j.ct.points[p] + j.ct.field[p] * t;
+            }
+            return value(mesh, c, jm);
+        };
+        CHECK(pp == doctest::Approx((shifted(h) - shifted(-h)) / (2 * h)).epsilon(1e-6));
+    }
+}
+
+}  // namespace
+
+TEST_CASE("gradients: a sphere") {
+    SolverOptions opt;
+    opt.wakes = false;
+    Conditions c;
+    c.velocity = {1, 0.2, -0.1};
+    c.rotation = {0.1, -0.2, 0.3};
+    c.reference_point = {0.1, 0.2, 0.3};
+    check_gradient(shapes::sphere(1, 1), opt, c, 3);
+}
+
+TEST_CASE("gradients: a wing with wakes") {
+    const TriMesh wing = shapes::naca_wing("2412", 1, 4, 8, 6);
+    Conditions c;
+    c.velocity = {1, 0.05, 0.1};
+    c.rotation = {0.02, -0.03, 0.01};
+    c.reference_point = {0.25, 0, 0};
+    SUBCASE("incompressible, free wakes") { check_gradient(wing, {}, c, 2); }
+    SUBCASE("Mach 0.5") {
+        c.mach = 0.5;
+        check_gradient(wing, {}, c, 2);
+    }
+    SUBCASE("a fixed wake direction") {
+        SolverOptions opt;
+        opt.wake_direction = Vec3d{1, 0, 0.05};
+        check_gradient(wing, opt, c, 0);
+    }
+}
+
+TEST_CASE("gradients: a thin plate") {
+    Conditions c;
+    c.velocity = {1, 0, 0.15};
+    c.reference_point = {0.25, 0, 0};
+    SUBCASE("incompressible") { check_gradient(shapes::plate(1, 2, 5, 4), {}, c, 2); }
+    SUBCASE("Mach 0.4") {
+        c.mach = 0.4;
+        check_gradient(shapes::plate(1, 2, 5, 4), {}, c, 2);
+    }
+}
+
+TEST_CASE("gradients: a half wing on a symmetry plane") {
+    // The wing's faces at y >= 0: its root is open, on the plane.
+    const TriMesh wing = shapes::naca_wing("2412", 1, 4, 8, 6);
+    TriMesh half;
+    half.vertices = wing.vertices;
+    for (const auto& f : wing.faces) {
+        if (std::ranges::all_of(f, [&](std::uint32_t v) { return wing.vertices[v].y >= 0; })) {
+            half.faces.push_back(f);
+        }
+    }
+    SolverOptions opt;
+    opt.symmetry_planes = {Plane{{0, 0, 0}, {0, 1, 0}}};
+    Conditions c;
+    c.velocity = {1, 0, 0.1};
+    c.rotation = {0, 0.05, 0};
+    check_gradient(half, opt, c, 2);
+}
+
+TEST_CASE("gradients: results sharing a problem share an adjoint solve") {
+    SolverOptions opt;
+    opt.backend = Backend::Reference;
+    opt.wake_direction = Vec3d{1, 0, 0};
+    opt.tolerance = 1e-12;
+    Solver solver(shapes::naca_wing("2412", 1, 4, 8, 6), opt);
+    Conditions a, b;
+    a.velocity = {1, 0, 0.1};
+    b.velocity = {1.2, 0, -0.05};
+    b.rotation = {0, 0.1, 0};
+    const Conditions cs[2] = {a, b};
+    const std::vector<Result> rs = solver.solve_all(cs);
+    const Objective ja(rs[0], 1, 41), jb(rs[1], 0, 42);
+    const Cotangents cts[2] = {ja.ct, jb.ct};
+    const std::vector<Gradient> both = solver.gradient(rs, cts);
+    for (int i = 0; i < 2; ++i) {
+        const Gradient one = solver.gradient({&rs[i], 1}, {&cts[i], 1})[0];
+        double err = norm(one.velocity - both[i].velocity), size = norm(one.velocity);
+        for (std::size_t v = 0; v < one.vertices.size(); ++v) {
+            err += norm(one.vertices[v] - both[i].vertices[v]);
+            size += norm(one.vertices[v]);
+        }
+        CHECK(err <= 1e-9 * size);
+    }
 }
