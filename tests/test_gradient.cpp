@@ -777,6 +777,8 @@ namespace {
 // <A x, y> against <x, A^T y> for a backend's operators and its flow field. The field's terms
 // are each a float kernel's, some of them near-singular (points near the panels), where float
 // rounding leaves a few parts in a million: to field_eps.
+// The adjoint operators against the operators by the dot-product test, and with field_eps above 0
+// the flow field's transpose against the flow field.
 void check_transposes(detail::Backend& be, std::size_t n, double eps, double field_eps = 2e-5) {
     const int k = 2;
     const std::vector<double> x = random_vector(n * k, 7), y = random_vector(n * k, 8);
@@ -797,6 +799,9 @@ void check_transposes(detail::Backend& be, std::size_t n, double eps, double fie
     be.source(x.data(), ax.data(), k);
     be.source_transposed(y.data(), aty.data(), k);
     close(dot(ax, y), dot(x, aty), ax, y);
+    if (field_eps <= 0) {
+        return;
+    }
 
     std::vector<Vec3d> pts, w;
     const std::vector<double> r = random_vector(6 * 300, 9);
@@ -826,7 +831,13 @@ void check_transposes(detail::Backend& be, std::size_t n, double eps, double fie
 
 }  // namespace
 
-TEST_CASE("CPU adjoint operators are the transposes") {
+namespace {
+
+// The geometries the adjoint operators are checked on: a wing (Neumann rows near its trailing
+// edge), a thin plate (sheets), a half wing on a symmetry plane (mirror images) and a long wing
+// (strip clusters far from targets, with the treecode), with wakes.
+template <class Check>
+void transposes_cases(Check&& check) {
     struct Case {
         const char* what;
         TriMesh mesh;
@@ -844,6 +855,7 @@ TEST_CASE("CPU adjoint operators are the transposes") {
     cases.push_back({"wing", wing, false});
     cases.push_back({"plate", shapes::plate(1, 2, 12, 10), false});
     cases.push_back({"half wing", half, true});
+    cases.push_back({"long wing", shapes::naca_wing("0012", 1, 16, 6, 64), false});
     for (Case& c : cases) {
         repair(c.mesh);
         TriMesh mesh = c.mesh;
@@ -862,23 +874,35 @@ TEST_CASE("CPU adjoint operators are the transposes") {
             INFO(std::string(c.what), " theta ", theta);
             detail::BackendOptions bo;
             bo.tree_theta = theta;
-            const auto be = detail::make_cpu_backend(geo, bo);
-            check_transposes(*be, geo.unknowns(), 2e-7);
-            if (theta == 0) {  // the block preconditioner's transpose
-                const detail::BlockOperator m = be->preconditioner(1.0);
-                const detail::BlockOperator mt = be->preconditioner_transposed(1.0);
-                REQUIRE(m);
-                REQUIRE(mt);
-                const std::size_t n = geo.unknowns();
-                const std::vector<double> x = random_vector(2 * n, 12);
-                const std::vector<double> y = random_vector(2 * n, 13);
-                std::vector<double> mx(2 * n), mty(2 * n);
-                m(x.data(), mx.data(), 2);
-                mt(y.data(), mty.data(), 2);
-                CHECK(dot(mx, y) == doctest::Approx(dot(x, mty)).epsilon(1e-5));
-            }
+            check(geo, bo);
         }
     }
+}
+
+}  // namespace
+
+// The block preconditioner's transpose against it, by the dot-product test.
+void check_preconditioner_transposed(detail::Backend& be, std::size_t n) {
+    const detail::BlockOperator m = be.preconditioner(1.0);
+    const detail::BlockOperator mt = be.preconditioner_transposed(1.0);
+    REQUIRE(m);
+    REQUIRE(mt);
+    const std::vector<double> x = random_vector(2 * n, 12);
+    const std::vector<double> y = random_vector(2 * n, 13);
+    std::vector<double> mx(2 * n), mty(2 * n);
+    m(x.data(), mx.data(), 2);
+    mt(y.data(), mty.data(), 2);
+    CHECK(dot(mx, y) == doctest::Approx(dot(x, mty)).epsilon(1e-5));
+}
+
+TEST_CASE("CPU adjoint operators are the transposes") {
+    transposes_cases([](const detail::Geometry& geo, const detail::BackendOptions& bo) {
+        const auto be = detail::make_cpu_backend(geo, bo);
+        check_transposes(*be, geo.unknowns(), 2e-7);
+        if (bo.tree_theta == 0.0) {
+            check_preconditioner_transposed(*be, geo.unknowns());
+        }
+    });
 }
 
 namespace {
