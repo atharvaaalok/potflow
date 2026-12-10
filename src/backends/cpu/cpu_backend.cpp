@@ -402,7 +402,7 @@ public:
             out.points[p] += gx_points[p];
             torque += cross(seeds.points[p] - x0, gx_points[p]);
         }
-        if (ns == 0) {
+        if (ns == 0 || !seeds.direction) {
             return;
         }
         std::vector<Vec3d> v(std::max(at.size(), seeds.m));

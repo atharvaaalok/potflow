@@ -403,6 +403,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         seeds.points = st.at.data();
         seeds.points_g = st.at_b.data();
         seeds.m = st.at.size();
+        seeds.direction = !options.wake_direction;
         detail::ShapeGradient sg;
         sg.panel.assign(3 * all, Vec3d{});
         sg.strip.assign(2 * strips, Vec3d{});

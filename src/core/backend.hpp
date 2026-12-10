@@ -46,6 +46,7 @@ struct AdjointSeeds {
     const Vec3d* points = nullptr;   // m field points, as Backend::velocity takes them (q)
     const Vec3d* points_g = nullptr;  // m: the weight of g at each
     std::size_t m = 0;
+    bool direction = true;  // whether ShapeGradient::direction is wanted (else it may stay zero)
 };
 
 // The derivatives Backend::shape adds to: with respect to each panel's vertices (v0, v1, v2; mirror
