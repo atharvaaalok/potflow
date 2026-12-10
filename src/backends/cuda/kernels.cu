@@ -1201,7 +1201,11 @@ extern "C" __global__ void __launch_bounds__(kGroup)
                      const float* __restrict__ sigma, const float* __restrict__ sw,
                      const StripRecord* __restrict__ strips, double* __restrict__ v, Params prm,
                      FieldArgs fa, FieldMap map) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, S = fa.stride;
+    // Warp w of block b takes group w * blocks + b: neighbouring groups, often alike in their work
+    // (points about the body, near many panels, take a hundred times the mean), go to different
+    // blocks, so no block's warps take them all (aircraft, a million points: 6.5 -> 6.0 ms).
+    const unsigned group = threadIdx.x / 32 * gridDim.x + blockIdx.x;
+    const unsigned i = group * 32 + threadIdx.x % 32, S = fa.stride;
     if (i >= S) {
         return;  // S is a multiple of 32: whole warps return
     }
@@ -1238,6 +1242,31 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             count = 0;
         }
     };
+    // The exact kernels a warp at a time: the (panel, lane) pairs that need them queue here, and
+    // each 32 of them go one to a lane, so that the few lanes near a panel do not hold their warp
+    // panel by panel (aircraft, a million points: 6.0 -> 4.9 ms). Their sums: exact, per lane.
+    const unsigned wq = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ unsigned queue[kGroup / 32][64];
+    __shared__ double exact[kGroup / 32][3][32];
+    exact[wq][0][lane] = exact[wq][1][lane] = exact[wq][2][lane] = 0.0;
+    unsigned queued = 0;
+    const auto flush = [&](unsigned n) {  // the first n (at most 32) pairs queued
+        const unsigned e = queue[wq][min(lane, n - 1)], owner = e & 31u, j = e >> 5;
+        Target to{};
+        to.x = __shfl_sync(0xffffffffu, tg.x, owner), to.y = __shfl_sync(0xffffffffu, tg.y, owner);
+        to.z = __shfl_sync(0xffffffffu, tg.z, owner);
+        to.xl = __shfl_sync(0xffffffffu, tg.xl, owner);
+        to.yl = __shfl_sync(0xffffffffu, tg.yl, owner);
+        to.zl = __shfl_sync(0xffffffffu, tg.zl, owner);
+        to.far_scale = 1.0f;
+        if (lane < n) {
+            const V3<float> v = near_velocity(panels, j, __ldg(&mu[j]), __ldg(&sigma[j]), to);
+            atomicAdd(&exact[wq][0][owner], static_cast<double>(v.x));
+            atomicAdd(&exact[wq][1][owner], static_cast<double>(v.y));
+            atomicAdd(&exact[wq][2][owner], static_cast<double>(v.z));
+        }
+        __syncwarp();
+    };
     int stack[64];
     int top = 0;
     stack[top++] = 0;
@@ -1266,9 +1295,20 @@ extern "C" __global__ void __launch_bounds__(kGroup)
                 V3<float> v = pf::solid_angle_grad_far(t, c, area) * m -
                               pf::source_grad_far(t, c, __ldg(&fa.area[j])) * sg;
                 const bool is_near = pf::dot(r, r) <= pj.far2;
-                if (__any_sync(0xffffffffu, is_near)) {
+                if (const unsigned near = __ballot_sync(0xffffffffu, is_near); near != 0) {
                     if (is_near) {
-                        v = near_velocity(panels, j, m, sg, tg);
+                        queue[wq][queued + __popc(near & ((1u << lane) - 1u))] = j << 5 | lane;
+                        v = make_v3(0.0f, 0.0f, 0.0f);
+                    }
+                    queued += static_cast<unsigned>(__popc(near));
+                    __syncwarp();
+                    if (queued >= 32) {
+                        flush(32);
+                        queued -= 32;
+                        if (lane < queued) {
+                            queue[wq][lane] = queue[wq][32 + lane];
+                        }
+                        __syncwarp();
                     }
                 }
                 add(v);
@@ -1278,6 +1318,10 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             stack[top++] = __ldg(&fa.left[a]);
         }
     }
+    if (queued > 0) {
+        flush(queued);
+    }
+    acc[0] += exact[wq][0][lane], acc[1] += exact[wq][1][lane], acc[2] += exact[wq][2][lane];
     // The strips' tree likewise, far from the ray from a cluster's centre along the wake.
     const V3<float> e = v3(prm.dir);
     const float* f = fa.frame;
