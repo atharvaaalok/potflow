@@ -115,7 +115,19 @@ theta = 0.4 by default, or when that holds for the ball about each of the tree's
 in the group (a group that straddles two distant subtrees, such as the last plain rows and the
 first Neumann rows, would otherwise sum most of the mesh directly); panels in no such cluster are
 summed directly, exactly or as points as above. The truncation error is O(theta^(p + 1)) relative
-to the cluster's influence.
+to the cluster's influence. NVIDIA GPUs build these lists themselves, a warp per group walking the
+tree with the same tests in float: a pass counts each group's lists and a second writes them.
+
+Wake strips have a tree of their own, over their trailing edges, with expansions in the frame
+(u1, u2, e) where they stream along z = e. A strip of unit doublet strength sheds a line of doublets
+from each point of its edge, and a semi-infinite line source integrates to G = -ln(R - z); a
+cluster's potential at x = c + r is sum_k b_k(r) m_k, with b_k the Taylor coefficients of G(r - h)
+(generated with the panels' expansion) and m_k the moments of the doublet layer along its strips'
+edges, of normal l x e. The series converges with the cluster's radius over x's distance from the
+ray c + s e, s >= 0, which takes the place of d in the test above, at half the opening angle:
+downstream the strips look like lines of two-dimensional doublets, whose expansions err about 3.5
+times as much as a panel cluster's at the same ratio. Each strip's unit moments about each of its
+clusters' centres are tabulated once, so a cluster's moments for any strengths are a weighted sum.
 
 On a NACA 0012 wing of 128,636 panels at 4 degrees, against exact integrals for every pair (M4 Max
 GPU), the lift coefficient is within 1.5e-4 (direct sums with point forms from 10 radii: 9.2e-4)
@@ -130,14 +142,21 @@ command line's `--accuracy high`) costs about 40% more on CPUs and 36-55% on the
 
 Field points (`velocity_at`) take the treecode at any mesh size, as they far outnumber the panels:
 below the solve's threshold the backend builds a tree for them alone. They are sorted along a
-Z-curve (Morton keys about one cell per point and three levels finer, by a parallel radix sort) and
-taken in groups of 32. A group's parts are its runs of points within one cell of the curve's
-octree, and a cluster acts on the group when the test above holds for the ball about the group or
-about each of its parts. The CPU builds each group's list as for targets. GPUs walk the tree per
-warp or SIMD-group instead, each lane finding its part's ball by warp reductions, so all lanes take
-the same branch and the results match the CPU's. A cluster's moments for the field are its doublet
-layer's less its source layer's, and the velocity is the gradient of the expansion. Wake strips
-are summed directly.
+Z-curve (Morton keys about one cell per point and three levels finer, by a parallel radix sort, on
+the GPU itself on NVIDIA GPUs) and taken in groups of 32. A group's parts are its runs of points
+within one cell of the curve's octree, and a cluster acts on the group when the test above holds
+for the ball about the group or about each of its parts. The CPU builds each group's list as for
+targets. GPUs walk the tree per warp or SIMD-group instead, each lane finding its part's ball by
+warp reductions, so all lanes take the same branch, as the CPU's lists would. A cluster's moments
+for the field are its doublet layer's less its source layer's, in one upward pass on GPUs, and the
+velocity is the gradient of the expansion; the wake strips act through their tree likewise. The
+points' frame (the body's origin, the compressibility stretch) and the velocity's (the onset flow
+and the rotation) are affine maps that each backend folds into its own passes over the points.
+
+Groups of points about the body can take a hundred times the mean group's work, near thousands of
+panels, and they come in runs of neighbours along the curve. GPUs give each warp of a thread block
+groups far apart, and queue the exact kernels of panels near only some of a warp's points until 32
+can run one to a lane, rather than holding the warp panel by panel while its other lanes wait.
 
 ## Neumann rows: thin sheets and trailing edges
 
