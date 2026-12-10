@@ -532,11 +532,10 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
     const Vec3d ref = c.reference_point - g.origin;
     std::vector<double> sigma(n);
     impl_->sources(c, sigma.data());
-    std::vector<Vec3d> local(points.size()), at(points.size()), grad(points.size());
-    for (std::size_t i = 0; i < points.size(); ++i) {
-        local[i] = points[i] - g.origin;
-        at[i] = impl_->to_solved_point(local[i]);
-    }
+    std::vector<Vec3d> at(points.size()), grad(points.size());
+    detail::parallel_for(points.size(), [&](std::size_t i) {
+        at[i] = impl_->to_solved_point(points[i] - g.origin);
+    });
     // The potential of the problem solved: beta times the physical one.
     std::vector<double> mu;
     if (impl_->mach > 0) {
@@ -547,9 +546,9 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
     }
     impl_->backend->velocity(at.data(), at.size(), mu.empty() ? result.potential.data() : mu.data(),
                              sigma.data(), grad.data());
-    for (std::size_t i = 0; i < points.size(); ++i) {
-        grad[i] = Impl::onset(c, local[i], ref) + impl_->to_physical(grad[i] * kInv4Pi);
-    }
+    detail::parallel_for(points.size(), [&](std::size_t i) {
+        grad[i] = Impl::onset(c, points[i] - g.origin, ref) + impl_->to_physical(grad[i] * kInv4Pi);
+    });
     return grad;
 }
 
