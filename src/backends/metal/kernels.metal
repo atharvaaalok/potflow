@@ -40,6 +40,9 @@ struct Params {
     uint out;      // its outputs' offset in buffer 7, splits x K x stride (operators)
     uint stride;   // its targets (operators); field points' arrays (velocity)
     float theta;   // the treecode's opening angle (velocity)
+    float frame[9];     // rows u1, u2, e of the strips' frame, where the wake streams along z
+    uint strip_nodes;   // strip clusters
+    float strip_theta;  // their opening angle (velocity)
 };
 
 constant uint K [[function_constant(0)]];  // right-hand sides per pass
@@ -507,6 +510,63 @@ struct SourceAt {
     float operator()(uint j) const { return source_at(panels[j], area[j], j, i, t); }
 };
 
+// The strips' frame: its rows, and v in it.
+struct Frame {
+    float3 u1, u2, e;
+    V3<float> to(float3 v) const {
+        return make_v3(metal::dot(u1, v), metal::dot(u2, v), metal::dot(e, v));
+    }
+    float3 from(V3<float> v) const { return u1 * v.x + u2 * v.y + e * v.z; }
+};
+
+inline Frame frame(constant Params& prm) {
+    return Frame{float3(prm.frame[0], prm.frame[1], prm.frame[2]),
+                 float3(prm.frame[3], prm.frame[4], prm.frame[5]),
+                 float3(prm.frame[6], prm.frame[7], prm.frame[8])};
+}
+
+// Adds group g's wake strips at t into acc: its strip clusters' expansions (moments sm, (vector,
+// node, term)), values or at Neumann rows derivatives along q, and its near strips directly. sl
+// holds, for G groups: far offsets (G + 1), near offsets (G + 1), then the lists, the offsets
+// counting from sl.
+inline void add_strip_tree(thread float2* acc, thread float* part, device const float4* sc,
+                           device const uint* sl, device const float* sm,
+                           device const StripRecord* strips, device const float* sw,
+                           constant Params& prm, uint g, Target t) {
+    const uint groups = prm.npad / kTreeGroup;
+    const Frame f = frame(prm);
+    const V3<float> q = f.to(t.q);
+    for (uint k = sl[g]; k < sl[g + 1]; ++k) {
+        const uint a = sl[k];
+        const float3 rw = t.t - sc[a].xyz;
+        const V3<float> r = f.to(rw);
+        const float inv_r = metal::precise::rsqrt(metal::dot(rw, rw));
+        const pf::Taylor<float> ak = t.neumann ? pf::strip_taylor_derivative(r, inv_r, q)
+                                               : pf::strip_taylor(r, inv_r);
+        for (uint c = 0; c < K; ++c) {
+            device const float* m = sm + (c * prm.strip_nodes + a) * pf::kExpansionTerms;
+            float v = 0.0f;
+            for (uint i = 1; i < pf::kExpansionTerms; ++i) {  // no monopole moment
+                v = metal::fma(ak.a[i], m[i], v);
+            }
+            part[c] += v;
+        }
+    }
+    const V3<float> e = v3(prm.dir);
+    for (uint k = sl[groups + 1 + g]; k < sl[groups + 2 + g]; k += 2) {
+        for (uint w = sl[k]; w < sl[k + 1]; ++w) {
+            const float om = strip_at(t, strips[w], e);
+            for (uint c = 0; c < K; ++c) {
+                part[c] = metal::fma(om, sw[c * prm.strips + w], part[c]);
+            }
+        }
+    }
+    for (uint c = 0; c < K; ++c) {
+        acc[c] = add_ff(acc[c], part[c]);
+        part[c] = 0.0f;
+    }
+}
+
 kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
                           device const float* tx [[buffer(1)]],
                           device const float* ty [[buffer(2)]],
@@ -523,6 +583,9 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
                           device const float4* qn [[buffer(15)]],
                           device const float4* tlo [[buffer(16)]],
                           device const PanelLo* lo [[buffer(17)]],
+                          device const float4* strip_centre [[buffer(18)]],
+                          device const uint* strip_lists [[buffer(19)]],
+                          device const float* strip_moments [[buffer(20)]],
                           uint2 gid [[thread_position_in_grid]],
                           uint2 groups [[threadgroups_per_grid]]) {
     const TreeLists tl{centre, far_offset, far, near_offset, near, moments};
@@ -537,16 +600,7 @@ kernel void pf_apply_tree(device const PanelRecord* panels [[buffer(0)]],
     add_clusters(acc, part, tl, g, p, P, t, prm.nodes);
     add_near(acc, part, tl, g, p, P, prm.n, s, DoubletAt{panels, lo, i, t});
     if (p == 0 && prm.strips > 0) {
-        const V3<float> e = v3(prm.dir);
-        for (uint w = 0; w < prm.strips; ++w) {
-            const float om = strip_at(t, strips[w], e);
-            for (uint c = 0; c < K; ++c) {
-                part[c] = metal::fma(om, sw[c * prm.strips + w], part[c]);
-            }
-        }
-        for (uint c = 0; c < K; ++c) {
-            acc[c] = add_ff(acc[c], part[c]);
-        }
+        add_strip_tree(acc, part, strip_centre, strip_lists, strip_moments, strips, sw, prm, g, t);
     }
     for (uint c = 0; c < K; ++c) {
         y[prm.out + (p * K + c) * prm.stride + i - prm.first] = acc[c];
@@ -741,7 +795,8 @@ kernel void pf_velocity(device const PanelRecord* panels [[buffer(0)]],
 // gradient of its expansion (moments: the doublet layer's less the source layer's) when it is far
 // from the ball about the group's points, or from each of the balls about its parts' (as
 // group_lists decides); a leaf that is not, panel by panel with the operators' SIMD-group vote;
-// and every wake strip directly. Results go to the points' own order.
+// and the strips' tree likewise (strip clusters by their expansions' gradients, leaves strip by
+// strip). Results go to the points' own order.
 inline V3<float> panel_velocity(device const PanelRecord& p, float a, float mu, float sigma,
                                 float3 th, float3 tl) {
     const V3<float> area = v3(p.area);
@@ -787,6 +842,10 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
                              device const uint* order [[buffer(13)]],
                              device const float* moments [[buffer(14)]],
                              device const uchar* parts_of [[buffer(18)]],
+                             device const float4* strip_centre [[buffer(19)]],
+                             device const int2* strip_child [[buffer(20)]],
+                             device const uint2* strip_range [[buffer(21)]],
+                             device const float* strip_moments [[buffer(22)]],
                              uint i [[thread_position_in_grid]]) {
     const uint S = prm.stride;  // a multiple of kTreeGroup: whole SIMD-groups take part
     if (i >= S) {
@@ -836,11 +895,38 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
             stack[top++] = left[a];
         }
     }
-    add_part(acc, part, count, true);
+    // The strips' tree likewise, far from the ray from a cluster's centre along the wake.
+    const Frame f = frame(prm);
     const V3<float> e = v3(prm.dir);
-    for (uint w = 0; w < prm.strips; ++w) {
-        const V3<float> da = v3((f3(strips[w].a) - th) + (f3(strips[w].a_lo) - tl));
-        part = part + pf::solid_angle_strip_grad_r(da, v3(f3(strips[w].l)), e) * sw[w];
+    top = prm.strip_nodes > 0 ? 1 : 0;
+    stack[0] = 0;
+    while (top > 0) {
+        const int a = stack[--top];
+        const float4 cr = strip_centre[a];
+        const float3 vb = b.xyz - cr.xyz, vp = p.xyz - cr.xyz;
+        const float ub = metal::dot(vb, f.e), up = metal::dot(vp, f.e);
+        const float db = metal::length(ub > 0.0f ? vb - f.e * ub : vb);
+        const float dp = metal::length(up > 0.0f ? vp - f.e * up : vp);
+        if (cr.w <= prm.strip_theta * (db - b.w) ||
+            metal::simd_all(cr.w <= prm.strip_theta * (dp - p.w))) {
+            const float3 rw = th - cr.xyz;
+            const V3<float> gr = pf::strip_expansion_gradient(
+                f.to(rw), metal::precise::rsqrt(metal::dot(rw, rw)),
+                strip_moments + uint(a) * pf::kExpansionTerms);
+            const float3 gw = f.from(gr);
+            part = part + make_v3(gw.x, gw.y, gw.z);
+            add_part(acc, part, count, false);
+        } else if (strip_child[a].x < 0) {
+            const uint2 rg = strip_range[a];
+            for (uint w = rg.x; w < rg.y; ++w) {
+                const V3<float> da = v3((f3(strips[w].a) - th) + (f3(strips[w].a_lo) - tl));
+                part = part + pf::solid_angle_strip_grad_r(da, v3(f3(strips[w].l)), e) * sw[w];
+                add_part(acc, part, count, false);
+            }
+        } else {
+            stack[top++] = strip_child[a].y;
+            stack[top++] = strip_child[a].x;
+        }
     }
     add_part(acc, part, count, true);
     if (i < prm.m) {

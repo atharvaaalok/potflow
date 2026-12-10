@@ -38,6 +38,9 @@ struct Params {
     float dir[3];
     std::uint32_t nodes, first, out, stride;
     float theta;
+    float frame[9];
+    std::uint32_t strip_nodes;
+    float strip_theta;
 };
 
 // The device and compiled pipelines, made once per process: compiling takes a few hundred ms.
@@ -178,6 +181,18 @@ public:
             leaf_range_ = buffer(t.leaf_range.data(), t.leaf_range.size() * sizeof(std::uint32_t));
             level_ = buffer(t.level.data(), t.level.size() * sizeof(std::uint32_t));
             params_.nodes = static_cast<std::uint32_t>(t.nodes);
+            // The strip lists as one array: far offsets, near offsets, far, near.
+            const std::size_t groups = t.strip_far_offset.size() - 1;
+            std::vector<std::uint32_t> sl(2 * (groups + 1));
+            const auto base_far = static_cast<std::uint32_t>(sl.size());
+            const auto base_near = static_cast<std::uint32_t>(base_far + t.strip_far.size());
+            for (std::size_t q = 0; q <= groups; ++q) {
+                sl[q] = base_far + t.strip_far_offset[q];
+                sl[groups + 1 + q] = base_near + t.strip_near_offset[q];
+            }
+            sl.insert(sl.end(), t.strip_far.begin(), t.strip_far.end());
+            sl.insert(sl.end(), t.strip_near.begin(), t.strip_near.end());
+            strip_lists_ = buffer(sl.data(), sl.size() * sizeof(std::uint32_t));
             tree_splits_ = kTreeSplits;
         }
         // Small problems split each target's panel sum over several thread groups, so that the
@@ -246,9 +261,13 @@ public:
             if (tree_) {
                 ensure(out_, out_floats(kk, tree_splits_) * sizeof(float));
                 ensure_moments(kk);
+                strip_moments(d_, *tree_, sw, kk,
+                              floats(strip_moments_, static_cast<std::size_t>(kk) *
+                                                         tree_->strip_nodes * kTreeTerms + 1));
                 run_tree(&Pipelines::apply_tree, kk, true,
                          {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
-                          far_, near_offset_, near_, moments_});
+                          far_, near_offset_, near_, moments_, nil, nil, nil, strip_centre_,
+                          strip_lists_, strip_moments_});
                 scatter(kk, y + off, tree_splits_);
                 continue;
             }
@@ -325,11 +344,15 @@ private:
         }
         ensure(field_part_, fp.mpad);
         std::memcpy(field_part_.contents, fp.part.data(), fp.mpad);
+        strip_moments(d_, t, static_cast<const float*>(sw_.contents), 1,
+                      floats(strip_moments_, t.strip_nodes * kTreeTerms + 1));
         params_.stride = static_cast<std::uint32_t>(fp.mpad);
         params_.theta = static_cast<float>(t.theta);
+        params_.strip_theta = static_cast<float>(t.theta * kStripTheta);
         run(dev_.velocity_tree, nullptr, static_cast<int>(fp.mpad), 1,
             {panels_, points_, s_, sigma_, sw_, strips_, area_, out_, nil, centre_, left_, right_,
-             range_, field_order_, field_moments_, nil, nil, nil, field_part_});
+             range_, field_order_, field_moments_, nil, nil, nil, field_part_, strip_centre_,
+             strip_child_, strip_range_, strip_moments_});  // 15-17: the targets' (run)
     }
 
     // The clusters on the GPU, for the operators' kernels and the flow field's tree walk: centres
@@ -345,6 +368,21 @@ private:
         }
         range_ = buffer(range.data(), range.size() * sizeof(std::uint32_t));
         area_ = buffer(d_.area.data(), d_.area.size() * sizeof(float));
+        // The strips' clusters (one bound but unread without strips) and their frame.
+        const std::size_t sn = std::max<std::size_t>(1, t.strip_nodes);
+        std::vector<float> sc(t.strip_center);
+        std::vector<std::int32_t> child(2 * sn, -1);
+        std::vector<std::uint32_t> srange(t.strip_range);
+        sc.resize(4 * sn), srange.resize(2 * sn);
+        for (std::size_t a = 0; a < t.strip_nodes; ++a) {
+            child[2 * a] = t.strip_left[a];
+            child[2 * a + 1] = t.strip_right[a];
+        }
+        strip_centre_ = buffer(sc.data(), sc.size() * sizeof(float));
+        strip_child_ = buffer(child.data(), child.size() * sizeof(std::int32_t));
+        strip_range_ = buffer(srange.data(), srange.size() * sizeof(std::uint32_t));
+        std::memcpy(params_.frame, t.frame, sizeof(params_.frame));
+        params_.strip_nodes = static_cast<std::uint32_t>(t.strip_nodes);
     }
 
     // The tree for the flow field: the operators', else one of its own without their lists, made
@@ -567,6 +605,8 @@ private:
     id<MTLBuffer> basis_ = nil, leaves_ = nil, leaf_range_ = nil, left_ = nil, right_ = nil;
     id<MTLBuffer> level_ = nil;
     id<MTLBuffer> range_ = nil, field_order_ = nil, field_moments_ = nil, field_part_ = nil;
+    id<MTLBuffer> strip_centre_ = nil, strip_child_ = nil, strip_range_ = nil, strip_lists_ = nil;
+    id<MTLBuffer> strip_moments_ = nil;
     std::vector<double> work_;  // tree_moments' scratch
 };
 
