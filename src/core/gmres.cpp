@@ -124,17 +124,43 @@ public:
         }
     }
 
+    // Without the product for systems whose x is zero, as every cold start's is. A start that
+    // leaves more residual than zero would (a warm start from a different problem's solution) is
+    // dropped for zero.
     void restart(std::span<const int> systems, double* beta) override {
-        batch_apply(systems, [this](int s) { return x_ + static_cast<std::size_t>(s) * n_; },
-                    false);
-        for (std::size_t q = 0; q < systems.size(); ++q) {
+        std::vector<int> nonzero;
+        for (const int s : systems) {
+            const double* x = x_ + static_cast<std::size_t>(s) * n_;
+            if (std::any_of(x, x + n_, [](double v) { return v != 0; })) {
+                nonzero.push_back(s);
+            }
+        }
+        if (!nonzero.empty()) {
+            batch_apply(nonzero, [this](int s) { return x_ + static_cast<std::size_t>(s) * n_; },
+                        false);
+        }
+        for (std::size_t q = 0, m = 0; q < systems.size(); ++q) {
             const auto s = static_cast<std::size_t>(systems[q]);
             double* r = V_[s].data();
             const double* b = b_ + s * n_;
-            for (std::size_t i = 0; i < n_; ++i) {
-                r[i] = b[i] - out_[q * n_ + i];
+            const bool applied = m < nonzero.size() && nonzero[m] == systems[q];
+            if (applied) {
+                for (std::size_t i = 0; i < n_; ++i) {
+                    r[i] = b[i] - out_[m * n_ + i];
+                }
+                ++m;
+            } else {
+                std::copy_n(b, n_, r);
             }
             beta[q] = std::sqrt(dot(n_, r, r));
+            if (applied) {
+                const double bnorm = std::sqrt(dot(n_, b, b));
+                if (beta[q] > bnorm) {
+                    std::fill_n(x_ + s * n_, n_, 0.0);
+                    std::copy_n(b, n_, r);
+                    beta[q] = bnorm;
+                }
+            }
             scale(r, beta[q]);
         }
     }
