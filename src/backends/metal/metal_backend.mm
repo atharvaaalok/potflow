@@ -754,7 +754,7 @@ private:
                 [enc setBuffer:tz_ offset:0 atIndex:7];
                 [enc setBuffer:panels_ offset:0 atIndex:9];
                 [enc setBuffer:lo_ offset:0 atIndex:10];
-                [enc setBuffer:area_ offset:0 atIndex:11];
+                [enc setBuffer:bound(area_) offset:0 atIndex:11];
                 bind_targets(enc);
                 const auto gather = [&](NSString* name, const Chunks& c, id<MTLBuffer> items,
                                         id<MTLBuffer> out) {
@@ -910,18 +910,15 @@ private:
             for (id<MTLBuffer> b : std::initializer_list<id<MTLBuffer>>{
                      panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
                      far_, near_offset_, near_, moments_}) {
-                if (b != nil) {
-                    [enc setBuffer:b offset:0 atIndex:index];
+                if (index != 8) {
+                    [enc setBuffer:bound(b) offset:0 atIndex:index];
                 }
                 ++index;
             }
             index = 18;
             for (id<MTLBuffer> b :
                  {strip_centre_, strip_lists_, strip_moments_, sigma_, a.lambda, area_}) {
-                if (b != nil) {
-                    [enc setBuffer:b offset:0 atIndex:index];
-                }
-                ++index;
+                [enc setBuffer:bound(b) offset:0 atIndex:index++];
             }
             dispatch(
                 enc, [&](bool sheets) { return dev_.adjoint(@"pf_shape_targets", 1, sheets); }, 9,
@@ -932,7 +929,7 @@ private:
             [enc setBuffer:ty_ offset:0 atIndex:6];
             [enc setBuffer:tz_ offset:0 atIndex:7];
             [enc setBuffer:panels_ offset:0 atIndex:9];
-            [enc setBuffer:area_ offset:0 atIndex:11];
+            [enc setBuffer:bound(area_) offset:0 atIndex:11];
             [enc setBuffer:s_ offset:0 atIndex:12];
             [enc setBuffer:sigma_ offset:0 atIndex:13];
             encode_chunks(enc, @"pf_shape_sources", 1, a.near, a.near_range, a.shape_out);
@@ -1131,6 +1128,9 @@ private:
         return static_cast<float*>(b.contents);
     }
 
+    // b, or for an argument a kernel does not read without it (the dense operators have no tree),
+    // a placeholder: Metal wants every argument bound.
+    id<MTLBuffer> bound(id<MTLBuffer> b) const { return b != nil ? b : panels_; }
 
     // The buffers every target kernel may read: Neumann vectors (15), the targets' rounding errors
     // (16) and the panels' (17).
