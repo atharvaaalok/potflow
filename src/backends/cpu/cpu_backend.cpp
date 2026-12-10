@@ -241,7 +241,7 @@ public:
         // The operators.
         std::vector<double> gt(3 * m, 0.0), gq(3 * m, 0.0), gv(9 * n, 0.0), gs(6 * ns + 1, 0.0);
         std::vector<double> tq(3 * m, 0.0);
-        std::vector<double> L, SL;
+        std::vector<double> L, SL, T, ST;  // the clusters' moments' and top terms' cotangents
         std::vector<float> mo, smo;
         cpu::ShapeSeeds op = base;
         if (ot != nullptr) {
@@ -254,13 +254,16 @@ public:
             }
             L.assign(tree_->nodes * kTreeTerms, 0.0);
             SL.assign(tree_->strip_nodes * kTreeTerms, 0.0);
+            T.assign(tree_->nodes * kTreeTop, 0.0);
+            ST.assign(tree_->strip_nodes * kTreeTop, 0.0);
         }
         if (seeds.lambda != nullptr) {
             sk.targets(d_, ot, op, gt.data(), d_.qx.empty() ? nullptr : gq.data(), tq.data());
             for (std::size_t s = 0; s < m; ++s) {
                 moment += Vec3d{tq[3 * s], tq[3 * s + 1], tq[3 * s + 2]};
             }
-            sk.sources(d_, ot, inverse_.get(), op, gv.data(), gs.data(), L.data(), SL.data());
+            sk.sources(d_, ot, inverse_.get(), op, gv.data(), gs.data(), L.data(), SL.data(),
+                       T.data(), ST.data());
         }
 
         // The flow field at the thin sheets' centroids (all of them, as Solver's finish asks for
@@ -282,11 +285,13 @@ public:
             wt[k] = seeds.g[d_.order[s]];
             self[k] = static_cast<std::int32_t>(s);
         }
-        std::vector<double> Lf, SLf;
+        std::vector<double> Lf, SLf, Tf, STf;
         const TreeCode* ft = (sheets.empty() && seeds.m == 0) ? nullptr : field_tree();
         if (ft != nullptr) {
             Lf.assign(ft->nodes * kTreeTerms, 0.0);
             SLf.assign(ft->strip_nodes * kTreeTerms, 0.0);
+            Tf.assign(ft->nodes * kTreeTop, 0.0);
+            STf.assign(ft->strip_nodes * kTreeTop, 0.0);
         }
         std::vector<float> fmo, fsmo;
         cpu::ShapeSeeds field = base;
@@ -296,12 +301,12 @@ public:
             field.strip_moments = fsmo.data();
         }
         if (!sheets.empty()) {
-            field_shape(ft, at.data(), at.size(), wt.data(), self.data(), field, gx_sheets, gv,
-                        gs, Lf, SLf, moment);
+            field_shape(ft, at.data(), at.size(), wt.data(), self.data(), field, gx_sheets, gv, gs,
+                        Lf, SLf, Tf, STf, moment);
         }
         if (seeds.m > 0) {
             field_shape(ft, seeds.points, seeds.m, seeds.points_g, nullptr, field, gx_points, gv,
-                        gs, Lf, SLf, moment);
+                        gs, Lf, SLf, Tf, STf, moment);
         }
 
         // The strips' ends' parts so far, of pairs: their moments about a, (b - a) x d/db.
@@ -312,28 +317,34 @@ public:
             moment += cross(l, Vec3d{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]});
         }
 
-        // The far field, through the moments: the operators' L weighs lambda's S sigma - A mu,
-        // the field's its velocity, A mu - S sigma.
+        // The far field, through the moments and the clusters' centres: the operators' L and T
+        // weigh lambda's S sigma - A mu, the field's its velocity, A mu - S sigma.
+        const auto less = [](std::vector<double>& x, const std::vector<double>& y) {
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                x[i] -= y[i];
+            }
+        };
         if (ot != nullptr && ft == ot) {
-            for (std::size_t i = 0; i < L.size(); ++i) {
-                L[i] -= Lf[i];
-            }
-            for (std::size_t i = 0; i < SL.size(); ++i) {
-                SL[i] -= SLf[i];
-            }
+            less(L, Lf), less(SL, SLf), less(T, Tf), less(ST, STf);
         } else if (ft != nullptr) {
-            for (double& x : Lf) {
-                x = -x;
+            for (std::vector<double>* v : {&Lf, &SLf, &Tf, &STf}) {
+                for (double& x : *v) {
+                    x = -x;
+                }
             }
-            for (double& x : SLf) {
-                x = -x;
+            for (float& x : fmo) {
+                x = -x;  // S sigma's less A mu's, as the operators'
             }
             tree_moments_shape(d_, *ft, Lf.data(), mu.data(), sigma.data(), gv.data());
             moment += strip_moments_shape(d_, *ft, SLf.data(), sw.data(), gs.data());
+            tree_centres_shape(*ft, Tf.data(), fmo.data(), gv.data());
+            strip_centres_shape(*ft, STf.data(), fsmo.data(), gs.data());
         }
         if (ot != nullptr) {
             tree_moments_shape(d_, *ot, L.data(), mu.data(), sigma.data(), gv.data());
             moment += strip_moments_shape(d_, *ot, SL.data(), sw.data(), gs.data());
+            tree_centres_shape(*ot, T.data(), mo.data(), gv.data());
+            strip_centres_shape(*ot, ST.data(), smo.data(), gs.data());
         }
 
         // Per sorted panel's vertices: the sources' side, each target (its panel's centroid) and
@@ -451,11 +462,12 @@ private:
 
     // The flow field's shape derivatives at points (in the problem solved) weighted by w, self[i]
     // the sorted panel whose centroid point i is (null: none), by tree t (dense if null): gx gets
-    // the points', gv and gs gain the sources', and Lf and SLf t's clusters'.
+    // the points', gv and gs gain the sources', and Lf, SLf, Tf and STf t's clusters'.
     void field_shape(const TreeCode* t, const Vec3d* points, std::size_t count, const Vec3d* w,
-                     const std::int32_t* self, const cpu::ShapeSeeds& seeds,
-                     std::vector<Vec3d>& gx, std::vector<double>& gv, std::vector<double>& gs,
-                     std::vector<double>& Lf, std::vector<double>& SLf, Vec3d& moment) {
+                     const std::int32_t* self, const cpu::ShapeSeeds& seeds, std::vector<Vec3d>& gx,
+                     std::vector<double>& gv, std::vector<double>& gs, std::vector<double>& Lf,
+                     std::vector<double>& SLf, std::vector<double>& Tf, std::vector<double>& STf,
+                     Vec3d& moment) {
         const cpu::ShapeKernels& sk = k_.shape();
         gx.assign(count, Vec3d{});
         if (t == nullptr) {
@@ -485,8 +497,8 @@ private:
                 gx[i] = {g[3 * i], g[3 * i + 1], g[3 * i + 2]};
                 moment += {tq[3 * i], tq[3 * i + 1], tq[3 * i + 2]};
             }
-            sk.field_sources(d_, nullptr, nullptr, f, seeds, gv.data(), gs.data(), nullptr,
-                             nullptr);
+            sk.field_sources(d_, nullptr, nullptr, f, seeds, gv.data(), gs.data(), nullptr, nullptr,
+                             nullptr, nullptr);
             return;
         }
         const FieldPoints p = sort_points(points, count);
@@ -518,7 +530,8 @@ private:
                 gx[p.order[s]] = {g[3 * k], g[3 * k + 1], g[3 * k + 2]};
                 moment += {tq[3 * k], tq[3 * k + 1], tq[3 * k + 2]};
             }
-            sk.field_sources(d_, t, &v, f, seeds, gv.data(), gs.data(), Lf.data(), SLf.data());
+            sk.field_sources(d_, t, &v, f, seeds, gv.data(), gs.data(), Lf.data(), SLf.data(),
+                             Tf.data(), STf.data());
         }
     }
 

@@ -36,6 +36,10 @@ namespace potflow::detail {
 // The expansion order p: set by the kernels' generated code (tools/gen_expansion.py).
 constexpr int kTreeOrder = pf::kExpansionOrder;
 constexpr int kTreeTerms = (kTreeOrder + 1) * (kTreeOrder + 2) * (kTreeOrder + 3) / 6;
+// Gradients take the terms to one order more for the clusters' centres (pf::TaylorExt): kTreeTop
+// of order p + 1 after the kTreeTerms.
+constexpr int kTreeExt = (kTreeOrder + 2) * (kTreeOrder + 3) * (kTreeOrder + 4) / 6;
+constexpr int kTreeTop = kTreeExt - kTreeTerms;
 constexpr std::size_t kTreeGroup = 32;  // targets per group (a GPU warp or SIMD-group)
 // Wake strips' clusters open at this fraction of theta. Downstream, where they look like lines of
 // two-dimensional doublets, their expansions err about 3.5 times as much as a panel cluster's at
@@ -45,11 +49,13 @@ constexpr std::size_t kTreeGroup = 32;  // targets per group (a GPU warp or SIMD
 constexpr double kStripTheta = 0.5;
 
 // The multi-indices k of the expansion, by order then lexicographically, and for the Taylor
-// recurrence the terms k - e_i and k - 2 e_i (kTreeTerms where they do not exist).
+// recurrence the terms k - e_i and k - 2 e_i (kTreeTerms where they do not exist); for the
+// centres' derivatives, k + e_i among the terms to order p + 1.
 struct TreeTerms {
     std::array<std::array<int, 3>, kTreeTerms> k{};
     std::array<std::array<int, 3>, kTreeTerms> minus1{};
     std::array<std::array<int, 3>, kTreeTerms> minus2{};
+    std::array<std::array<int, 3>, kTreeTerms> plus1{};
     std::array<float, kTreeTerms> c1{};  // (2m - 1) / m for the term's order m
     std::array<float, kTreeTerms> c2{};  // (m - 1) / m
 };
@@ -80,6 +86,11 @@ constexpr TreeTerms make_tree_terms() {
             k2[a] -= 2;
             t.minus1[i][a] = k1[a] >= 0 ? index(k1) : kTreeTerms;
             t.minus2[i][a] = k2[a] >= 0 ? index(k2) : kTreeTerms;
+            // In the order m + 1 block, which runs as the order m one does, k_x then k_y falling.
+            auto k3 = t.k[i];
+            k3[a] += 1;
+            const int o = m + 1, x = o - k3[0];
+            t.plus1[i][a] = o * (o + 1) * (o + 2) / 6 + x * (x + 1) / 2 + x - k3[1];
         }
         t.c1[i] = m > 0 ? static_cast<float>(2 * m - 1) / static_cast<float>(m) : 0.0f;
         t.c2[i] = m > 0 ? static_cast<float>(m - 1) / static_cast<float>(m) : 0.0f;
@@ -87,7 +98,7 @@ constexpr TreeTerms make_tree_terms() {
     return t;
 }
 inline constexpr TreeTerms kTerms = make_tree_terms();
-static_assert(kTreeTerms == pf::kExpansionTerms);
+static_assert(kTreeTerms == pf::kExpansionTerms && kTreeExt == pf::kExpansionExt);
 
 struct TreeCode {
     std::size_t nodes = 0;
@@ -95,6 +106,9 @@ struct TreeCode {
     std::vector<float> center;           // 4 per node: expansion centre, radius
     std::vector<double> radius;          // the radii, unrounded
     std::vector<std::int32_t> left, right;  // children; -1 for leaves
+    // The panels' vertices that set each centre, (the bounding box's middle): per axis the low
+    // side's then the high side's, as 3 j + k for sorted panel j's vertex k. For gradients.
+    std::vector<std::uint32_t> extreme;
     // The upward pass on CPUs: subtrees in parallel, then the nodes above them (children first);
     // on GPUs: the leaves, then the other nodes a level at a time from the deepest.
     std::vector<std::uint32_t> subtrees, top;
@@ -118,6 +132,8 @@ struct TreeCode {
     std::vector<std::int32_t> strip_left, strip_right;
     std::vector<std::uint32_t> strip_range, strip_table_offset;
     std::vector<float> strip_table;
+    std::vector<std::uint32_t>
+        strip_extreme;  // as extreme's, 2 j + e: strip j's end a (0) or b (1)
     // Per group, as far and near: strip clusters by expansion, and strip ranges strip by strip.
     std::vector<std::uint32_t> strip_far_offset, strip_far, strip_near_offset, strip_near;
 };
@@ -218,5 +234,16 @@ void tree_moments_shape(const PanelData& d, const TreeCode& t, double* L, const 
                         const float* sigma, double* gv);
 Vec3d strip_moments_shape(const PanelData& d, const TreeCode& t, const double* SL,
                           const float* sw, double* gs);
+
+// The shape derivatives through the clusters' centres, which follow the panels (bounding boxes):
+// the far field's terms' derivatives with respect to them (pf::TaylorExt), at the vertices that
+// set them, half each to the box's low and high one along each axis. Given T, the cotangents of the
+// expansions' terms of order p + 1 (kTreeTop per node) as L is of those to order p, and the
+// moments (per node, terms, floats) of sigma's source layers less mu's doublet layers, as
+// tree_moments_shape's: gv gains them. Given the strip clusters' ST and their moments of unit
+// strips weighted by sw (strip_moments'), as strip_moments_shape's: gs gains them, and as a
+// cluster's terms' moments are about its centre, they add none for the wake direction.
+void tree_centres_shape(const TreeCode& t, const double* T, const float* moments, double* gv);
+void strip_centres_shape(const TreeCode& t, const double* ST, const float* moments, double* gs);
 
 }  // namespace potflow::detail

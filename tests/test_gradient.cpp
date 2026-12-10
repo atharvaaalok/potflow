@@ -971,9 +971,45 @@ std::unique_ptr<detail::Backend> cpu_backend(const detail::Geometry& geo,
     return detail::make_cpu_backend(geo, bo);
 }
 
+// A backend's shape derivatives for seeds. Where it has the operators' terms alone, a CPU
+// backend's flow field's join them, as in Solver::gradient.
+detail::ShapeGradient shape_of(detail::Backend& be, const detail::Geometry& geo,
+                               const detail::BackendOptions& bo,
+                               const detail::AdjointSeeds& seeds) {
+    detail::ShapeGradient out;
+    out.panel.assign(3 * geo.body.count(), Vec3d{});
+    out.strip.assign(2 * geo.wake.count(), Vec3d{});
+    out.points.assign(seeds.m, Vec3d{});
+    if (be.has_gradients()) {
+        be.shape(seeds, out);
+        return out;
+    }
+    detail::AdjointSeeds operators = seeds, field = seeds;
+    operators.g = nullptr;
+    operators.m = 0;
+    be.shape(operators, out);
+    field.lambda = nullptr;
+    detail::make_cpu_backend(geo, bo)->shape(field, out);
+    return out;
+}
+
+// Every term depends on differences of positions alone (the treecode's through its clusters'
+// centres too): moving everything together changes none, so the derivatives add up to zero. Their
+// sum relative to their sizes'.
+double translation(const detail::ShapeGradient& g) {
+    Vec3d sum{};
+    double size = 0;
+    for (const std::vector<Vec3d>* v : {&g.panel, &g.strip, &g.points}) {
+        for (const Vec3d& x : *v) {
+            sum += x;
+            size += norm(x);
+        }
+    }
+    return norm(sum) / size;
+}
+
 // A fast backend's shape derivatives against the reference backend's, for random seeds (no
-// smoothness to hide a wrong pair): each part's difference relative to its size. Where the backend
-// has the operators' terms alone, a CPU backend's flow field's join them, as in Solver::gradient.
+// smoothness to hide a wrong pair): each part's difference relative to its size.
 void compare_shapes(const detail::Geometry& geo, const detail::BackendOptions& bo, double tol,
                     const MakeBackend& make = cpu_backend) {
     const auto fast = make(geo, bo);
@@ -1005,29 +1041,15 @@ void compare_shapes(const detail::Geometry& geo, const detail::BackendOptions& b
     seeds.points = points.data();
     seeds.points_g = w.data();
     seeds.m = points.size();
-    const auto run = [&](detail::Backend& be) {
-        detail::ShapeGradient out;
-        out.panel.assign(3 * geo.body.count(), Vec3d{});
-        out.strip.assign(2 * geo.wake.count(), Vec3d{});
-        out.points.assign(points.size(), Vec3d{});
-        if (be.has_gradients()) {
-            be.shape(seeds, out);
-            return out;
-        }
-        detail::AdjointSeeds operators = seeds, field = seeds;
-        operators.g = nullptr;
-        operators.m = 0;
-        be.shape(operators, out);
-        field.lambda = nullptr;
-        detail::make_cpu_backend(geo, bo)->shape(field, out);
-        return out;
-    };
     const auto ref = detail::make_reference_backend(geo);
-    const detail::ShapeGradient a = run(*ref), b = run(*fast);
+    const detail::ShapeGradient a = shape_of(*ref, geo, bo, seeds),
+                                b = shape_of(*fast, geo, bo, seeds);
     INFO(fast->name());
     CHECK(relative(a.panel, b.panel) <= tol);
     CHECK(relative(a.strip, b.strip) <= tol);
     CHECK(relative(a.points, b.points) <= tol);
+    CHECK(translation(a) <= 1e-12);
+    CHECK(translation(b) <= 1e-6);
     // The wake direction's, across it.
     const Vec3d e = geo.wake.direction;
     const auto across = [&](const Vec3d& x) { return x - e * dot(e, x); };
@@ -1214,6 +1236,53 @@ TEST_CASE("gradients on the CPU backend match the reference backend's") {
         c.velocity = {1, 0, 0.1};
         compare_gradients(shapes::plate(1, 2, 12, 10), opt, c, 5e-4);
     }
+}
+
+namespace {
+// Lift's gradient through the treecode, on a wing and on a row of small wings far apart that see
+// each other's panels and wake strips as clusters alone: a rigid move changes no force, so the
+// vertices' derivatives add up to zero. Each cluster's centre is the middle of its panels' box and
+// moves with them; holding it fixed leaves out what the expansion's last order does as it moves,
+// which at theta 0.7 left sums of 2.2e-4 and 2.7e-4 of the derivatives' sizes, against 1e-6 to
+// 4e-6 for float's rounding.
+[[maybe_unused]] void tree_rigid(Backend backend) {
+    TriMesh row;
+    const TriMesh small = shapes::naca_wing("2412", 1, 1, 16, 6);
+    for (int k = 0; k < 8; ++k) {
+        const Vec3d at{1.5 * (k % 3), 4.0 * k, 0.8 * (k % 2)};
+        const auto base = static_cast<std::uint32_t>(row.vertices.size());
+        for (const Vec3d& v : small.vertices) {
+            row.vertices.push_back(v + at);
+        }
+        for (const auto& f : small.faces) {
+            row.faces.push_back({f[0] + base, f[1] + base, f[2] + base});
+        }
+    }
+    for (const bool spread : {false, true}) {
+        SolverOptions opt;
+        opt.backend = backend;
+        opt.tree_theta = 0.7;  // the treecode at any size, and its last order large
+        Solver solver(spread ? row : shapes::naca_wing("2412", 1, 6, 32, 24), opt);
+        Conditions c;
+        c.velocity = {1, 0, 0.08};
+        const Result r = solver.solve(c);
+        Cotangents ct;
+        ct.force = {0, 0, 1};
+        const Gradient g = solver.gradient({&r, 1}, {&ct, 1})[0];
+        Vec3d sum{};
+        double size = 0;
+        for (const Vec3d& x : g.vertices) {
+            sum += x;
+            size += norm(x);
+        }
+        INFO("spread: ", spread);
+        CHECK(norm(sum) <= 2e-5 * size);
+    }
+}
+}  // namespace
+
+TEST_CASE("gradients through the treecode: a rigid move changes no force") {
+    tree_rigid(Backend::Cpu);
 }
 
 namespace {

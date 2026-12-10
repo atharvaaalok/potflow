@@ -238,16 +238,26 @@ void strip_clusters(const PanelData& d, TreeCode& t) {
         rows_total += st[a].end - st[a].begin;
     }
     t.strip_table.resize(rows_total * kTreeTerms);
+    t.strip_extreme.resize(6 * n);
     parallel_for(n, [&](std::size_t a) {
-        Vec3d lo{1e300, 1e300, 1e300}, hi{-1e300, -1e300, -1e300};
+        double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+        std::uint32_t* ex = &t.strip_extreme[6 * a];
         for (std::uint32_t j = st[a].begin; j < st[a].end; ++j) {
             const auto [p, l] = ends(j);
-            for (const Vec3d& x : {p, p + l}) {
-                lo = {std::min(lo.x, x.x), std::min(lo.y, x.y), std::min(lo.z, x.z)};
-                hi = {std::max(hi.x, x.x), std::max(hi.y, x.y), std::max(hi.z, x.z)};
+            const Vec3d b = p + l;
+            const double xs[2][3] = {{p.x, p.y, p.z}, {b.x, b.y, b.z}};
+            for (std::uint32_t e = 0; e < 2; ++e) {
+                for (int c = 0; c < 3; ++c) {
+                    if (xs[e][c] < lo[c]) {
+                        lo[c] = xs[e][c], ex[2 * c] = 2 * j + e;
+                    }
+                    if (xs[e][c] > hi[c]) {
+                        hi[c] = xs[e][c], ex[2 * c + 1] = 2 * j + e;
+                    }
+                }
             }
         }
-        const Vec3d mid = (lo + hi) * 0.5;
+        const Vec3d mid = (Vec3d{lo[0], lo[1], lo[2]} + Vec3d{hi[0], hi[1], hi[2]}) * 0.5;
         float* ca = &t.strip_center[4 * a];
         ca[0] = static_cast<float>(mid.x), ca[1] = static_cast<float>(mid.y);
         ca[2] = static_cast<float>(mid.z);
@@ -282,25 +292,43 @@ TreeCode make_treecode(const PanelData& d, double theta, unsigned parts) {
     std::vector<Vec3d> lo(t.nodes), hi(t.nodes);
     std::vector<double>& radius = t.radius;
     radius.resize(t.nodes);
+    t.extreme.resize(6 * t.nodes);
     for (std::size_t a = t.nodes; a-- > 0;) {
         const KdTree::Node& nd = tree[a];
         t.left[a] = nd.left;
         t.right[a] = nd.right;
         Vec3d l{1e300, 1e300, 1e300}, h{-1e300, -1e300, -1e300};
+        std::uint32_t* ex = &t.extreme[6 * a];
+        // Point x (vertex id) extends the box: the first to reach a side keeps it.
+        const auto extend = [&](const Vec3d& xl, const Vec3d& xh, const std::uint32_t* il,
+                                const std::uint32_t* ih) {
+            const double xs[2][3] = {{xl.x, xl.y, xl.z}, {xh.x, xh.y, xh.z}};
+            double* ls[3] = {&l.x, &l.y, &l.z};
+            double* hs[3] = {&h.x, &h.y, &h.z};
+            for (int c = 0; c < 3; ++c) {
+                if (xs[0][c] < *ls[c]) {
+                    *ls[c] = xs[0][c], ex[2 * c] = il[c];
+                }
+                if (xs[1][c] > *hs[c]) {
+                    *hs[c] = xs[1][c], ex[2 * c + 1] = ih[c];
+                }
+            }
+        };
         if (nd.left < 0) {
             for (std::uint32_t j = nd.begin; j < nd.end; ++j) {
                 Vec3d v[3];
                 vertices(d.panels[j], v);
-                for (const Vec3d& x : v) {
-                    l = {std::min(l.x, x.x), std::min(l.y, x.y), std::min(l.z, x.z)};
-                    h = {std::max(h.x, x.x), std::max(h.y, x.y), std::max(h.z, x.z)};
+                for (std::uint32_t k = 0; k < 3; ++k) {
+                    const std::uint32_t id[3] = {3 * j + k, 3 * j + k, 3 * j + k};
+                    extend(v[k], v[k], id, id);
                 }
             }
         } else {
             for (const std::int32_t c : {nd.left, nd.right}) {
                 const auto cc = static_cast<std::size_t>(c);
-                l = {std::min(l.x, lo[cc].x), std::min(l.y, lo[cc].y), std::min(l.z, lo[cc].z)};
-                h = {std::max(h.x, hi[cc].x), std::max(h.y, hi[cc].y), std::max(h.z, hi[cc].z)};
+                const std::uint32_t* e = &t.extreme[6 * cc];
+                const std::uint32_t il[3] = {e[0], e[2], e[4]}, ih[3] = {e[1], e[3], e[5]};
+                extend(lo[cc], hi[cc], il, ih);
             }
         }
         lo[a] = l;
@@ -772,6 +800,51 @@ Vec3d strip_moments_shape(const PanelData& d, const TreeCode& t, const double* S
         total += x;
     }
     return total;
+}
+
+namespace {
+
+// A centre's derivative from its cluster's T (kTreeTop, order p + 1) and moments m:
+// sum_(|k| = p) (k_i + 1) m_k T_(k + e_i), per axis i.
+std::array<double, 3> centre_derivative(const double* T, const float* m) {
+    std::array<double, 3> g{};
+    for (std::size_t i = kTreeTerms - (kTreeOrder + 1) * (kTreeOrder + 2) / 2; i < kTreeTerms;
+         ++i) {
+        for (std::size_t x = 0; x < 3; ++x) {
+            g[x] += double(kTerms.k[i][x] + 1) * double(m[i]) *
+                    T[static_cast<std::size_t>(kTerms.plus1[i][x] - kTreeTerms)];
+        }
+    }
+    return g;
+}
+
+}  // namespace
+
+void tree_centres_shape(const TreeCode& t, const double* T, const float* moments, double* gv) {
+    for (std::size_t a = 0; a < t.nodes; ++a) {
+        const std::array<double, 3> g =
+            centre_derivative(T + a * kTreeTop, moments + a * kTreeTerms);
+        for (std::size_t x = 0; x < 3; ++x) {
+            for (std::size_t side = 0; side < 2; ++side) {
+                gv[3 * std::size_t{t.extreme[6 * a + 2 * x + side]} + x] += 0.5 * g[x];
+            }
+        }
+    }
+}
+
+void strip_centres_shape(const TreeCode& t, const double* ST, const float* moments, double* gs) {
+    for (std::size_t a = 0; a < t.strip_nodes; ++a) {
+        // In the strips' frame, and their terms are -SL . moments.
+        const std::array<double, 3> gf =
+            centre_derivative(ST + a * kTreeTop, moments + a * kTreeTerms);
+        for (std::size_t x = 0; x < 3; ++x) {
+            const double g =
+                -(gf[0] * t.frame[x] + gf[1] * t.frame[3 + x] + gf[2] * t.frame[6 + x]);
+            for (std::size_t side = 0; side < 2; ++side) {
+                gs[3 * std::size_t{t.strip_extreme[6 * a + 2 * x + side]} + x] += 0.5 * g;
+            }
+        }
+    }
 }
 
 void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, bool doublet,

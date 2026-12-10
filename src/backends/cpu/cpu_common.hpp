@@ -295,6 +295,40 @@ pf::Taylor<B> strip_cluster_terms(const Targets& b, const V& r, const V& q) {
     }
 }
 
+// The same to order p + 1 (pf::TaylorExt), for gradients' centres.
+template <Rows R>
+pf::TaylorExt<B> cluster_terms_ext(const Targets& b, const V& r) {
+    const B inv_r = pf::pf_rsqrt(pf::dot(r, r));
+    if constexpr (R == Rows::Dirichlet) {
+        return pf::taylor_ext(r, inv_r);
+    } else if constexpr (R == Rows::Neumann) {
+        return pf::taylor_derivative_ext(r, inv_r, b.q);
+    } else {
+        const pf::TaylorExt<B> value = pf::taylor_ext(r, inv_r);
+        pf::TaylorExt<B> ak = pf::taylor_derivative_ext(r, inv_r, b.q);
+        for (std::size_t i = 0; i < kTreeExt; ++i) {
+            ak.a[i] = pf::pf_select(b.neumann, ak.a[i], value.a[i]);
+        }
+        return ak;
+    }
+}
+template <Rows R>
+pf::TaylorExt<B> strip_cluster_terms_ext(const Targets& b, const V& r, const V& q) {
+    const B inv_r = pf::pf_rsqrt(pf::dot(r, r));
+    if constexpr (R == Rows::Dirichlet) {
+        return pf::strip_taylor_ext(r, inv_r);
+    } else if constexpr (R == Rows::Neumann) {
+        return pf::strip_taylor_derivative_ext(r, inv_r, q);
+    } else {
+        const pf::TaylorExt<B> value = pf::strip_taylor_ext(r, inv_r);
+        pf::TaylorExt<B> ak = pf::strip_taylor_derivative_ext(r, inv_r, q);
+        for (std::size_t i = 0; i < kTreeExt; ++i) {
+            ak.a[i] = pf::pf_select(b.neumann, ak.a[i], value.a[i]);
+        }
+        return ak;
+    }
+}
+
 // Adds the expansions of the clusters far[f0, f1) with moments (vector, node, term): their values,
 // or at Neumann lanes their derivatives along q.
 template <int K, Rows R>
@@ -580,17 +614,19 @@ struct Batches {
 };
 
 // Cluster a (a strip cluster's if Strip): its moments' cotangents L[a] = sum over the batches'
-// targets of lambda times its expansion's terms.
-template <int K, bool Strip>
+// targets of lambda times its expansion's terms; with Ext, T[a] likewise of its terms of order
+// p + 1 (kTreeTop a vector and node), for gradients' centres.
+template <int K, bool Strip, bool Ext = false>
 void cluster_transposed(const Data& d, const TreeCode& tc, std::size_t a, const Batches& batches,
-                        const float* lambda, double* L) {
+                        const float* lambda, double* L, double* T = nullptr) {
+    constexpr std::size_t N = Ext ? kTreeExt : kTreeTerms;
     const std::size_t nodes = Strip ? tc.strip_nodes : tc.nodes;
     const V f[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
-    double acc[K][kTreeTerms] = {};
-    B part[K][kTreeTerms];
+    double acc[K][N] = {};
+    B part[K][N];
     const auto clear = [&] {
         for (int c = 0; c < K; ++c) {
-            for (std::size_t i = 0; i < kTreeTerms; ++i) {
+            for (std::size_t i = 0; i < N; ++i) {
                 part[c][i] = B(0.0f);
             }
         }
@@ -598,7 +634,7 @@ void cluster_transposed(const Data& d, const TreeCode& tc, std::size_t a, const 
     clear();
     const auto flush = [&] {
         for (int c = 0; c < K; ++c) {
-            for (std::size_t i = 0; i < kTreeTerms; ++i) {
+            for (std::size_t i = 0; i < N; ++i) {
                 acc[c][i] += lanes(part[c][i]);
             }
         }
@@ -610,16 +646,22 @@ void cluster_transposed(const Data& d, const TreeCode& tc, std::size_t a, const 
                 const Targets b = load_targets(d, i0);
                 const Weights<K> w(lambda, d.npad, i0);
                 with_rows(b.rows, [&]<Rows R>() {
-                    pf::Taylor<B> ak;
-                    if constexpr (Strip) {
-                        ak = strip_cluster_terms<R>(
-                            b, to_frame(f, b.t - broadcast(&tc.strip_center[4 * a])),
-                            to_frame(f, b.q));
-                    } else {
-                        ak = cluster_terms<R>(b, b.t - broadcast(&tc.center[4 * a]));
-                    }
+                    const auto ak = [&] {
+                        if constexpr (Strip) {
+                            const V r = to_frame(f, b.t - broadcast(&tc.strip_center[4 * a]));
+                            if constexpr (Ext) {
+                                return strip_cluster_terms_ext<R>(b, r, to_frame(f, b.q));
+                            } else {
+                                return strip_cluster_terms<R>(b, r, to_frame(f, b.q));
+                            }
+                        } else if constexpr (Ext) {
+                            return cluster_terms_ext<R>(b, b.t - broadcast(&tc.center[4 * a]));
+                        } else {
+                            return cluster_terms<R>(b, b.t - broadcast(&tc.center[4 * a]));
+                        }
+                    }();
                     for (int c = 0; c < K; ++c) {
-                        for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
+                        for (std::size_t i = Strip ? 1 : 0; i < N; ++i) {
                             part[c][i] = part[c][i] + w.w[c] * ak.a[i];
                         }
                     }
@@ -628,9 +670,14 @@ void cluster_transposed(const Data& d, const TreeCode& tc, std::size_t a, const 
         },
         flush);
     for (int c = 0; c < K; ++c) {
-        double* la = L + (static_cast<std::size_t>(c) * nodes + a) * kTreeTerms;
+        const std::size_t row = static_cast<std::size_t>(c) * nodes + a;
         for (std::size_t i = 0; i < kTreeTerms; ++i) {
-            la[i] += acc[c][i];
+            L[row * kTreeTerms + i] += acc[c][i];
+        }
+        if constexpr (Ext) {
+            for (std::size_t i = kTreeTerms; i < N; ++i) {
+                T[row * kTreeTop + i - kTreeTerms] += acc[c][i];
+            }
         }
     }
 }
@@ -655,18 +702,19 @@ struct FieldBatch {
 };
 
 // Cluster a's (a strip cluster's if Strip) moments' cotangents: the weighted gradients of its
-// expansion's terms.
-template <bool Strip>
+// expansion's terms; with Ext, T[a] those of its terms of order p + 1, as cluster_transposed's.
+template <bool Strip, bool Ext = false>
 void cluster_velocity_t(const TreeCode& tc, std::size_t a, const Batches& batches,
-                        const FieldBatch& p, double* L) {
+                        const FieldBatch& p, double* L, double* T = nullptr) {
+    constexpr std::size_t N = Ext ? kTreeExt : kTreeTerms;
     const V f[3] = {broadcast(&tc.frame[0]), broadcast(&tc.frame[3]), broadcast(&tc.frame[6])};
-    double acc[kTreeTerms] = {};
-    B part[kTreeTerms];
-    for (std::size_t i = 0; i < kTreeTerms; ++i) {
+    double acc[N] = {};
+    B part[N];
+    for (std::size_t i = 0; i < N; ++i) {
         part[i] = B(0.0f);
     }
     const auto flush = [&] {
-        for (std::size_t i = 0; i < kTreeTerms; ++i) {
+        for (std::size_t i = 0; i < N; ++i) {
             acc[i] += lanes(part[i]);
             part[i] = B(0.0f);
         }
@@ -675,24 +723,38 @@ void cluster_velocity_t(const TreeCode& tc, std::size_t a, const Batches& batche
         [&](std::size_t i_begin, std::size_t i_end) {
             for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
                 const V t = p.t(i0), w = p.weight(i0);
-                pf::Taylor<B> ak;
-                if constexpr (Strip) {
-                    const V r = to_frame(f, t - broadcast(&tc.strip_center[4 * a]));
-                    ak =
-                        pf::strip_taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), to_frame(f, w));
-                } else {
-                    const V r = t - broadcast(&tc.center[4 * a]);
-                    ak = pf::taylor_derivative(r, pf::pf_rsqrt(pf::dot(r, r)), w);
-                }
-                for (std::size_t i = Strip ? 1 : 0; i < kTreeTerms; ++i) {
+                const auto ak = [&] {
+                    if constexpr (Strip) {
+                        const V r = to_frame(f, t - broadcast(&tc.strip_center[4 * a]));
+                        const B inv_r = pf::pf_rsqrt(pf::dot(r, r));
+                        if constexpr (Ext) {
+                            return pf::strip_taylor_derivative_ext(r, inv_r, to_frame(f, w));
+                        } else {
+                            return pf::strip_taylor_derivative(r, inv_r, to_frame(f, w));
+                        }
+                    } else {
+                        const V r = t - broadcast(&tc.center[4 * a]);
+                        const B inv_r = pf::pf_rsqrt(pf::dot(r, r));
+                        if constexpr (Ext) {
+                            return pf::taylor_derivative_ext(r, inv_r, w);
+                        } else {
+                            return pf::taylor_derivative(r, inv_r, w);
+                        }
+                    }
+                }();
+                for (std::size_t i = Strip ? 1 : 0; i < N; ++i) {
                     part[i] = part[i] + ak.a[i];
                 }
             }
         },
         flush);
-    double* la = L + a * kTreeTerms;
     for (std::size_t i = 0; i < kTreeTerms; ++i) {
-        la[i] += acc[i];
+        L[a * kTreeTerms + i] += acc[i];
+    }
+    if constexpr (Ext) {
+        for (std::size_t i = kTreeTerms; i < N; ++i) {
+            T[a * kTreeTop + i - kTreeTerms] += acc[i];
+        }
     }
 }
 

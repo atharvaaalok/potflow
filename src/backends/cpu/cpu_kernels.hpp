@@ -86,17 +86,19 @@ struct ShapeKernels {
                     double* tq);
     // The sources': gv (9 per sorted panel, d/dv_k) and gs (6 per strip, d/da and d/db) from the
     // near field, and the cotangents of the moments of the far field's clusters, L and SL (as the
-    // transposes form them, weighted by lambda), by the lists turned around (v).
+    // transposes form them, weighted by lambda), and of their terms of order p + 1, T and ST
+    // (tree_centres_shape's), by the lists turned around (v).
     void (*sources)(const Data&, const TreeCode* tc, const InverseLists* v, const ShapeSeeds&,
-                    double* gv, double* gs, double* L, double* SL);
+                    double* gv, double* gs, double* L, double* SL, double* T, double* ST);
     // The field's, a chunk at a time: the points' (gx, 3 per point of the chunk) by its lists l,
-    // and the sources' (gv, gs, and the clusters' L and SL weighted by w) by them turned around.
+    // and the sources' (gv, gs, and the clusters' L, SL, T and ST weighted by w) by them turned
+    // around.
     // tq (3 per point) gains, as targets', the strips' (x - a) x d/dx + w x v_strip.
     void (*field_points)(const Data&, const TreeCode* tc, const FieldLists* l,
                          const FieldChunk& f, const ShapeSeeds&, double* gx, double* tq);
     void (*field_sources)(const Data&, const TreeCode* tc, const InverseLists* v,
-                          const FieldChunk& f, const ShapeSeeds&, double* gv, double* gs,
-                          double* L, double* SL);
+                          const FieldChunk& f, const ShapeSeeds&, double* gv, double* gs, double* L,
+                          double* SL, double* T, double* ST);
 };
 
 struct Kernels {

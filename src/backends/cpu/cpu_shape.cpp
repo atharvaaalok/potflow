@@ -548,7 +548,7 @@ void source_strip(const Data& d, const ShapeSeeds& s, std::size_t w, const Batch
 }
 
 void sources(const Data& d, const TreeCode* tc, const InverseLists* v, const ShapeSeeds& s,
-             double* gv, double* gs, double* L, double* SL) {
+             double* gv, double* gs, double* L, double* SL, double* T, double* ST) {
     if (tc == nullptr) {
         const Batches all{nullptr, nullptr, 0, d.npad / W};
         parallel_for((d.n + kLeafSize - 1) / kLeafSize, [&](std::size_t q) {
@@ -566,7 +566,7 @@ void sources(const Data& d, const TreeCode* tc, const InverseLists* v, const Sha
     });
     parallel_for(tc->nodes, [&](std::size_t a) {
         const Batches b{v->far.data() + v->far_offset[a], v->far.data() + v->far_offset[a + 1]};
-        cluster_transposed<1, false>(d, *tc, a, b, s.lambda, L);
+        cluster_transposed<1, false, true>(d, *tc, a, b, s.lambda, L, T);
     });
     if (tc->strip_nodes == 0) {
         return;
@@ -579,7 +579,7 @@ void sources(const Data& d, const TreeCode* tc, const InverseLists* v, const Sha
     parallel_for(tc->strip_nodes, [&](std::size_t a) {
         const Batches b{v->strip_far.data() + v->strip_far_offset[a],
                         v->strip_far.data() + v->strip_far_offset[a + 1]};
-        cluster_transposed<1, true>(d, *tc, a, b, s.lambda, SL);
+        cluster_transposed<1, true, true>(d, *tc, a, b, s.lambda, SL, ST);
     });
 }
 
@@ -770,7 +770,8 @@ void field_strip(const Data& d, const FieldChunk& f, const ShapeSeeds& s, std::s
 }
 
 void field_sources(const Data& d, const TreeCode* tc, const InverseLists* v, const FieldChunk& f,
-                   const ShapeSeeds& s, double* gv, double* gs, double* L, double* SL) {
+                   const ShapeSeeds& s, double* gv, double* gs, double* L, double* SL, double* T,
+                   double* ST) {
     if (tc == nullptr) {
         const Batches all{nullptr, nullptr, 0, f.count / W};
         parallel_for((d.n + kLeafSize - 1) / kLeafSize, [&](std::size_t q) {
@@ -790,7 +791,7 @@ void field_sources(const Data& d, const TreeCode* tc, const InverseLists* v, con
     });
     parallel_for(tc->nodes, [&](std::size_t a) {
         const Batches b{v->far.data() + v->far_offset[a], v->far.data() + v->far_offset[a + 1]};
-        cluster_velocity_t<false>(*tc, a, b, p, L);
+        cluster_velocity_t<false, true>(*tc, a, b, p, L, T);
     });
     if (tc->strip_nodes == 0) {
         return;
@@ -803,7 +804,7 @@ void field_sources(const Data& d, const TreeCode* tc, const InverseLists* v, con
     parallel_for(tc->strip_nodes, [&](std::size_t a) {
         const Batches b{v->strip_far.data() + v->strip_far_offset[a],
                         v->strip_far.data() + v->strip_far_offset[a + 1]};
-        cluster_velocity_t<true>(*tc, a, b, p, SL);
+        cluster_velocity_t<true, true>(*tc, a, b, p, SL, ST);
     });
 }
 
