@@ -17,3 +17,6 @@ endif()
 if(POTFLOW_HAVE_CUDA)
     target_compile_definitions(operator_throughput PRIVATE POTFLOW_HAVE_CUDA=1)
 endif()
+
+add_executable(flow_times flow_times.cpp)
+target_link_libraries(flow_times PRIVATE potflow::core potflow_warnings)
