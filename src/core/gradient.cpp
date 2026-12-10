@@ -529,6 +529,10 @@ std::vector<Gradient> Solver::gradient(std::span<const Result> results,
                         "potflow: per-face cotangents need one value per face");
                 }
             }
+            if (ct.field.size() != ct.points.size()) {
+                throw std::invalid_argument(
+                    "potflow: Cotangents::field needs one velocity weight per point");
+            }
             if ((!ct.cp_back.empty() || !ct.velocity_back.empty()) && r.cp_back.empty()) {
                 throw std::invalid_argument("potflow: the mesh has no thin sheets' back sides");
             }

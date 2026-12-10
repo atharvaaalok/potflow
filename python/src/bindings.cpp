@@ -81,6 +81,13 @@ std::vector<Vec3d> to_points(const Points& a) {
     return {p, p + a.shape(0)};
 }
 
+std::vector<Vec3d> to_points(const std::optional<Points>& a) {
+    return a ? to_points(*a) : std::vector<Vec3d>{};
+}
+std::vector<double> to_scalars(const std::optional<Scalars>& a) {
+    return a ? std::vector<double>(a->data(), a->data() + a->shape(0)) : std::vector<double>{};
+}
+
 potflow::Backend parse_backend(const std::string& s) {
     if (s == "auto")
         return potflow::Backend::Auto;
@@ -325,6 +332,69 @@ NB_MODULE(_core, m) {
         .def_ro("residual", &Result::residual, "Final relative residual.")
         .def_ro("conditions", &Result::conditions, "The condition solved for.");
 
+    nb::class_<Cotangents>(
+        m, "Cotangents",
+        "An objective's derivatives with respect to a result's outputs, for Solver.gradient: each "
+        "sized as the output it goes with (per face of solver.mesh), or left out where the "
+        "objective does not use it.")
+        .def(
+            "__init__",
+            [](Cotangents* c, const std::optional<Scalars>& cp,
+               const std::optional<Scalars>& cp_back, const std::optional<Scalars>& potential,
+               const std::optional<Points>& velocity, const std::optional<Points>& velocity_back,
+               Vec3d force, Vec3d moment, double dynamic_pressure,
+               const std::optional<Points>& points, const std::optional<Points>& field) {
+                new (c) Cotangents{to_scalars(cp),
+                                   to_scalars(cp_back),
+                                   to_scalars(potential),
+                                   to_points(velocity),
+                                   to_points(velocity_back),
+                                   force,
+                                   moment,
+                                   dynamic_pressure,
+                                   to_points(points),
+                                   to_points(field)};
+                if (c->points.size() != c->field.size()) {
+                    throw std::invalid_argument("field needs one (3,) weight per point");
+                }
+            },
+            nb::kw_only(), "cp"_a = nb::none(), "cp_back"_a = nb::none(),
+            "potential"_a = nb::none(), "velocity"_a = nb::none(), "velocity_back"_a = nb::none(),
+            "force"_a = Vec3d{}, "moment"_a = Vec3d{}, "dynamic_pressure"_a = 0.0,
+            "points"_a = nb::none(), "field"_a = nb::none(),
+            "d(objective)/d(output) for each output the objective uses: cp, cp_back and "
+            "potential (m,), velocity and velocity_back (m, 3), force and moment, "
+            "dynamic_pressure, and field, (k, 3) weights of the flow's velocity at (k, 3) points "
+            "(as velocity_at takes them).");
+
+    nb::class_<Gradient>(
+        m, "Gradient",
+        "An objective's derivatives with respect to the design (the vertices of the mesh given to "
+        "the Solver) and the conditions.")
+        .def_prop_ro(
+            "vertices",
+            [](nb::handle_t<Gradient> self) {
+                const Gradient& g = nb::cast<const Gradient&>(self);
+                return view3(g.vertices.data(), g.vertices.size(), self);
+            },
+            "(n, 3) d(objective)/d(vertex), per vertex of the mesh given to the Solver (before "
+            "repair, which welds, drops and reorients; read-only view).")
+        .def_prop_ro(
+            "points",
+            [](nb::handle_t<Gradient> self) {
+                const Gradient& g = nb::cast<const Gradient&>(self);
+                return view3(g.points.data(), g.points.size(), self);
+            },
+            "(k, 3) d(objective)/d(point) for Cotangents.points.")
+        .def_rw("velocity", &Gradient::velocity, "d(objective)/d(freestream velocity).")
+        .def_rw("rotation", &Gradient::rotation, "d(objective)/d(rotation).")
+        .def_rw("reference_point", &Gradient::reference_point,
+                "d(objective)/d(reference point).")
+        .def_rw("density", &Gradient::density, "d(objective)/d(density).")
+        .def_rw("mach", &Gradient::mach, "d(objective)/d(Mach number).")
+        .def_ro("iterations", &Gradient::iterations, "The adjoint solve's iterations.")
+        .def_ro("residual", &Gradient::residual, "The adjoint solve's relative residual.");
+
     nb::class_<Stats>(m, "Stats",
                       "Facts about a solver's problem: all but panels, repair and oversized_area "
                       "once it has solved or prepared.")
@@ -424,6 +494,29 @@ NB_MODULE(_core, m) {
                 return own3(std::move(v));
             },
             "points"_a, "result"_a, "Velocity at (k, 3) points in the flow, for a result.")
+        .def(
+            "gradient",
+            [](Solver& s, const Result& result, const Cotangents& cotangents) {
+                nb::gil_scoped_release release;
+                return std::move(s.gradient({&result, 1}, {&cotangents, 1})[0]);
+            },
+            "result"_a, "cotangents"_a,
+            "The gradient of an objective of a result of this solver, with cotangents its "
+            "derivatives with respect to the result's outputs: its derivatives with respect to "
+            "the vertices and the conditions, through the solve (a discrete adjoint, which costs "
+            "about what the solve did), with the discretization's choices held (repair, wakes, "
+            "thin sheets, treecode lists).")
+        .def(
+            "gradient_all",
+            [](Solver& s, const std::vector<Result>& results,
+               const std::vector<Cotangents>& cotangents) {
+                nb::gil_scoped_release release;
+                return s.gradient(results, cotangents);
+            },
+            "results"_a, "cotangents"_a,
+            "Gradients of several objectives, one Cotangents per result (the same result may come "
+            "more than once): those whose results share a problem, as solve_all's conditions do, "
+            "share one adjoint solve.")
         .def_prop_ro("mesh", &Solver::mesh, nb::rv_policy::reference_internal,
                      "The mesh as solved (after repair); results are per face of it.")
         .def_prop_ro("stats", &Solver::stats);

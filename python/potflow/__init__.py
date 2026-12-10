@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from ._core import (
     Conditions,
+    Cotangents,
+    Gradient,
     Mesh,
     Plane,
     RepairReport,
@@ -32,6 +34,8 @@ from ._core import (
 
 __all__ = [
     "Conditions",
+    "Cotangents",
+    "Gradient",
     "Mesh",
     "Plane",
     "RepairReport",
