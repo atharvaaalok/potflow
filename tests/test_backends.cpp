@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "backends/panel_data.hpp"
+#include "backends/treecode.hpp"
 #include "core/backend.hpp"
 #include "core/geometry.hpp"
 #include "potflow/shapes.hpp"
@@ -238,6 +240,44 @@ TEST_CASE("cuda backend solves like the cpu, with GMRES and its preconditioner o
     }
 }
 #endif
+
+TEST_CASE("the treecode's lists take every panel and strip once, strips by clusters too") {
+    detail::WakeOptions wo;
+    wo.direction = normalized(Vec3d{1, 0, 0.05});
+    const detail::Geometry g =
+        detail::build_geometry(shapes::naca_wing("0012", 1, 6, 48, 64), true, wo);
+    const detail::PanelData d = detail::make_panel_data(g, 10, detail::kTreeGroup);
+    const detail::TreeCode t = detail::make_treecode(d, 0.4);
+    REQUIRE(t.strip_nodes > 1);
+    CHECK(!t.strip_far.empty());
+    std::size_t bad = 0;
+    for (std::size_t q = 0; q * detail::kTreeGroup < d.m; ++q) {
+        std::vector<int> panels(d.n), strips(d.strips.size());
+        const auto cover = [](std::vector<int>& c, std::uint32_t b0, std::uint32_t b1) {
+            for (std::uint32_t j = b0; j < b1; ++j) {
+                ++c[j];
+            }
+        };
+        for (std::uint32_t f = t.far_offset[q]; f < t.far_offset[q + 1]; ++f) {
+            cover(panels, d.tree[t.far[f]].begin, d.tree[t.far[f]].end);
+        }
+        for (std::uint32_t f = t.near_offset[q]; f < t.near_offset[q + 1]; f += 2) {
+            cover(panels, t.near[f], t.near[f + 1]);
+        }
+        for (std::uint32_t f = t.strip_far_offset[q]; f < t.strip_far_offset[q + 1]; ++f) {
+            const std::uint32_t a = t.strip_far[f];
+            cover(strips, t.strip_range[2 * a], t.strip_range[2 * a + 1]);
+        }
+        for (std::uint32_t f = t.strip_near_offset[q]; f < t.strip_near_offset[q + 1]; f += 2) {
+            cover(strips, t.strip_near[f], t.strip_near[f + 1]);
+        }
+        bad += static_cast<std::size_t>(std::count_if(panels.begin(), panels.end(),
+                                                      [](int c) { return c != 1; }));
+        bad += static_cast<std::size_t>(std::count_if(strips.begin(), strips.end(),
+                                                      [](int c) { return c != 1; }));
+    }
+    CHECK(bad == 0);
+}
 
 TEST_CASE("the treecode solves like the dense sums") {
     const TriMesh mesh = shapes::naca_wing("0012", 1, 6, 48, 64);

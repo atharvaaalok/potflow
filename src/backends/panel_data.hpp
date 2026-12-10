@@ -85,8 +85,10 @@ struct PanelData {
     // (Geometry::neumann), zero at other targets; as tx, and empty without them. reach: far2's
     // factor for each target, kSheetFar2 at thin sheets' and 1 elsewhere.
     std::vector<float> qx, qy, qz, reach;
+    // Wake strips in the order of a k-d tree over their edges' midpoints, strip_tree.
     std::vector<StripRecord> strips;
     std::vector<std::uint32_t> strip_upper, strip_lower;  // sorted positions; lower may be kNoPanel
+    std::vector<KdTree::Node> strip_tree;
     float dir[3] = {1, 0, 0};                             // wake direction
 };
 

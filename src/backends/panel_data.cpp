@@ -102,7 +102,17 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     }
     const Wake& wk = g.wake;
     put(d.dir, wk.direction);
+    std::vector<Vec3d> mid(wk.count());
     for (std::size_t s = 0; s < wk.count(); ++s) {
+        mid[s] = (wk.a[s] + wk.b[s]) * 0.5;
+    }
+    std::vector<std::uint32_t> by_tree;
+    if (!mid.empty()) {
+        const KdTree kd(mid, kLeafSize);
+        by_tree = kd.order();
+        d.strip_tree = kd.nodes();
+    }
+    for (const std::uint32_t s : by_tree) {
         StripRecord rec{};
         split(wk.a[s], rec.a, rec.a_lo);
         split(wk.b[s] - wk.a[s], rec.l, rec.l_lo);

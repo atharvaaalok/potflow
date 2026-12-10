@@ -99,10 +99,14 @@ namespace {
 // from the group, and acts by expansion, if it is far from the ball about all its points or from
 // each of the balls about each leaf's; leaves that are not go to near, as ranges of panels. Far:
 // the cluster's radius at most th times the distance from its centre to the ball's nearest point.
+// Strip clusters likewise, with th kStripTheta and the distance from the ray from their centre.
+struct GroupLists {
+    std::vector<std::uint32_t> far, near, strip_far, strip_near;
+};
+
 void group_lists(const PanelData& d, const TreeCode& t, const float* x, const float* y,
                  const float* z, std::size_t begin, std::size_t end,
-                 const std::vector<std::uint32_t>& cuts, double th,
-                 std::vector<std::uint32_t>& far, std::vector<std::uint32_t>& near) {
+                 const std::vector<std::uint32_t>& cuts, double th, GroupLists& out) {
     struct Ball {
         Vec3d c;
         double r;
@@ -129,31 +133,148 @@ void group_lists(const PanelData& d, const TreeCode& t, const float* x, const fl
         part[parts++] = ball(s, e);
         s = e;
     }
-    const auto far_from = [&](std::size_t a, const Vec3d& c, const Ball& b) {
-        return t.radius[a] <= th * (norm(c - b.c) - b.r);
-    };
-    std::int32_t stack[128];
-    int top = 0;
-    stack[top++] = 0;
-    while (top > 0) {
-        const auto a = static_cast<std::size_t>(stack[--top]);
-        const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
-        if (far_from(a, c, all) ||
-            (parts > 1 && std::all_of(part, part + parts,
-                                      [&](const Ball& b) { return far_from(a, c, b); }))) {
-            far.push_back(static_cast<std::uint32_t>(a));
-        } else if (t.left[a] < 0) {
-            if (!near.empty() && near.back() == d.tree[a].begin) {
-                near.back() = d.tree[a].end;  // continues the previous range
+    // Walks a tree: far(a, ball) for its clusters, near ranges (begin, end) at its leaves.
+    const auto walk = [&](const std::vector<std::int32_t>& left,
+                          const std::vector<std::int32_t>& right, auto&& is_far, auto&& range,
+                          std::vector<std::uint32_t>& far, std::vector<std::uint32_t>& near) {
+        std::int32_t stack[128];
+        int top = 0;
+        stack[top++] = 0;
+        while (top > 0) {
+            const auto a = static_cast<std::size_t>(stack[--top]);
+            if (is_far(a, all) ||
+                (parts > 1 && std::all_of(part, part + parts,
+                                          [&](const Ball& b) { return is_far(a, b); }))) {
+                far.push_back(static_cast<std::uint32_t>(a));
+            } else if (left[a] < 0) {
+                const auto [b0, b1] = range(a);
+                if (!near.empty() && near.back() == b0) {
+                    near.back() = b1;  // continues the previous range
+                } else {
+                    near.push_back(b0);
+                    near.push_back(b1);
+                }
             } else {
-                near.push_back(d.tree[a].begin);
-                near.push_back(d.tree[a].end);
+                stack[top++] = right[a];  // left first: ranges in order, adjacent ones merge
+                stack[top++] = left[a];
             }
-        } else {
-            stack[top++] = t.right[a];  // left first: ranges in order, adjacent ones merge
-            stack[top++] = t.left[a];
         }
+    };
+    walk(
+        t.left, t.right,
+        [&](std::size_t a, const Ball& b) {
+            const Vec3d c{t.center[4 * a], t.center[4 * a + 1], t.center[4 * a + 2]};
+            return t.radius[a] <= th * (norm(c - b.c) - b.r);
+        },
+        [&](std::size_t a) { return std::pair{d.tree[a].begin, d.tree[a].end}; }, out.far,
+        out.near);
+    if (t.strip_nodes == 0) {
+        return;
     }
+    const Vec3d e{t.frame[6], t.frame[7], t.frame[8]};
+    walk(
+        t.strip_left, t.strip_right,
+        [&](std::size_t a, const Ball& b) {
+            const Vec3d v = b.c - Vec3d{t.strip_center[4 * a], t.strip_center[4 * a + 1],
+                                        t.strip_center[4 * a + 2]};
+            const double u = dot(v, e);
+            return t.strip_radius[a] <= th * kStripTheta * (norm(u > 0 ? v - e * u : v) - b.r);
+        },
+        [&](std::size_t a) { return std::pair{t.strip_range[2 * a], t.strip_range[2 * a + 1]}; },
+        out.strip_far, out.strip_near);
+}
+
+// Concatenates groups' lists into l's offset arrays.
+template <class L>
+void join_lists(const std::vector<GroupLists>& groups, L& l) {
+    const auto join = [&](auto member, std::vector<std::uint32_t>& offset,
+                          std::vector<std::uint32_t>& list) {
+        offset.assign(1, 0);
+        for (const GroupLists& g : groups) {
+            list.insert(list.end(), (g.*member).begin(), (g.*member).end());
+            offset.push_back(static_cast<std::uint32_t>(list.size()));
+        }
+    };
+    join(&GroupLists::far, l.far_offset, l.far);
+    join(&GroupLists::near, l.near_offset, l.near);
+    join(&GroupLists::strip_far, l.strip_far_offset, l.strip_far);
+    join(&GroupLists::strip_near, l.strip_near_offset, l.strip_near);
+}
+
+// The strip clusters of d's strip tree, as TreeCode's.
+void strip_clusters(const PanelData& d, TreeCode& t) {
+    const std::vector<KdTree::Node>& st = d.strip_tree;
+    t.strip_nodes = st.size();
+    if (t.strip_nodes == 0) {
+        return;
+    }
+    Vec3d e{d.dir[0], d.dir[1], d.dir[2]};
+    e = e * (1 / norm(e));
+    Vec3d u1 = cross(std::abs(e.x) < 0.9 ? Vec3d{1, 0, 0} : Vec3d{0, 1, 0}, e);
+    u1 = u1 * (1 / norm(u1));
+    const Vec3d rows[3] = {u1, cross(e, u1), e};
+    Vec3d f[3];  // the rows as rounded, as the GPUs see them
+    for (std::size_t r = 0; r < 3; ++r) {
+        t.frame[3 * r] = static_cast<float>(rows[r].x);
+        t.frame[3 * r + 1] = static_cast<float>(rows[r].y);
+        t.frame[3 * r + 2] = static_cast<float>(rows[r].z);
+        f[r] = {t.frame[3 * r], t.frame[3 * r + 1], t.frame[3 * r + 2]};
+    }
+    const auto rot = [&](const Vec3d& v) {
+        return pf::make_v3(dot(f[0], v), dot(f[1], v), dot(f[2], v));
+    };
+    const auto ends = [&](std::size_t j) {
+        const StripRecord& s = d.strips[j];
+        const Vec3d a{s.a[0] + double(s.a_lo[0]), s.a[1] + double(s.a_lo[1]),
+                      s.a[2] + double(s.a_lo[2])};
+        const Vec3d l{s.l[0] + double(s.l_lo[0]), s.l[1] + double(s.l_lo[1]),
+                      s.l[2] + double(s.l_lo[2])};
+        return std::pair{a, l};
+    };
+    const std::size_t n = t.strip_nodes;
+    t.strip_center.resize(4 * n);
+    t.strip_radius.resize(n);
+    t.strip_left.resize(n);
+    t.strip_right.resize(n);
+    t.strip_range.resize(2 * n);
+    t.strip_table_offset.resize(n);
+    std::size_t rows_total = 0;
+    for (std::size_t a = 0; a < n; ++a) {
+        t.strip_left[a] = st[a].left;
+        t.strip_right[a] = st[a].right;
+        t.strip_range[2 * a] = st[a].begin;
+        t.strip_range[2 * a + 1] = st[a].end;
+        t.strip_table_offset[a] = static_cast<std::uint32_t>(rows_total);
+        rows_total += st[a].end - st[a].begin;
+    }
+    t.strip_table.resize(rows_total * kTreeTerms);
+    parallel_for(n, [&](std::size_t a) {
+        Vec3d lo{1e300, 1e300, 1e300}, hi{-1e300, -1e300, -1e300};
+        for (std::uint32_t j = st[a].begin; j < st[a].end; ++j) {
+            const auto [p, l] = ends(j);
+            for (const Vec3d& x : {p, p + l}) {
+                lo = {std::min(lo.x, x.x), std::min(lo.y, x.y), std::min(lo.z, x.z)};
+                hi = {std::max(hi.x, x.x), std::max(hi.y, x.y), std::max(hi.z, x.z)};
+            }
+        }
+        const Vec3d mid = (lo + hi) * 0.5;
+        float* ca = &t.strip_center[4 * a];
+        ca[0] = static_cast<float>(mid.x), ca[1] = static_cast<float>(mid.y);
+        ca[2] = static_cast<float>(mid.z);
+        const Vec3d c{ca[0], ca[1], ca[2]};
+        double r = 0;
+        float* row = &t.strip_table[std::size_t{t.strip_table_offset[a]} * kTreeTerms];
+        for (std::uint32_t j = st[a].begin; j < st[a].end; ++j, row += kTreeTerms) {
+            const auto [p, l] = ends(j);
+            r = std::max({r, norm(p - c), norm(p + l - c)});
+            const pf::Moments<double> m = pf::strip_moments(rot(p - c), rot(l));
+            for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                row[i] = static_cast<float>(m.m[i]);
+            }
+        }
+        t.strip_radius[a] = r;
+        ca[3] = static_cast<float>(r);
+    });
 }
 
 }  // namespace
@@ -309,6 +430,7 @@ TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
         }
     }
 
+    strip_clusters(d, t);
     if (!lists) {
         return t;
     }
@@ -321,7 +443,7 @@ TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
     }
     std::sort(cuts.begin(), cuts.end());
     const std::size_t groups = d.npad / kTreeGroup;
-    std::vector<std::vector<std::uint32_t>> far(groups), near(groups);
+    std::vector<GroupLists> per(groups);
     parallel_for(groups, [&](std::size_t g) {
         // The group's targets solved: not mirror images (their sums are not read), and a group of
         // padding alone takes no lists.
@@ -335,16 +457,9 @@ TreeCode make_treecode(const PanelData& d, double theta, bool lists) {
             sheet = sheet || d.reach[s] > 1.0f;
         }
         group_lists(d, t, d.tx.data(), d.ty.data(), d.tz.data(), begin, end, cuts,
-                    sheet ? theta * kSheetTheta : theta, far[g], near[g]);
+                    sheet ? theta * kSheetTheta : theta, per[g]);
     });
-    t.far_offset.assign(1, 0);
-    t.near_offset.assign(1, 0);
-    for (std::size_t g = 0; g < groups; ++g) {
-        t.far.insert(t.far.end(), far[g].begin(), far[g].end());
-        t.near.insert(t.near.end(), near[g].begin(), near[g].end());
-        t.far_offset.push_back(static_cast<std::uint32_t>(t.far.size()));
-        t.near_offset.push_back(static_cast<std::uint32_t>(t.near.size()));
-    }
+    join_lists(per, t);
     return t;
 }
 
@@ -581,23 +696,37 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
 
 FieldLists field_lists(const PanelData& d, const TreeCode& t, const FieldPoints& p,
                        std::size_t g0, std::size_t g1) {
-    std::vector<std::vector<std::uint32_t>> far(g1 - g0), near(g1 - g0);
+    std::vector<GroupLists> per(g1 - g0);
     parallel_for(g1 - g0, [&](std::size_t q) {
         const std::size_t begin = (g0 + q) * kTreeGroup;
-        group_lists(d, t, p.x(), p.y(), p.z(), begin,
-                    std::min(begin + kTreeGroup, p.m), p.cuts, t.theta, far[q],
-                    near[q]);
+        group_lists(d, t, p.x(), p.y(), p.z(), begin, std::min(begin + kTreeGroup, p.m), p.cuts,
+                    t.theta, per[q]);
     });
     FieldLists l;
-    l.far_offset.assign(1, 0);
-    l.near_offset.assign(1, 0);
-    for (std::size_t q = 0; q < g1 - g0; ++q) {
-        l.far.insert(l.far.end(), far[q].begin(), far[q].end());
-        l.near.insert(l.near.end(), near[q].begin(), near[q].end());
-        l.far_offset.push_back(static_cast<std::uint32_t>(l.far.size()));
-        l.near_offset.push_back(static_cast<std::uint32_t>(l.near.size()));
-    }
+    join_lists(per, l);
     return l;
+}
+
+void strip_moments(const PanelData& d, const TreeCode& t, const float* sw, int k, float* moments) {
+    const std::size_t ns = d.strips.size();
+    parallel_for(t.strip_nodes, [&](std::size_t a) {
+        const std::uint32_t b0 = t.strip_range[2 * a], b1 = t.strip_range[2 * a + 1];
+        const float* rows = &t.strip_table[std::size_t{t.strip_table_offset[a]} * kTreeTerms];
+        for (std::size_t c = 0; c < static_cast<std::size_t>(k); ++c) {
+            double acc[kTreeTerms] = {};
+            for (std::uint32_t j = b0; j < b1; ++j) {
+                const double w = sw[c * ns + j];
+                const float* r = rows + std::size_t{j - b0} * kTreeTerms;
+                for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                    acc[i] += w * r[i];
+                }
+            }
+            float* out = moments + (c * t.strip_nodes + a) * kTreeTerms;
+            for (std::size_t i = 0; i < kTreeTerms; ++i) {
+                out[i] = static_cast<float>(acc[i]);
+            }
+        }
+    });
 }
 
 }  // namespace potflow::detail

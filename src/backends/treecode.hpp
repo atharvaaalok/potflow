@@ -36,6 +36,12 @@ namespace potflow::detail {
 constexpr int kTreeOrder = pf::kExpansionOrder;
 constexpr int kTreeTerms = (kTreeOrder + 1) * (kTreeOrder + 2) * (kTreeOrder + 3) / 6;
 constexpr std::size_t kTreeGroup = 32;  // targets per group (a GPU warp or SIMD-group)
+// Wake strips' clusters open at this fraction of theta. Downstream, where they look like lines of
+// two-dimensional doublets, their expansions err about 3.5 times as much as a panel cluster's at
+// the same ratio, and a wing's lift feels the strips near its trailing edge: against direct strips
+// a 128,636-panel wing's lift moved 9e-4 at 0.75 and 9e-5 at 0.5, an aircraft's (81,558 panels)
+// 2.7e-4 at 0.5, with Cp within 2e-4 RMS.
+constexpr double kStripTheta = 0.5;
 
 // The multi-indices k of the expansion, by order then lexicographically, and for the Taylor
 // recurrence the terms k - e_i and k - 2 e_i (kTreeTerms where they do not exist).
@@ -97,6 +103,21 @@ struct TreeCode {
     // Interaction lists, per group g of targets [g kTreeGroup, (g + 1) kTreeGroup):
     std::vector<std::uint32_t> far_offset, far;    // clusters by expansion
     std::vector<std::uint32_t> near_offset, near;  // panel ranges (begin, end), panel by panel
+
+    // Wake strips' clusters: the nodes of PanelData::strip_tree, with the expansions of
+    // pf::strip_taylor in the frame whose rows u1, u2, e `frame` holds, e the wake direction. A
+    // cluster acts on targets far from the ray from its centre along e (kStripTheta). Per node:
+    // centre and radius as `center`'s, children, its strips [range[2a], range[2a + 1]), and from
+    // row table_offset[a] of strip_table each of them's unit moments about its centre.
+    std::size_t strip_nodes = 0;
+    float frame[9] = {};
+    std::vector<float> strip_center;
+    std::vector<double> strip_radius;
+    std::vector<std::int32_t> strip_left, strip_right;
+    std::vector<std::uint32_t> strip_range, strip_table_offset;
+    std::vector<float> strip_table;
+    // Per group, as far and near: strip clusters by expansion, and strip ranges strip by strip.
+    std::vector<std::uint32_t> strip_far_offset, strip_far, strip_near_offset, strip_near;
 };
 
 // The clusters and, with lists, the interaction lists for d's tree (then d.npad must be a multiple
@@ -139,6 +160,7 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into = nullpt
 // the freestream's, and that mostly the far field's point panels', which direct sums share.
 struct FieldLists {
     std::vector<std::uint32_t> far_offset, far, near_offset, near;
+    std::vector<std::uint32_t> strip_far_offset, strip_far, strip_near_offset, strip_near;
 };
 FieldLists field_lists(const PanelData& d, const TreeCode& t, const FieldPoints& p,
                        std::size_t g0, std::size_t g1);
@@ -148,5 +170,9 @@ FieldLists field_lists(const PanelData& d, const TreeCode& t, const FieldPoints&
 // is scratch space, kept between calls.
 void tree_moments(const PanelData& d, const TreeCode& t, const float* s, int k, bool doublet,
                   float* moments, std::vector<double>& work);
+
+// The strip clusters' moments for k strength vectors sw (k x d.strips.size()), as (vector, node,
+// term) floats.
+void strip_moments(const PanelData& d, const TreeCode& t, const float* sw, int k, float* moments);
 
 }  // namespace potflow::detail
