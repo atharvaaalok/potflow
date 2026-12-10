@@ -108,12 +108,30 @@ TreeCode make_treecode(const PanelData& d, double theta, bool lists = true);
 // about 48 bits, as targets are), padded to a multiple of kTreeGroup with the last point.
 struct FieldPoints {
     std::size_t m = 0, mpad = 0;
-    std::vector<std::uint32_t> order;        // sorted position -> original point
-    std::vector<float> x, y, z, lx, ly, lz;  // sorted, mpad each
-    std::vector<std::uint32_t> cuts;         // where parts of groups begin (group_lists)
-    std::vector<std::uint8_t> part;          // per sorted point: its part of its group, from 0
+    std::vector<std::uint32_t> order;  // sorted position -> original point
+    std::vector<std::uint32_t> cuts;   // where parts of groups begin (group_lists)
+    std::vector<std::uint8_t> part;    // per sorted point: its part of its group, from 0
+    // Sorted: x, y, z, then their rounding errors, mpad each; in `own` unless the caller gave a
+    // buffer of its own.
+    float* xyz = nullptr;
+    std::vector<float> own;
+
+    FieldPoints() = default;
+    FieldPoints(const FieldPoints&) = delete;
+    FieldPoints& operator=(const FieldPoints&) = delete;
+    FieldPoints(FieldPoints&&) = default;
+    FieldPoints& operator=(FieldPoints&&) = default;
+    [[nodiscard]] const float* x() const { return xyz; }
+    [[nodiscard]] const float* y() const { return xyz + mpad; }
+    [[nodiscard]] const float* z() const { return xyz + 2 * mpad; }
+    [[nodiscard]] const float* lx() const { return xyz + 3 * mpad; }
+    [[nodiscard]] const float* ly() const { return xyz + 4 * mpad; }
+    [[nodiscard]] const float* lz() const { return xyz + 5 * mpad; }
 };
-FieldPoints sort_points(const Vec3d* points, std::size_t m);
+// The padded count for m points, and the points sorted, their coordinates into `into` (6 x the
+// padded count floats) if given: a GPU's own buffer, saving a copy.
+std::size_t field_padded(std::size_t m);
+FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into = nullptr);
 
 // Interaction lists for groups [g0, g1) of field points, as TreeCode's for its targets and with
 // its theta. The gradient's error is an order of theta larger than the potential's, but on a

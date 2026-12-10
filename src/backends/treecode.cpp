@@ -440,34 +440,36 @@ std::uint64_t spread(std::uint64_t x) {
     return x;
 }
 
-// Sorts keys and their values together, stably, by least-significant-digit radix sort: 11 bits a
-// pass, each pass's histogram and scatter split over threads, and passes whose digit all keys share
-// skipped.
-void radix_sort(std::vector<std::uint64_t>& key, std::vector<std::uint32_t>& value) {
-    constexpr int kBits = 11;
-    constexpr std::size_t kBuckets = std::size_t{1} << kBits;
+// Sorts keys stably by their bits [lo, hi), by least-significant-digit radix sort: digits of at
+// most 11 bits, each pass's histogram and scatter split over threads, and passes whose digit all
+// keys share skipped.
+void radix_sort(std::vector<std::uint64_t>& key, int lo, int hi) {
+    constexpr int kMaxBits = 11;
+    const int passes = (hi - lo + kMaxBits - 1) / kMaxBits;
+    const int digit = (hi - lo + passes - 1) / passes;
+    const std::size_t buckets = std::size_t{1} << digit;
+    const std::uint64_t mask = buckets - 1;
     const std::size_t n = key.size();
     const std::size_t chunks =
         std::max<std::size_t>(1, std::min(static_cast<std::size_t>(num_threads()), n / 65536));
     const std::size_t per = (n + chunks - 1) / chunks;
     std::vector<std::uint64_t> key2(n);
-    std::vector<std::uint32_t> value2(n);
-    std::vector<std::size_t> count(chunks * kBuckets);
-    for (int shift = 0; shift < 64; shift += kBits) {
+    std::vector<std::size_t> count(chunks * buckets);
+    for (int shift = lo; shift < lo + passes * digit; shift += digit) {
         std::fill(count.begin(), count.end(), 0);
         parallel_for(chunks, [&](std::size_t c) {
-            std::size_t* h = &count[c * kBuckets];
+            std::size_t* h = &count[c * buckets];
             for (std::size_t i = c * per, e = std::min(n, i + per); i < e; ++i) {
-                ++h[(key[i] >> shift) & (kBuckets - 1)];
+                ++h[(key[i] >> shift) & mask];
             }
         });
         // Offsets: by bucket, then by chunk; a pass with one bucket in use changes nothing.
         std::size_t used = 0, at = 0;
-        for (std::size_t b = 0; b < kBuckets; ++b) {
+        for (std::size_t b = 0; b < buckets; ++b) {
             std::size_t total = 0;
             for (std::size_t c = 0; c < chunks; ++c) {
-                const std::size_t k = count[c * kBuckets + b];
-                count[c * kBuckets + b] = at;
+                const std::size_t k = count[c * buckets + b];
+                count[c * buckets + b] = at;
                 at += k;
                 total += k;
             }
@@ -477,47 +479,70 @@ void radix_sort(std::vector<std::uint64_t>& key, std::vector<std::uint32_t>& val
             continue;
         }
         parallel_for(chunks, [&](std::size_t c) {
-            std::size_t* o = &count[c * kBuckets];
+            std::size_t* o = &count[c * buckets];
             for (std::size_t i = c * per, e = std::min(n, i + per); i < e; ++i) {
-                const std::size_t to = o[(key[i] >> shift) & (kBuckets - 1)]++;
-                key2[to] = key[i];
-                value2[to] = value[i];
+                key2[o[(key[i] >> shift) & mask]++] = key[i];
             }
         });
         key.swap(key2);
-        value.swap(value2);
     }
 }
 
 }  // namespace
 
-FieldPoints sort_points(const Vec3d* points, std::size_t m) {
+std::size_t field_padded(std::size_t m) { return (m + kTreeGroup - 1) / kTreeGroup * kTreeGroup; }
+
+FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
     FieldPoints p;
     p.m = m;
-    p.mpad = (m + kTreeGroup - 1) / kTreeGroup * kTreeGroup;
-    // Morton (Z-order) keys of the points quantised to 2^21 steps across their bounding box.
-    Vec3d lo = points[0], hi = lo;
-    for (std::size_t i = 1; i < m; ++i) {
-        const Vec3d q = points[i];
-        lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
-        hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+    p.mpad = field_padded(m);
+    // The points' bounding box, a chunk per thread.
+    const std::size_t chunks =
+        std::max<std::size_t>(1, std::min(static_cast<std::size_t>(num_threads()), m / 16384));
+    const std::size_t per = (m + chunks - 1) / chunks;
+    std::vector<Vec3d> clo(chunks, points[0]), chi(chunks, points[0]);
+    parallel_for(chunks, [&](std::size_t c) {
+        Vec3d l = points[0], h = l;  // in registers: chunks' bounds share cache lines
+        for (std::size_t i = c * per, e = std::min(m, i + per); i < e; ++i) {
+            const Vec3d q = points[i];
+            l = {std::min(l.x, q.x), std::min(l.y, q.y), std::min(l.z, q.z)};
+            h = {std::max(h.x, q.x), std::max(h.y, q.y), std::max(h.z, q.z)};
+        }
+        clo[c] = l;
+        chi[c] = h;
+    });
+    Vec3d lo = clo[0], hi = chi[0];
+    for (std::size_t c = 1; c < chunks; ++c) {
+        lo = {std::min(lo.x, clo[c].x), std::min(lo.y, clo[c].y), std::min(lo.z, clo[c].z)};
+        hi = {std::max(hi.x, chi[c].x), std::max(hi.y, chi[c].y), std::max(hi.z, chi[c].z)};
     }
+    // Morton (Z-order) keys of the points quantised across their bounding box, to about a cell per
+    // point and three levels finer: groups come out as compact as with 21 bits an axis, in fewer
+    // passes of the sort (a million points: 10 bits, three passes for six). Each above its point's
+    // index, in one word: the sort moves 8 bytes a point, and equal keys keep the points' order.
+    const int index_bits = std::max(1, static_cast<int>(std::bit_width(m - 1)));
+    const int bits = std::min(std::clamp((index_bits + 2) / 3 + 3, 4, 21), (64 - index_bits) / 3);
     const double span = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, 1e-300});
-    const double scale = (1 << 21) / span * (1 - 1e-12);
+    const double scale = std::ldexp(1.0, bits) / span * (1 - 1e-12);
     std::vector<std::uint64_t> key(m);
-    p.order.resize(m);
     parallel_for(m, [&](std::size_t i) {
         const Vec3d q = (points[i] - lo) * scale;
-        key[i] = spread(static_cast<std::uint64_t>(q.x)) << 2 |
-                 spread(static_cast<std::uint64_t>(q.y)) << 1 |
-                 spread(static_cast<std::uint64_t>(q.z));
-        p.order[i] = static_cast<std::uint32_t>(i);
+        key[i] = (spread(static_cast<std::uint64_t>(q.x)) << 2 |
+                  spread(static_cast<std::uint64_t>(q.y)) << 1 |
+                  spread(static_cast<std::uint64_t>(q.z)))
+                     << index_bits |
+                 i;
     });
-    radix_sort(key, p.order);
+    radix_sort(key, index_bits, index_bits + 3 * bits);
+    p.order.resize(m);
+    const std::uint64_t index_mask = (std::uint64_t{1} << index_bits) - 1;
+    parallel_for(m, [&](std::size_t s) {
+        p.order[s] = static_cast<std::uint32_t>(key[s] & index_mask);
+        key[s] >>= index_bits;
+    });
     // Each group's parts: the runs of points in the same child of the smallest octree cell that
     // holds the group (a group may straddle a jump of the curve).
     const std::size_t groups = p.mpad / kTreeGroup;
-    std::vector<std::vector<std::uint32_t>> cuts(groups);
     p.part.assign(p.mpad, 0);
     parallel_for(groups, [&](std::size_t g) {
         const std::size_t b = g * kTreeGroup, e = std::min(b + kTreeGroup, m);
@@ -529,23 +554,27 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m) {
         std::uint8_t q = 0;
         for (std::size_t s = b + 1; s < b + kTreeGroup; ++s) {
             if (s < e && (key[s] >> shift) != (key[s - 1] >> shift)) {
-                cuts[g].push_back(static_cast<std::uint32_t>(s));
                 ++q;
             }
             p.part[s] = q;  // the padding: the last point's
         }
     });
-    for (const auto& c : cuts) {
-        p.cuts.insert(p.cuts.end(), c.begin(), c.end());
+    for (std::size_t s = 1; s < m; ++s) {
+        if (p.part[s] != p.part[s - 1] && s % kTreeGroup != 0) {
+            p.cuts.push_back(static_cast<std::uint32_t>(s));
+        }
     }
-    for (auto* v : {&p.x, &p.y, &p.z, &p.lx, &p.ly, &p.lz}) {
-        v->resize(p.mpad);
+    if (into == nullptr) {
+        p.own.resize(6 * p.mpad);
+        into = p.own.data();
     }
-    parallel_for(p.mpad, [&](std::size_t s) {
+    p.xyz = into;
+    const std::size_t S = p.mpad;
+    parallel_for(S, [&](std::size_t s) {
         float h[3], l[3];
         split(points[p.order[std::min(s, m - 1)]], h, l);
-        p.x[s] = h[0], p.y[s] = h[1], p.z[s] = h[2];
-        p.lx[s] = l[0], p.ly[s] = l[1], p.lz[s] = l[2];
+        into[s] = h[0], into[S + s] = h[1], into[2 * S + s] = h[2];
+        into[3 * S + s] = l[0], into[4 * S + s] = l[1], into[5 * S + s] = l[2];
     });
     return p;
 }
@@ -555,7 +584,7 @@ FieldLists field_lists(const PanelData& d, const TreeCode& t, const FieldPoints&
     std::vector<std::vector<std::uint32_t>> far(g1 - g0), near(g1 - g0);
     parallel_for(g1 - g0, [&](std::size_t q) {
         const std::size_t begin = (g0 + q) * kTreeGroup;
-        group_lists(d, t, p.x.data(), p.y.data(), p.z.data(), begin,
+        group_lists(d, t, p.x(), p.y(), p.z(), begin,
                     std::min(begin + kTreeGroup, p.m), p.cuts, t.theta, far[q],
                     near[q]);
     });

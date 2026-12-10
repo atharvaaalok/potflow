@@ -662,8 +662,9 @@ void velocity_tree(const Data& d, const TreeCode& tc, const float* mo, const Fie
     parallel_for(g1 - g0, [&](std::size_t q) {
         const std::size_t base = (g0 + q) * kTreeGroup;
         for (std::size_t i0 = base; i0 < base + kTreeGroup; i0 += W) {
-            const V t = pf::make_v3(B::load(&p.x[i0]), B::load(&p.y[i0]), B::load(&p.z[i0]));
-            const V tl = pf::make_v3(B::load(&p.lx[i0]), B::load(&p.ly[i0]), B::load(&p.lz[i0]));
+            const V t = pf::make_v3(B::load(p.x() + i0), B::load(p.y() + i0), B::load(p.z() + i0));
+            const V tl =
+                pf::make_v3(B::load(p.lx() + i0), B::load(p.ly() + i0), B::load(p.lz() + i0));
             VelocitySums sums;
             for (std::uint32_t f = l.far_offset[q]; f < l.far_offset[q + 1]; ++f) {
                 const std::size_t a = l.far[f];

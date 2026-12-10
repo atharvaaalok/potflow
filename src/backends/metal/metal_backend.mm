@@ -312,27 +312,17 @@ private:
     // The velocity at m field points by the treecode (pf_velocity_tree), for mu and sigma in s_ and
     // sigma_, into out_ in the points' order: the points sorted in Morton order, as six arrays.
     void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m) {
-        const FieldPoints fp = sort_points(points, m);
+        const FieldPoints fp = sort_points(points, m, floats(points_, 6 * field_padded(m)));
         const std::size_t size = t.nodes * kTreeTerms;
         std::vector<float> ms(size);
         float* mo = floats(field_moments_, size);
         tree_moments(d_, t, static_cast<const float*>(s_.contents), 1, true, mo, work_);
         tree_moments(d_, t, static_cast<const float*>(sigma_.contents), 1, false, ms.data(), work_);
-        float* p = floats(points_, 6 * fp.mpad);
         ensure(field_order_, fp.m * sizeof(std::uint32_t));
-        auto* order = static_cast<std::uint32_t*>(field_order_.contents);
-        const std::vector<float>* src[6] = {&fp.x, &fp.y, &fp.z, &fp.lx, &fp.ly, &fp.lz};
-        parallel_for(8, [&](std::size_t c) {
-            if (c < 6) {
-                std::memcpy(p + c * fp.mpad, src[c]->data(), fp.mpad * sizeof(float));
-            } else if (c == 6) {
-                std::memcpy(order, fp.order.data(), fp.m * sizeof(std::uint32_t));
-            } else {
-                for (std::size_t i = 0; i < size; ++i) {
-                    mo[i] -= ms[i];
-                }
-            }
-        });
+        std::memcpy(field_order_.contents, fp.order.data(), fp.m * sizeof(std::uint32_t));
+        for (std::size_t i = 0; i < size; ++i) {
+            mo[i] -= ms[i];
+        }
         ensure(field_part_, fp.mpad);
         std::memcpy(field_part_.contents, fp.part.data(), fp.mpad);
         params_.stride = static_cast<std::uint32_t>(fp.mpad);
