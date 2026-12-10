@@ -29,37 +29,73 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
         }
     }
 
-    // Calls f(j) for the sorted panels j whose centroids are within r of x.
-    auto within = [&](const Vec3d& x, double r, auto&& f) {
+    // The leaves of the panels' tree near each: those whose boxes come within its panels' reach of
+    // its box. A ball of radius reach * size[i] about one of its panels lies within that margin of
+    // the box, so the leaves it meets are among them; one walk a leaf finds them, where a walk a
+    // panel would.
+    std::vector<std::uint32_t> leaf_node, leaf_of(n);
+    for (std::size_t a = 0; a < d.tree.size(); ++a) {
+        const KdTree::Node& nd = d.tree[a];
+        if (nd.left < 0) {
+            std::fill(leaf_of.begin() + nd.begin, leaf_of.begin() + nd.end,
+                      static_cast<std::uint32_t>(leaf_node.size()));
+            leaf_node.push_back(static_cast<std::uint32_t>(a));
+        }
+    }
+    std::vector<std::vector<std::uint32_t>> near_leaves(leaf_node.size());
+    parallel_for(leaf_node.size(), [&](std::size_t q) {
+        const KdTree::Node& A = d.tree[leaf_node[q]];
+        double r = 0;
+        for (std::uint32_t j = A.begin; j < A.end; ++j) {
+            r = std::max(r, reach * size[j]);
+        }
         const double r2 = r * r;
         std::int32_t st[128];
         int top = 0;
         st[top++] = 0;
         while (top > 0) {
-            const KdTree::Node& nd = d.tree[static_cast<std::size_t>(st[--top])];
+            const auto b = static_cast<std::size_t>(st[--top]);
+            const KdTree::Node& B = d.tree[b];
+            const double dx = std::max({B.lo.x - A.hi.x, 0.0, A.lo.x - B.hi.x});
+            const double dy = std::max({B.lo.y - A.hi.y, 0.0, A.lo.y - B.hi.y});
+            const double dz = std::max({B.lo.z - A.hi.z, 0.0, A.lo.z - B.hi.z});
+            if (dx * dx + dy * dy + dz * dz > r2) {
+                continue;
+            }
+            if (B.left < 0) {
+                near_leaves[q].push_back(static_cast<std::uint32_t>(b));
+            } else {
+                st[top++] = B.left;
+                st[top++] = B.right;
+            }
+        }
+    });
+
+    // Calls f(j, |c_j - c_i|^2) for the sorted panels j whose centroids are within r of panel i's.
+    auto within = [&](std::uint32_t i, double r, auto&& f) {
+        const Vec3d x = c[i];
+        const double r2 = r * r;
+        for (const std::uint32_t b : near_leaves[leaf_of[i]]) {
+            const KdTree::Node& nd = d.tree[b];
             const double dx = std::max({nd.lo.x - x.x, 0.0, x.x - nd.hi.x});
             const double dy = std::max({nd.lo.y - x.y, 0.0, x.y - nd.hi.y});
             const double dz = std::max({nd.lo.z - x.z, 0.0, x.z - nd.hi.z});
             if (dx * dx + dy * dy + dz * dz > r2) {
                 continue;
             }
-            if (nd.left < 0) {
-                for (std::uint32_t j = nd.begin; j < nd.end; ++j) {
-                    const Vec3d e = c[j] - x;
-                    if (dot(e, e) <= r2) {
-                        f(j);
-                    }
+            for (std::uint32_t j = nd.begin; j < nd.end; ++j) {
+                const Vec3d e = c[j] - x;
+                const double e2 = dot(e, e);
+                if (e2 <= r2) {
+                    f(j, e2);
                 }
-            } else {
-                st[top++] = nd.left;
-                st[top++] = nd.right;
             }
         }
     };
 
-    // Each block's neighbours, the nearest (in distance over the finding panel's size) first. A
-    // range of blocks shares scratch: a panel's stamp says which block found it last, and its
-    // ratio is the nearest so far for that block.
+    // Each block's neighbours, the nearest (in distance over the finding panel's size, compared
+    // squared) first. A range of blocks shares scratch: a panel's stamp says which block found it
+    // last, and its ratio is the nearest so far for that block.
     const std::size_t blocks = L.core_size.size();
     std::vector<std::vector<std::uint32_t>> extra(blocks);
     parallel_for_chunks(blocks, std::max<std::size_t>(1, blocks / (4 * num_threads())),
@@ -76,9 +112,9 @@ BlockLayout make_blocks(const PanelData& d, std::size_t core, double reach, std:
             }
             for (std::uint32_t q = 0; q < L.core_size[b]; ++q) {
                 const std::uint32_t i = own[q];
-                within(c[i], reach * size[i], [&](std::uint32_t j) {
-                    const Vec3d e = c[j] - c[i];
-                    const auto r = static_cast<float>(std::sqrt(dot(e, e)) / size[i]);
+                const double inv2 = 1.0 / (double(size[i]) * size[i]);
+                within(i, reach * size[i], [&](std::uint32_t j, double e2) {
+                    const auto r = static_cast<float>(e2 * inv2);
                     if (stamp[j] != id) {
                         stamp[j] = id;
                         ratio[j] = r;
