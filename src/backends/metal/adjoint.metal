@@ -126,6 +126,89 @@ kernel void pf_strip_far_t(device const Chunk* chunks [[buffer(0)]],
     far_t<true>(chunks, list, centre, lambda, out, tx, ty, tz, prm, qn, tlo, tg, sg, lane);
 }
 
+// far_t's for gradients' shape pass (one vector, K 1): the terms to order p + 1, kExpansionExt a
+// slot, those of order p + 1 for the clusters' centres (tree_centres_shape).
+template <bool Strips>
+inline void far_ext_t(device const Chunk* chunks, device const uint* list,
+                      device const float4* centre, device const float* lambda,
+                      device float* out, device const float* tx, device const float* ty,
+                      device const float* tz, constant AdjointParams& prm,
+                      device const float4* qn, device const float4* tlo, uint tg, uint sg,
+                      uint lane) {
+    Chunk c;
+    uint slot;
+    if (!chunk(chunks, prm, tg, sg, c, slot)) {
+        return;
+    }
+    const float3 cc = centre[c.item].xyz;
+    const Frame f{float3(prm.frame[0], prm.frame[1], prm.frame[2]),
+                  float3(prm.frame[3], prm.frame[4], prm.frame[5]),
+                  float3(prm.frame[6], prm.frame[7], prm.frame[8])};
+    float acc[pf::kExpansionExt];
+    for (uint k = 0; k < pf::kExpansionExt; ++k) {
+        acc[k] = 0.0f;
+    }
+    for (uint e = c.begin; e < c.end; ++e) {
+        const uint i = list[e] * 32 + lane;
+        const Target t = target(tx, ty, tz, tlo, qn, i);
+        const float3 rw = t.t - cc;
+        const float inv_r = metal::precise::rsqrt(metal::dot(rw, rw));
+        pf::TaylorExt<float> ak;
+        if (Strips) {
+            const V3<float> r = f.to(rw);
+            ak = kSheets && t.neumann ? pf::strip_taylor_derivative_ext(r, inv_r, f.to(t.q))
+                                      : pf::strip_taylor_ext(r, inv_r);
+            ak.a[0] = 0.0f;  // no monopole moment
+        } else {
+            ak = kSheets && t.neumann ? pf::taylor_derivative_ext(v3(rw), inv_r, v3(t.q))
+                                      : pf::taylor_ext(v3(rw), inv_r);
+        }
+        const float l = lambda[i];
+        for (uint k = 0; k < pf::kExpansionExt; ++k) {
+            acc[k] = metal::fma(l, ak.a[k], acc[k]);
+        }
+    }
+    for (uint k = 0; k < pf::kExpansionExt; ++k) {
+        const float s = metal::simd_sum(acc[k]);
+        if (lane == 0) {
+            out[slot * pf::kExpansionExt + k] = s;
+        }
+    }
+}
+
+kernel void pf_far_ext_t(device const Chunk* chunks [[buffer(0)]],
+                         device const uint* list [[buffer(1)]],
+                         device const float4* centre [[buffer(2)]],
+                         device const float* lambda [[buffer(3)]],
+                         device float* out [[buffer(4)]], device const float* tx [[buffer(5)]],
+                         device const float* ty [[buffer(6)]],
+                         device const float* tz [[buffer(7)]],
+                         constant AdjointParams& prm [[buffer(8)]],
+                         device const float4* qn [[buffer(15)]],
+                         device const float4* tlo [[buffer(16)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    far_ext_t<false>(chunks, list, centre, lambda, out, tx, ty, tz, prm, qn, tlo, tg, sg, lane);
+}
+
+kernel void pf_strip_far_ext_t(device const Chunk* chunks [[buffer(0)]],
+                               device const uint* list [[buffer(1)]],
+                               device const float4* centre [[buffer(2)]],
+                               device const float* lambda [[buffer(3)]],
+                               device float* out [[buffer(4)]],
+                               device const float* tx [[buffer(5)]],
+                               device const float* ty [[buffer(6)]],
+                               device const float* tz [[buffer(7)]],
+                               constant AdjointParams& prm [[buffer(8)]],
+                               device const float4* qn [[buffer(15)]],
+                               device const float4* tlo [[buffer(16)]],
+                               uint tg [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    far_ext_t<true>(chunks, list, centre, lambda, out, tx, ty, tz, prm, qn, tlo, tg, sg, lane);
+}
+
 // The panels of leaf c.item (range[c.item], at most kLeafSlots): each one's sum over the chunk's
 // targets of lambda_i times its kernel there, doublet (Doublet) or source, the transpose of
 // add_near (and of the dense operators, whose leaves are runs of panels every group lists).

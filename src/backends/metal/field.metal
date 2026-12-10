@@ -11,6 +11,8 @@
 // sums with atomics, the SIMD-group's lanes summed first: unlike the operators' passes, their sums
 // are not in a fixed order, and may differ between runs by their rounding.
 
+constant constexpr uint kTop = pf::kExpansionExt - pf::kExpansionTerms;  // order p + 1's terms
+
 // The SIMD-group's sum of v, added into *out.
 inline void add_sum(device metal::atomic_float* out, float v, uint lane) {
     const float s = metal::simd_sum(v);
@@ -27,9 +29,23 @@ inline void add_expansion(device metal::atomic_float* out, thread const pf::Tayl
     }
 }
 
+// The same to order p + 1 (pf_field_shape's): those to order p into out, and those of order p + 1
+// into top.
+inline void add_expansion(device metal::atomic_float* out, device metal::atomic_float* top,
+                          thread const pf::TaylorExt<float>& ak, float weight, uint lane) {
+    for (uint k = 0; k < pf::kExpansionTerms; ++k) {
+        add_sum(out + k, weight * ak.a[k], lane);
+    }
+    for (uint k = pf::kExpansionTerms; k < pf::kExpansionExt; ++k) {
+        add_sum(top + (k - pf::kExpansionTerms), weight * ak.a[k], lane);
+    }
+}
+
 // The walk. The points (as pf_velocity_tree's, stride prm.stride) weigh the velocity by w (zero at
 // the padding); self holds the sorted panel whose centroid a point is (its own terms the host's),
-// or -1. Into L and SL, the clusters' and strip clusters' adjoint expansions; pf_field_t: into o0,
+// or -1. Into L and SL, the clusters' and strip clusters' adjoint expansions (pf_field_shape: after
+// prm.nodes and prm.strip_nodes of those, their terms of order p + 1, kExpansionExt -
+// kExpansionTerms each, for the clusters' centres); pf_field_t: into o0,
 // o1 and o2, per panel w . grad Omega_j and w . grad S_j summed over the points, and per strip
 // w . its velocity per unit strength; pf_field_shape: into o0 and o1, per panel d/dv_k (9) and
 // per strip d/da and d/db (6), and per sorted point into gx, d/dx and the strips' terms' moments
@@ -99,9 +115,15 @@ inline void field_walk(device const PanelRecord* panels, device const float* poi
         if (cr.w <= prm.theta * (metal::distance(cr.xyz, b.xyz) - b.w) ||
             metal::simd_all(cr.w <= prm.theta * (metal::distance(cr.xyz, p.xyz) - p.w))) {
             const float3 r = th - cr.xyz;
-            const pf::Taylor<float> ak = pf::taylor_derivative(
-                v3(r), metal::precise::rsqrt(metal::dot(r, r)), v3(t.q));
-            add_expansion(L + uint(a) * pf::kExpansionTerms, ak, lw, lane);
+            const float inv_r = metal::precise::rsqrt(metal::dot(r, r));
+            if (Shape) {
+                add_expansion(L + uint(a) * pf::kExpansionTerms,
+                              L + prm.nodes * pf::kExpansionTerms + uint(a) * kTop,
+                              pf::taylor_derivative_ext(v3(r), inv_r, v3(t.q)), lw, lane);
+            } else {
+                add_expansion(L + uint(a) * pf::kExpansionTerms,
+                              pf::taylor_derivative(v3(r), inv_r, v3(t.q)), lw, lane);
+            }
             if (Shape && live) {
                 target_cluster(s.st, s.sq, t, cr, moments + uint(a) * pf::kExpansionTerms, lam);
                 counted(s);
@@ -172,10 +194,19 @@ inline void field_walk(device const PanelRecord* panels, device const float* poi
         if (cr.w <= prm.strip_theta * (db - b.w) ||
             metal::simd_all(cr.w <= prm.strip_theta * (dp - p.w))) {
             const float3 rw = th - cr.xyz;
-            pf::Taylor<float> ak = pf::strip_taylor_derivative(
-                f.to(rw), metal::precise::rsqrt(metal::dot(rw, rw)), f.to(t.q));
-            ak.a[0] = 0.0f;  // no monopole moment
-            add_expansion(SL + uint(a) * pf::kExpansionTerms, ak, lw, lane);
+            const float inv_r = metal::precise::rsqrt(metal::dot(rw, rw));
+            if (Shape) {
+                pf::TaylorExt<float> ak =
+                    pf::strip_taylor_derivative_ext(f.to(rw), inv_r, f.to(t.q));
+                ak.a[0] = 0.0f;  // no monopole moment
+                add_expansion(SL + uint(a) * pf::kExpansionTerms,
+                              SL + prm.strip_nodes * pf::kExpansionTerms + uint(a) * kTop, ak, lw,
+                              lane);
+            } else {
+                pf::Taylor<float> ak = pf::strip_taylor_derivative(f.to(rw), inv_r, f.to(t.q));
+                ak.a[0] = 0.0f;  // no monopole moment
+                add_expansion(SL + uint(a) * pf::kExpansionTerms, ak, lw, lane);
+            }
             if (Shape && live) {
                 target_strip_cluster(s.st, s.sq, s.sm, t, f, cr,
                                      strip_moments + uint(a) * pf::kExpansionTerms, lam);

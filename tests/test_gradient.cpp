@@ -1283,6 +1283,9 @@ namespace {
 
 TEST_CASE("gradients through the treecode: a rigid move changes no force") {
     tree_rigid(Backend::Cpu);
+#if defined(POTFLOW_HAVE_METAL)
+    tree_rigid(Backend::Metal);
+#endif
 }
 
 namespace {

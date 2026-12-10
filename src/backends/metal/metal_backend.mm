@@ -946,8 +946,8 @@ private:
         }
         if (tree_) {
             ensure_moments(1);
-            far = floats(a.far_out, a.far.count * kTreeTerms + 1);
-            strip_far = floats(a.strip_far_out, a.strip_far.count * kTreeTerms + 1);
+            far = floats(a.far_out, a.far.count * kTreeExt + 1);
+            strip_far = floats(a.strip_far_out, a.strip_far.count * kTreeExt + 1);
         }
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [dev_.queue commandBuffer];
@@ -985,8 +985,8 @@ private:
             [enc setBuffer:sigma_ offset:0 atIndex:13];
             encode_chunks(enc, @"pf_shape_sources", 1, a.near, a.near_range, a.shape_out);
             if (tree_) {
-                encode_chunks(enc, @"pf_far_t", 1, a.far, centre_, a.far_out);
-                encode_chunks(enc, @"pf_strip_far_t", 1, a.strip_far, strip_centre_,
+                encode_chunks(enc, @"pf_far_ext_t", 1, a.far, centre_, a.far_out);
+                encode_chunks(enc, @"pf_strip_far_ext_t", 1, a.strip_far, strip_centre_,
                               a.strip_far_out);
             }
             [enc setBuffer:sw_ offset:0 atIndex:12];
@@ -1004,8 +1004,8 @@ private:
         // (in their own order) d/dx and the strips' terms' moments.
         std::vector<double> at_sheets, at_points;
         if (field) {
-            zeroed(a.fL, nodes * kTreeTerms + 1);
-            zeroed(a.fSL, strip_nodes * kTreeTerms + 1);
+            zeroed(a.fL, nodes * kTreeExt + 1);
+            zeroed(a.fSL, strip_nodes * kTreeExt + 1);
             zeroed(a.f0, 9 * n);
             zeroed(a.f1, 6 * ns + 1);
             bool fresh = !tree_; // the flow field's own tree's moments, made first
@@ -1117,38 +1117,53 @@ private:
             moment += cross(l, Vec3d{gs[6 * w + 3], gs[6 * w + 4], gs[6 * w + 5]});
         }
 
-        // The far field, through the moments: the operators' expansions and the flow field's.
+        // The far field, through the moments and the clusters' centres: the operators' expansions
+        // and the flow field's, L to order p and T of order p + 1.
         if (tc != nullptr) {
-            const auto adjoint_expansions = [](const Chunks& c, const float* x, std::size_t items) {
-                std::vector<double> L(items * kTreeTerms, 0.0);
-                parallel_for(items, [&](std::size_t q) {
-                    for (std::uint32_t slot = c.first[q]; slot < c.first[q + 1]; ++slot) {
-                        for (std::size_t t = 0; t < kTreeTerms; ++t) {
-                            L[q * kTreeTerms + t] += x[std::size_t{slot} * kTreeTerms + t];
+            const auto expansions = [&](const Chunks* c, const float* x, id<MTLBuffer> f,
+                                        std::size_t items, std::vector<double>& L,
+                                        std::vector<double>& T) {
+                L.assign(items * kTreeTerms, 0.0);
+                T.assign(items * kTreeTop, 0.0);
+                if (c != nullptr) {
+                    parallel_for(items, [&](std::size_t q) {
+                        for (std::uint32_t slot = c->first[q]; slot < c->first[q + 1]; ++slot) {
+                            const float* xs = x + std::size_t{slot} * kTreeExt;
+                            for (std::size_t t = 0; t < kTreeTerms; ++t) {
+                                L[q * kTreeTerms + t] += xs[t];
+                            }
+                            for (std::size_t t = 0; t < kTreeTop; ++t) {
+                                T[q * kTreeTop + t] += xs[kTreeTerms + t];
+                            }
                         }
-                    }
-                });
-                return L;
-            };
-            const auto with_field = [&](std::vector<double> L, id<MTLBuffer> f) {
-                if (field) {
-                    const auto* x = static_cast<const float*>(f.contents);
+                    });
+                }
+                if (field) { // the walk's: L's, then T's
+                    const auto* xf = static_cast<const float*>(f.contents);
                     for (std::size_t t = 0; t < L.size(); ++t) {
-                        L[t] += x[t];
+                        L[t] += xf[t];
+                    }
+                    for (std::size_t t = 0; t < T.size(); ++t) {
+                        T[t] += xf[L.size() + t];
                     }
                 }
-                return L;
             };
-            std::vector<double> L = with_field(tree_ ? adjoint_expansions(a.far, far, nodes)
-                                                     : std::vector<double>(nodes * kTreeTerms, 0.0),
-                                               a.fL);
+            std::vector<double> L, T;
+            expansions(tree_ ? &a.far : nullptr, far, a.fL, nodes, L, T);
             tree_moments_shape(d_, *tc, L.data(), mu, sigma, gv.data());
+            // The moments here are A mu's less S sigma's, tree_centres_shape's the reverse.
+            for (double& x : T) {
+                x = -x;
+            }
+            tree_centres_shape(
+                *tc, T.data(),
+                static_cast<const float*>((tree_ ? moments_ : field_moments_).contents), gv.data());
             if (strip_nodes > 0) {
-                std::vector<double> SL =
-                    with_field(tree_ ? adjoint_expansions(a.strip_far, strip_far, strip_nodes)
-                                     : std::vector<double>(strip_nodes * kTreeTerms, 0.0),
-                               a.fSL);
+                std::vector<double> SL, ST;
+                expansions(tree_ ? &a.strip_far : nullptr, strip_far, a.fSL, strip_nodes, SL, ST);
                 moment += strip_moments_shape(d_, *tc, SL.data(), sw, gs.data());
+                strip_centres_shape(*tc, ST.data(),
+                                    static_cast<const float*>(strip_moments_.contents), gs.data());
             }
         }
 
@@ -1255,6 +1270,8 @@ private:
             }
         }
         FieldWalk walk{std::move(fp.order), params_};
+        walk.prm.nodes = static_cast<std::uint32_t>(t.nodes);
+        walk.prm.strip_nodes = static_cast<std::uint32_t>(t.strip_nodes);
         walk.prm.m = static_cast<std::uint32_t>(count);
         walk.prm.stride = static_cast<std::uint32_t>(fp.mpad);
         walk.prm.theta = static_cast<float>(t.theta);
