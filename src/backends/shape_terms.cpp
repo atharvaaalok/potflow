@@ -29,7 +29,8 @@ void add_target_terms(const PanelData& d, const AdjointSeeds& seeds, const doubl
         }
         const bool neumann = !d.qx.empty() && (d.qx[s] != 0 || d.qy[s] != 0 || d.qz[s] != 0);
         const bool sheet = !d.reach.empty() && d.reach[s] > 1.0f;
-        const double li = seeds.lambda[i], mi = seeds.mu[i], si = seeds.sigma[i];
+        const double li = seeds.lambda != nullptr ? seeds.lambda[i] : 0.0;
+        const double mi = seeds.mu[i], si = seeds.sigma[i];
         const Vec3d gi = seeds.g != nullptr && sheet ? seeds.g[i] : Vec3d{};
         const bool own = (li != 0 && si != 0) || dot(gi, gi) > 0;
         if (!neumann && !own) {

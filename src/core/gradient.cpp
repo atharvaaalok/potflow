@@ -191,8 +191,8 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     const bool sheets = g.sheet_panels > 0;
     const bool compressible = mach > 0;
     const double pi4 = 4 * std::numbers::pi;
-    detail::Backend& adjoint = gradient_backend();
     detail::Backend& operators = adjoint_operators();
+    detail::Backend& shapes = operator_shapes();
 
     // Each condition's state between the passes.
     struct State {
@@ -376,8 +376,8 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         pw.insert(pw.end(), st.at_b.begin(), st.at_b.end());
         st.sigmab.assign(n, 0.0);
         if (!pts.empty()) {
-            adjoint.velocity_transposed(pts.data(), pts.size(), pw.data(), st.mub.data(),
-                                         st.sigmab.data());
+            gradient_backend().velocity_transposed(pts.data(), pts.size(), pw.data(), st.mub.data(),
+                                                   st.sigmab.data());
         }
         std::copy(st.mub.begin(), st.mub.end(), rhs.begin() + static_cast<std::ptrdiff_t>(q * n));
     }
@@ -433,7 +433,19 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         sg.panel.assign(3 * all, Vec3d{});
         sg.strip.assign(2 * strips, Vec3d{});
         sg.points.assign(st.at.size(), Vec3d{});
-        adjoint.shape(seeds, sg);
+        if (shapes.has_gradients()) {
+            shapes.shape(seeds, sg);
+        } else {
+            // The operators' terms on the solver's backend, the flow field's on the CPU's.
+            detail::AdjointSeeds field = seeds;
+            seeds.g = nullptr;
+            seeds.m = 0;
+            shapes.shape(seeds, sg);
+            if (field.g != nullptr || field.m > 0) {
+                field.lambda = nullptr;
+                gradient_backend().shape(field, sg);
+            }
+        }
 
         // The sources, sigma = -n . to_solved(onset), and sheets' rows' onset terms,
         // -4 pi q . to_solved(onset): both -v . to_solved(onset) for a vector v of the problem

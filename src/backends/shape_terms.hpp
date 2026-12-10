@@ -17,7 +17,8 @@ namespace potflow::detail {
 // moving with its panel (its centroid: a third of gt, 3 per target, to each vertex), a Neumann
 // row's scale q (row_scale) moving with it (gq its cotangent, 3 per target; null without Neumann
 // rows), and its own panel's terms, its source at its centroid (at a Neumann row its limit,
-// 2 pi q.n) and at thin sheets its doublet's velocity there weighted by seeds.g.
+// 2 pi q.n; none without seeds.lambda) and at thin sheets its doublet's velocity there weighted
+// by seeds.g.
 void add_target_terms(const PanelData& d, const AdjointSeeds& seeds, const double* gt,
                       const double* gq, std::vector<Vec3d>& grad);
 

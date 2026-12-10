@@ -38,7 +38,7 @@ struct FieldMap {
 // points, each times a weight, summed. Backend::shape differentiates that sum with respect to the
 // geometry, mu and sigma held fixed.
 struct AdjointSeeds {
-    const double* lambda = nullptr;  // n: each row's weight
+    const double* lambda = nullptr;  // n: each row's weight (null: none, the field's terms alone)
     const Vec3d* g = nullptr;        // n or null: the weight of Backend::velocity's g at each
                                      // panel's centroid (the panel's own term included)
     const double* mu = nullptr;      // n
@@ -99,12 +99,15 @@ public:
     virtual BlockOperator preconditioner(double /*radius*/) { return {}; }
 
     // For gradients (Solver::gradient), where has_gradients (else the Solver takes a CPU
-    // backend's for the same geometry), or where has_adjoint_operators the adjoint solve's
-    // operators alone (apply_transposed, source_transposed, preconditioner_transposed; the shape
-    // derivatives then come from a CPU backend). The adjoint operators z = A^T lambda and
-    // z = S^T lambda, as apply and source take k vectors.
+    // backend's for the same geometry), or in part: where has_adjoint_operators the adjoint
+    // solve's operators (apply_transposed, source_transposed, preconditioner_transposed), and
+    // where has_operator_shapes also shape for the operators' terms alone (AdjointSeeds::lambda;
+    // the flow field's, g and the points, then come from a CPU backend, which takes a null
+    // lambda). The adjoint operators z = A^T lambda and z = S^T lambda, as apply and source take
+    // k vectors.
     [[nodiscard]] virtual bool has_gradients() const { return false; }
-    [[nodiscard]] virtual bool has_adjoint_operators() const { return has_gradients(); }
+    [[nodiscard]] virtual bool has_adjoint_operators() const { return has_operator_shapes(); }
+    [[nodiscard]] virtual bool has_operator_shapes() const { return has_gradients(); }
     virtual void apply_transposed(const double* /*lambda*/, double* /*z*/, int /*k*/) {
         unsupported();
     }

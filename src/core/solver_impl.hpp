@@ -163,12 +163,15 @@ struct Solver::Impl {
         radius = options.preconditioner_radius.value_or(blocks ? 1.0 : 2.0);
     }
 
-    // The backend gradients take their shape derivatives (and the flow field's transpose) from:
-    // the solver's own, or (GPUs, for now) a CPU backend for the same geometry, which discretizes
-    // it alike; and the one their adjoint solve's operators come from, the solver's own where it
-    // has them.
+    // The backend gradients take the flow field's transpose and shape derivatives from: the
+    // solver's own, or (GPUs, for now) a CPU backend for the same geometry, which discretizes it
+    // alike; and the ones their adjoint solve's operators and the operators' shape derivatives
+    // come from, the solver's own where it has them.
     detail::Backend& adjoint_operators() {
         return backend->has_adjoint_operators() ? *backend : gradient_backend();
+    }
+    detail::Backend& operator_shapes() {
+        return backend->has_operator_shapes() ? *backend : gradient_backend();
     }
     detail::Backend& gradient_backend() {
         if (backend->has_gradients()) {

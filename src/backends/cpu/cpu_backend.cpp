@@ -219,8 +219,12 @@ public:
     void shape(const AdjointSeeds& seeds, ShapeGradient& out) override {
         const cpu::ShapeKernels& sk = k_.shape();
         const std::size_t n = d_.n, m = d_.m, ns = d_.strips.size();
+        // Without lambda, the flow field's terms alone (a GPU backend's operators take the rest).
+        const TreeCode* ot = seeds.lambda != nullptr ? tree_.get() : nullptr;
         std::vector<float> lam(d_.npad), mu(n), sigma(n), sw(ns + 1);
-        scatter_sorted_transposed(d_, seeds.lambda, 1, lam.data());
+        if (seeds.lambda != nullptr) {
+            scatter_sorted_transposed(d_, seeds.lambda, 1, lam.data());
+        }
         gather_sorted(d_, seeds.mu, 1, mu.data());
         gather_sorted(d_, seeds.sigma, 1, sigma.data());
         strip_strengths(d_, mu.data(), 1, sw.data());
@@ -240,7 +244,7 @@ public:
         std::vector<double> L, SL;
         std::vector<float> mo, smo;
         cpu::ShapeSeeds op = base;
-        if (tree_) {
+        if (ot != nullptr) {
             moments_of(*tree_, mu, sigma, false, mo, smo, sw);
             op.moments = mo.data();
             op.strip_moments = smo.data();
@@ -251,13 +255,13 @@ public:
             L.assign(tree_->nodes * kTreeTerms, 0.0);
             SL.assign(tree_->strip_nodes * kTreeTerms, 0.0);
         }
-        sk.targets(d_, tree_.get(), op, gt.data(), d_.qx.empty() ? nullptr : gq.data(),
-                   tq.data());
-        for (std::size_t s = 0; s < m; ++s) {
-            moment += Vec3d{tq[3 * s], tq[3 * s + 1], tq[3 * s + 2]};
+        if (seeds.lambda != nullptr) {
+            sk.targets(d_, ot, op, gt.data(), d_.qx.empty() ? nullptr : gq.data(), tq.data());
+            for (std::size_t s = 0; s < m; ++s) {
+                moment += Vec3d{tq[3 * s], tq[3 * s + 1], tq[3 * s + 2]};
+            }
+            sk.sources(d_, ot, inverse_.get(), op, gv.data(), gs.data(), L.data(), SL.data());
         }
-        sk.sources(d_, tree_.get(), inverse_.get(), op, gv.data(), gs.data(), L.data(),
-                   SL.data());
 
         // The flow field at the thin sheets' centroids (all of them, as Solver's finish asks for
         // them) and at the points.
@@ -310,7 +314,7 @@ public:
 
         // The far field, through the moments: the operators' L weighs lambda's S sigma - A mu,
         // the field's its velocity, A mu - S sigma.
-        if (tree_ && ft == tree_.get()) {
+        if (ot != nullptr && ft == ot) {
             for (std::size_t i = 0; i < L.size(); ++i) {
                 L[i] -= Lf[i];
             }
@@ -327,9 +331,9 @@ public:
             tree_moments_shape(d_, *ft, Lf.data(), mu.data(), sigma.data(), gv.data());
             moment += strip_moments_shape(d_, *ft, SLf.data(), sw.data(), gs.data());
         }
-        if (tree_) {
-            tree_moments_shape(d_, *tree_, L.data(), mu.data(), sigma.data(), gv.data());
-            moment += strip_moments_shape(d_, *tree_, SL.data(), sw.data(), gs.data());
+        if (ot != nullptr) {
+            tree_moments_shape(d_, *ot, L.data(), mu.data(), sigma.data(), gv.data());
+            moment += strip_moments_shape(d_, *ot, SL.data(), sw.data(), gs.data());
         }
 
         // Per sorted panel's vertices: the sources' side, each target (its panel's centroid) and

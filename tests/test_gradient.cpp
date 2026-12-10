@@ -934,9 +934,23 @@ double relative(const std::vector<Vec3d>& x, const std::vector<Vec3d>& y) {
     return den > 0 ? std::sqrt(num / den) : std::sqrt(num);
 }
 
-// The CPU backend's shape derivatives against the reference backend's, for random seeds (no
-// smoothness to hide a wrong pair): each part's difference relative to its size.
-void compare_shapes(const detail::Geometry& geo, const detail::BackendOptions& bo, double tol) {
+// A fast backend for a geometry, or null where there is none (no GPU).
+using MakeBackend = std::function<std::unique_ptr<detail::Backend>(const detail::Geometry&,
+                                                                   const detail::BackendOptions&)>;
+std::unique_ptr<detail::Backend> cpu_backend(const detail::Geometry& geo,
+                                             const detail::BackendOptions& bo) {
+    return detail::make_cpu_backend(geo, bo);
+}
+
+// A fast backend's shape derivatives against the reference backend's, for random seeds (no
+// smoothness to hide a wrong pair): each part's difference relative to its size. Where the backend
+// has the operators' terms alone, a CPU backend's flow field's join them, as in Solver::gradient.
+void compare_shapes(const detail::Geometry& geo, const detail::BackendOptions& bo, double tol,
+                    const MakeBackend& make = cpu_backend) {
+    const auto fast = make(geo, bo);
+    if (!fast) {
+        return;
+    }
     const std::size_t n = geo.unknowns();
     std::vector<double> lambda = random_vector(n, 31), mu = random_vector(n, 32),
                         sigma = random_vector(n, 33);
@@ -967,13 +981,21 @@ void compare_shapes(const detail::Geometry& geo, const detail::BackendOptions& b
         out.panel.assign(3 * geo.body.count(), Vec3d{});
         out.strip.assign(2 * geo.wake.count(), Vec3d{});
         out.points.assign(points.size(), Vec3d{});
-        be.shape(seeds, out);
+        if (be.has_gradients()) {
+            be.shape(seeds, out);
+            return out;
+        }
+        detail::AdjointSeeds operators = seeds, field = seeds;
+        operators.g = nullptr;
+        operators.m = 0;
+        be.shape(operators, out);
+        field.lambda = nullptr;
+        detail::make_cpu_backend(geo, bo)->shape(field, out);
         return out;
     };
     const auto ref = detail::make_reference_backend(geo);
-    const auto cpu = detail::make_cpu_backend(geo, bo);
-    const detail::ShapeGradient a = run(*ref), b = run(*cpu);
-    INFO(cpu->name());
+    const detail::ShapeGradient a = run(*ref), b = run(*fast);
+    INFO(fast->name());
     CHECK(relative(a.panel, b.panel) <= tol);
     CHECK(relative(a.strip, b.strip) <= tol);
     CHECK(relative(a.points, b.points) <= tol);
@@ -983,9 +1005,8 @@ void compare_shapes(const detail::Geometry& geo, const detail::BackendOptions& b
     CHECK(norm(across(a.direction - b.direction)) <= tol * norm(across(a.direction)));
 }
 
-}  // namespace
-
-TEST_CASE("CPU shape derivatives match the reference's") {
+// Small cases, every pair exact and at the default settings.
+void shape_cases(const MakeBackend& make) {
     TriMesh wing = shapes::naca_wing("2412", 1, 4, 16, 12);
     repair(wing);
     TriMesh half;
@@ -1022,15 +1043,16 @@ TEST_CASE("CPU shape derivatives match the reference's") {
         detail::BackendOptions exact;
         exact.far_field_ratio = 1e6;
         exact.tree_theta = 0.0;
-        compare_shapes(geo, exact, 2e-4);
+        compare_shapes(geo, exact, 2e-4, make);
         // Point forms and the field's treecode: to their accuracy.
         detail::BackendOptions defaults;
         defaults.tree_theta = 0.4;
-        compare_shapes(geo, defaults, 3e-3);
+        compare_shapes(geo, defaults, 3e-3, make);
     }
 }
 
-TEST_CASE("CPU shape derivatives through the treecode match the reference's") {
+// Through the treecode's clusters and strip clusters.
+void tree_shape_cases(const MakeBackend& make) {
     // Long enough that each tip sees the other's panels and wake strips as clusters.
     for (const bool sheet : {false, true}) {
         TriMesh mesh =
@@ -1044,9 +1066,35 @@ TEST_CASE("CPU shape derivatives through the treecode match the reference's") {
         detail::BackendOptions tree;
         tree.far_field_ratio = 1e6;
         tree.tree_theta = 0.25;
-        compare_shapes(geo, tree, 2e-4);
+        compare_shapes(geo, tree, 2e-4, make);
     }
 }
+
+}  // namespace
+
+TEST_CASE("CPU shape derivatives match the reference's") { shape_cases(cpu_backend); }
+TEST_CASE("CPU shape derivatives through the treecode match the reference's") {
+    tree_shape_cases(cpu_backend);
+}
+
+#if defined(POTFLOW_HAVE_METAL)
+namespace {
+std::unique_ptr<detail::Backend> metal_backend(const detail::Geometry& geo,
+                                               const detail::BackendOptions& bo) {
+    std::string why;
+    auto be = detail::make_metal_backend(geo, bo, &why);
+    if (!be) {
+        MESSAGE("no Metal device: ", why);
+    }
+    return be;
+}
+}  // namespace
+
+TEST_CASE("Metal shape derivatives match the reference's") { shape_cases(metal_backend); }
+TEST_CASE("Metal shape derivatives through the treecode match the reference's") {
+    tree_shape_cases(metal_backend);
+}
+#endif
 
 namespace {
 
@@ -1133,23 +1181,31 @@ TEST_CASE("gradients on the CPU backend match the reference backend's") {
 }
 
 #if defined(POTFLOW_HAVE_METAL)
-TEST_CASE("gradients on Metal (through a CPU backend) match the CPU backend's") {
-    const TriMesh wing = shapes::naca_wing("2412", 1, 4, 16, 12);
-    Conditions c;
-    c.velocity = {1, 0, 0.08};
-    Cotangents ct;
-    ct.force = {0, 0, 1};
-    ct.moment = {0, 0.3, 0};
-    std::vector<Gradient> g;
-    for (const Backend b : {Backend::Cpu, Backend::Metal}) {
-        SolverOptions opt;
-        opt.backend = b;
-        Solver solver(wing, opt);
-        const Result r = solver.solve(c);
-        g.push_back(solver.gradient({&r, 1}, {&ct, 1})[0]);
+TEST_CASE("gradients on Metal match the CPU backend's") {
+    // A wing (the GPU's terms alone) and a thin plate (sheets: the flow field's terms the CPU's),
+    // with forces and the velocity at points.
+    for (const bool sheet : {false, true}) {
+        const TriMesh mesh =
+            sheet ? shapes::plate(1, 2, 12, 10) : shapes::naca_wing("2412", 1, 4, 16, 12);
+        Conditions c;
+        c.velocity = {1, 0, 0.08};
+        Cotangents ct;
+        ct.force = {0, 0, 1};
+        ct.moment = {0, 0.3, 0};
+        ct.points = {{1.5, 0.3, 0.2}, {-0.5, 1, -0.3}};
+        ct.field = {{0.2, 0, 1}, {1, 0.5, 0}};
+        std::vector<Gradient> g;
+        for (const Backend b : {Backend::Cpu, Backend::Metal}) {
+            SolverOptions opt;
+            opt.backend = b;
+            Solver solver(mesh, opt);
+            const Result r = solver.solve(c);
+            g.push_back(solver.gradient({&r, 1}, {&ct, 1})[0]);
+        }
+        INFO("sheet: ", sheet);
+        CHECK(relative(g[0].vertices, g[1].vertices) <= 1e-3);
+        CHECK(norm(g[0].velocity - g[1].velocity) <= 1e-3 * norm(g[0].velocity));
     }
-    CHECK(relative(g[0].vertices, g[1].vertices) <= 1e-3);
-    CHECK(norm(g[0].velocity - g[1].velocity) <= 1e-3 * norm(g[0].velocity));
 }
 #endif
 
