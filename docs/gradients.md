@@ -228,12 +228,12 @@ plates, default options ([`bench/gradient_times.cpp`](../bench/gradient_times.cp
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 9 | 8 | 30 | 3.22 | 30 | 3.22 |
-| Sphere | 20,480 | 27 | 23 | 60 | 2.17 | 60 | 2.17 |
-| Wing | 12,476 | 62 | 53 | 109 | 1.75 | 80 | 1.29 |
-| Wing | 37,244 | 305 | 292 | 495 | 1.62 | 351 | 1.15 |
-| Plate | 9,216 | 79 | 74 | 168 | 2.13 | 140 | 1.78 |
-| Plate | 36,864 | 570 | 552 | 1,044 | 1.83 | 755 | 1.33 |
+| Sphere | 5,120 | 8 | 7 | 27 | 3.40 | 27 | 3.37 |
+| Sphere | 20,480 | 25 | 21 | 53 | 2.15 | 54 | 2.16 |
+| Wing | 12,476 | 56 | 47 | 92 | 1.66 | 69 | 1.23 |
+| Wing | 37,244 | 288 | 261 | 454 | 1.58 | 321 | 1.11 |
+| Plate | 9,216 | 76 | 71 | 132 | 1.73 | 107 | 1.41 |
+| Plate | 36,864 | 536 | 518 | 823 | 1.54 | 571 | 1.07 |
 
 The adjoint solve takes about as many iterations as the solve, and after a design step, starting
 from the last one's solution, about half as many (spheres converge in 3 either way, so the shape
@@ -241,7 +241,18 @@ pass's fixed cost shows there). Further objectives of the same solve add a shape
 solve. Memory beyond the solver's own: the inverted interaction lists (about the forward's again),
 created on the first gradient, and a few vectors per objective.
 
-On Apple GPUs (Metal) the adjoint solve runs on the GPU, with the transposes gathered over the
-inverted lists as on the CPU, and the shape pass on a CPU backend made on the first gradient, for
-now: a 37,244-panel wing's gradient takes 151 ms against a 67 ms first solve (2.2 times; 501 ms
-when all of it ran on the CPU). CUDA solvers take their gradients on a CPU backend, for now.
+On Apple GPUs (Metal) the adjoint solve and the operators' shape pass run on the GPU, the
+transposes and the shape pass's sources' side gathered over the inverted lists as on the CPU. The
+flow field's terms (thin sheets' mean velocity, field points) run on a CPU backend made when an
+objective needs them, for now, which is most of a plate's gradient. On the M4 Max's GPU:
+
+| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Sphere | 5,120 | 6 | 4 | 10 | 1.74 | 10 | 1.74 |
+| Sphere | 20,480 | 11 | 6 | 22 | 1.99 | 21 | 1.85 |
+| Wing | 12,476 | 24 | 15 | 35 | 1.48 | 26 | 1.10 |
+| Wing | 37,244 | 57 | 36 | 72 | 1.27 | 55 | 0.97 |
+| Plate | 9,216 | 29 | 24 | 65 | 2.22 | 61 | 2.07 |
+| Plate | 36,864 | 101 | 73 | 227 | 2.26 | 198 | 1.97 |
+
+CUDA solvers take their gradients on a CPU backend, for now.

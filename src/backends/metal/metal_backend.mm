@@ -394,8 +394,8 @@ public:
         });
     }
 
-    // Gradients' adjoint solve on the GPU; their shape derivatives come from a CPU backend.
-    [[nodiscard]] bool has_adjoint_operators() const override { return true; }
+    // Gradients' adjoint solve on the GPU, and the operators' shape derivatives (shape, below); the
+    // flow field's come from a CPU backend.
     void apply_transposed(const double* lambda, double* z, int k) override {
         transposed(lambda, z, k, true);
     }

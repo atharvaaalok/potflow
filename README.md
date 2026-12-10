@@ -250,12 +250,12 @@ converged value than the pressure force along the freestream. `potflow.torch.Flo
 morphing the mesh), and `potflow sensitivity` (the MCP tool `shape_sensitivity`) reports
 coefficients' derivatives and writes their surface sensitivities for ParaView.
 [`examples/optimize`](examples/optimize) twists a wing for least induced drag at fixed lift with
-SciPy or PyTorch, in 6-9 solves, and its loading becomes elliptic. A gradient costs 1.6-2.1 times
-a first solve on the M4 Max CPU at 10,000-40,000 panels, and on lifting cases 1.15-1.35 times
-after a design step (`Solver.moved`, whose adjoint solve starts from the last design's). Apple
-GPUs take the adjoint solve on the GPU and the rest on the CPU, NVIDIA GPUs all of it on the CPU,
-for now. The method, what it holds fixed, its accuracy and costs are in
-[`docs/gradients.md`](docs/gradients.md).
+SciPy or PyTorch, in 6-9 solves, and its loading becomes elliptic. A gradient costs 1.5-2.2 times
+a first solve on the M4 Max CPU at 10,000-40,000 panels, and on lifting cases 1.1-1.4 times after
+a design step (`Solver.moved`, whose adjoint solve starts from the last design's); on its GPU a
+wing's costs 1.3-1.5 times, and 1.0-1.1 after a step. Apple GPUs take all but the flow field's
+terms on the GPU, NVIDIA GPUs all of it on the CPU, for now. The method, what it holds fixed, its
+accuracy and costs are in [`docs/gradients.md`](docs/gradients.md).
 
 ## C++
 
