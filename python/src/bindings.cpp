@@ -459,8 +459,8 @@ NB_MODULE(_core, m) {
             "trailing_edge_angle"_a = 135.0, "wake_direction"_a = nb::none(),
             "symmetry_planes"_a = std::vector<Plane>{}, "thin_sheets"_a = true,
             "feature_angle"_a = 50.0, "far_field"_a = 10.0, "tree_theta"_a = nb::none(),
-            "preconditioner_radius"_a = nb::none(),
-            "tolerance"_a = 1e-6, "max_iterations"_a = 500, "repair"_a = true)
+            "preconditioner_radius"_a = nb::none(), "tolerance"_a = 1e-6, "max_iterations"_a = 500,
+            "repair"_a = true)
         .def(
             "prepare",
             [](Solver& s, Vec3d velocity) {
@@ -525,6 +525,20 @@ NB_MODULE(_core, m) {
             "Gradients of several objectives, one Cotangents per result (the same result may come "
             "more than once): those whose results share a problem, as solve_all's conditions do, "
             "share one adjoint solve.")
+        .def(
+            "moved",
+            [](const Solver& s, const Points& vertices) {
+                const std::vector<Vec3d> v = to_points(vertices);
+                nb::gil_scoped_release release;
+                return s.moved(v);
+            },
+            "vertices"_a,
+            "A solver for this one's mesh with its vertices moved, as a design step moves them: "
+            "(n, 3) positions for the vertices of the mesh given to this solver, in its order. It "
+            "keeps this one's repair of the mesh, and its adjoint solves (gradient) start from "
+            "this one's last solutions, which saves iterations for small moves; its solves start "
+            "from zero, so that results are functions of the vertices and conditions alone. This "
+            "solver and its results are left as they were.")
         .def_prop_ro("mesh", &Solver::mesh, nb::rv_policy::reference_internal,
                      "The mesh as solved (after repair); results are per face of it.")
         .def_prop_ro("stats", &Solver::stats);

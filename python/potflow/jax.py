@@ -112,7 +112,16 @@ class Flow:
     # The host's side.
 
     def _solve(self, vertices, velocity, rotation, reference_point, density, mach, points):
-        solver = _core.Solver(_core.Mesh(_f64(vertices), self.faces), **self.options)
+        # A design step from the last solve (Solver.moved): its adjoint solves start from the
+        # last gradient's solutions.
+        solver = None
+        if self.solver is not None:
+            try:
+                solver = self.solver.moved(_f64(vertices))
+            except ValueError:
+                pass
+        if solver is None:
+            solver = _core.Solver(_core.Mesh(_f64(vertices), self.faces), **self.options)
         result = solver.solve(
             velocity=tuple(_f64(velocity)),
             rotation=tuple(_f64(rotation)),

@@ -44,8 +44,8 @@ def test_grad_matches_finite_differences_and_jit():
             jnp.asarray(POINTS)]
     grads = jax.grad(j, argnums=(0, 1, 2, 3))(*args)
     jitted = jax.jit(jax.grad(j, argnums=(0, 1, 2, 3)))(*args)
-    for a, b in zip(grads, jitted):
-        assert np.allclose(a, b, rtol=1e-12, atol=0)
+    for a, b in zip(grads, jitted):  # the jitted adjoint solves start from the first's solution
+        assert np.allclose(a, b, rtol=1e-9, atol=1e-10 * float(jnp.max(jnp.abs(a))))
     rng = np.random.default_rng(5)
     for i, (h, rel) in enumerate([(1e-6, 2e-6), (1e-5, 1e-6), (1e-5, 1e-6), (1e-5, 1e-6)]):
         move = rng.standard_normal(args[i].shape)
@@ -81,18 +81,21 @@ def test_vmap_and_a_backward_after_its_solve_left_the_table():
     def lift(vertices, alpha):
         return flow(vertices, velocity=jnp.stack([1.0, 0.0, alpha])).force[2]
 
+    # Each adjoint solve starts from the last one's solution (Solver.moved): the same gradient
+    # repeated agrees to the solves' tolerance (1e-12 here), not to the last bit.
     alphas = jnp.array([0.02, 0.05, 0.1])
     lifts = jax.vmap(lift, in_axes=(None, 0))(v, alphas)
     assert np.allclose(lifts, [float(lift(v, a)) for a in alphas], rtol=1e-12)
     grads = jax.vmap(jax.grad(lift), in_axes=(None, 0))(v, alphas)
+    atol = 1e-10 * float(jnp.max(jnp.abs(grads)))
     for g, a in zip(grads, alphas):
-        assert np.allclose(g, jax.grad(lift)(v, a), rtol=1e-9, atol=1e-12)
+        assert np.allclose(g, jax.grad(lift)(v, a), rtol=1e-9, atol=atol)
     # Two solves forward, the first's backward last: it solves again.
     _, back0 = jax.vjp(lambda x: lift(x, 0.05), v)
     _, back1 = jax.vjp(lambda x: lift(x, 0.1), v)
     assert len(flow._solves) == 1
-    assert np.allclose(back0(1.0)[0], grads[1], rtol=1e-9, atol=1e-12)
-    assert np.allclose(back1(1.0)[0], grads[2], rtol=1e-9, atol=1e-12)
+    assert np.allclose(back0(1.0)[0], grads[1], rtol=1e-9, atol=atol)
+    assert np.allclose(back1(1.0)[0], grads[2], rtol=1e-9, atol=atol)
 
 
 def test_float32_shapes():

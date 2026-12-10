@@ -55,8 +55,7 @@ def _numpy(t, shape=None):
 class _Solve(torch.autograd.Function):
     @staticmethod
     def forward(ctx, flow, vertices, velocity, rotation, reference_point, density, mach, points):
-        mesh = _core.Mesh(_numpy(vertices, (-1, 3)), flow.faces)
-        solver = _core.Solver(mesh, **flow.options)
+        solver = flow._solver(_numpy(vertices, (-1, 3)))
         conditions = dict(
             velocity=tuple(_numpy(velocity, 3)),
             rotation=tuple(_numpy(rotation, 3)),
@@ -134,8 +133,18 @@ class Flow:
     def __init__(self, faces, **solver_options):
         self.faces = np.asarray(faces)
         self.options = solver_options
-        self.solver = None
+        self.solver = None  # the last solve's Solver and Result
         self.result = None
+
+    def _solver(self, vertices):
+        # A design step from the last solve (Solver.moved): its adjoint solves start from the
+        # last gradient's solutions.
+        if self.solver is not None:
+            try:
+                return self.solver.moved(vertices)
+            except ValueError:
+                pass
+        return _core.Solver(_core.Mesh(vertices, self.faces), **self.options)
 
     def __call__(
         self,
