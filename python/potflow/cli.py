@@ -5,6 +5,7 @@
     potflow solve half_wing.stl --symmetry y=0 --alpha 4 --area 3
     potflow solve building.stl --symmetry z=0 --velocity 10 4 0
     potflow sweep wing.stl --alpha -4 0 4 8 --area 6
+    potflow sensitivity wing.stl --of CL CD --alpha 4 --area 6 --out wing_sensitivity.vtp
     potflow info wing.stl
     potflow mcp                      # serve the tools to AI assistants over MCP (stdio)
 """
@@ -66,6 +67,20 @@ def main(argv=None) -> int:
     p.add_argument("--out", help="write surface fields (cp, velocity, potential; on thin "
                    "sheets cp_back and velocity_back too) to this .vtp")
 
+    p = sub.add_parser("sensitivity", help="derivatives of coefficients with respect to the "
+                       "conditions and the shape (one adjoint solve)")
+    _common(p)
+    p.add_argument("--of", nargs="+", default=["CL"], choices=list(tasks.COEFFICIENTS),
+                   metavar="NAME", help="coefficients: CL, CD, CF[xyz], CM[xyz] (default CL)")
+    p.add_argument("--alpha", type=float, default=0.0, help="angle of attack, degrees")
+    p.add_argument("--beta", type=float, default=0.0, help="sideslip angle, degrees")
+    p.add_argument("--velocity", type=float, nargs=3, metavar=("VX", "VY", "VZ"),
+                   help="freestream velocity vector (overrides speed and angles)")
+    p.add_argument("--rotation", type=float, nargs=3, default=(0.0, 0.0, 0.0),
+                   metavar=("WX", "WY", "WZ"), help="body angular velocity, rad per unit time")
+    p.add_argument("--out", help="write per-vertex derivatives (d<NAME>_dx, and d<NAME>_dn per "
+                   "unit area along the normal) to this .vtp")
+
     p = sub.add_parser("sweep", help="solve a range of angles")
     _common(p)
     p.add_argument("--alpha", type=float, nargs="+", default=[0.0], help="angles of attack")
@@ -100,6 +115,16 @@ def main(argv=None) -> int:
                               backend=args.backend, wakes=not args.no_wakes,
                               trailing_edge_angle=args.te_angle, thin_sheets=not args.no_sheets,
                               symmetry=args.symmetry, output=args.out, accuracy=args.accuracy)
+        elif args.command == "sensitivity":
+            out = tasks.sensitivity(args.mesh, of=args.of, speed=args.speed, alpha_deg=args.alpha,
+                                    beta_deg=args.beta, velocity=args.velocity,
+                                    rotation=args.rotation, reference_point=args.ref,
+                                    density=args.density, mach=args.mach,
+                                    reference_area=args.area, reference_length=args.length,
+                                    backend=args.backend, wakes=not args.no_wakes,
+                                    trailing_edge_angle=args.te_angle,
+                                    thin_sheets=not args.no_sheets, symmetry=args.symmetry,
+                                    output=args.out, accuracy=args.accuracy)
         elif args.command == "sweep":
             out = tasks.sweep(args.mesh, args.alpha, args.beta, speed=args.speed,
                               density=args.density, mach=args.mach, reference_area=args.area,

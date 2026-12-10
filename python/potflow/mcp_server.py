@@ -37,7 +37,9 @@ Potential flow has no viscosity: it predicts no friction drag and no separation,
 bodies (cars, buildings, furniture) is not meaningful, though windward pressures are.
 
 Start with mesh_info to check the mesh (holes, trailing edges, size, oversized panels), then
-solve_flow or sweep_angles. Pass reference_area (and reference_length) to get coefficients. Read
+solve_flow or sweep_angles. For design questions (how lift changes with angle of attack or pitch
+rate, where reshaping the surface would most raise lift or cut drag), shape_sensitivity gives
+derivatives through one adjoint solve, for about the cost of a second solve. Pass reference_area (and reference_length) to get coefficients. Read
 the warnings each tool returns: a CAD program's STL export (large flat triangles, needles), for
 one, must be remeshed with a surface mesher such as gmsh before its results mean anything.
 """
@@ -113,6 +115,33 @@ def build():
                            reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
                            symmetry=symmetry_planes or (), fixed_wake=fixed_wake,
                            accuracy=accuracy)
+
+    @mcp.tool()
+    def shape_sensitivity(mesh_path: str, reference_area: float,
+                          coefficients: Optional[List[str]] = None, speed: float = 1.0,
+                          alpha_deg: float = 0.0, beta_deg: float = 0.0,
+                          rotation: Optional[List[float]] = None,
+                          reference_point: Optional[List[float]] = None,
+                          density: float = 1.225, mach: float = 0.0,
+                          reference_length: float = 1.0, wakes: bool = True,
+                          symmetry_planes: Optional[List[str]] = None,
+                          output_vtp: Optional[str] = None,
+                          accuracy: str = "standard") -> dict:
+        """Derivatives of force and moment coefficients (coefficients: any of CL, CD, CFx, CFy,
+        CFz, CMx, CMy, CMz; default CL) for one freestream, through one adjoint solve: per degree
+        of alpha and beta, per unit Mach number, per unit body rotation (damping derivatives) and
+        per unit move of the reference point; and the surface points where moving the surface
+        outward raises or lowers each coefficient most (per unit area). output_vtp writes the
+        per-vertex derivatives for ParaView: d<name>_dx, the derivative with respect to each
+        vertex's position, and d<name>_dn, the change per unit outward move per unit area."""
+        return tasks.sensitivity(mesh_path, of=coefficients or ["CL"], speed=speed,
+                                 alpha_deg=alpha_deg, beta_deg=beta_deg,
+                                 rotation=tuple(rotation or (0.0, 0.0, 0.0)),
+                                 reference_point=tuple(reference_point or (0.0, 0.0, 0.0)),
+                                 density=density, mach=mach, reference_area=reference_area,
+                                 reference_length=reference_length, wakes=wakes,
+                                 symmetry=symmetry_planes or (), output=output_vtp,
+                                 accuracy=accuracy)
 
     return mcp
 

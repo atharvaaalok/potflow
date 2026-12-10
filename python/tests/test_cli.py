@@ -107,6 +107,29 @@ def test_info_and_errors(wing, tmp_path, capsys):
     assert "error" in json.loads(capsys.readouterr().err)
 
 
+def test_sensitivity(wing, tmp_path, capsys):
+    out = run(capsys, "sensitivity", wing, "--of", "CL", "CMy", "--speed", 20, "--alpha", 4,
+              "--area", 5, "--ref", 0.25, 0, 0, "--out", tmp_path / "s.vtp")
+    assert set(out["derivatives"]) == {"CL", "CMy"} and out["warnings"] == []
+    # The lift slope per degree, against solves either side.
+    cl = [run(capsys, "solve", wing, "--speed", 20, "--alpha", a, "--area", 5)
+          for a in (3.9, 4.1)]
+    cl = [c["coefficients"]["CL"] for c in cl]
+    assert out["derivatives"]["CL"]["alpha_deg"] == pytest.approx((cl[1] - cl[0]) / 0.2, rel=2e-3)
+    assert 0.04 < out["derivatives"]["CL"]["alpha_deg"] < 0.1
+    # CMy = CMy(0) - x_ref CFz / L: its derivative along the reference point's x is CFz.
+    solved = potflow.tasks.solve(wing, speed=20, alpha_deg=4, reference_area=5)
+    cfz = solved["coefficients"]["CF"][2]
+    assert out["derivatives"]["CMy"]["reference_point"][0] == pytest.approx(cfz, rel=1e-9)
+    shape = out["derivatives"]["CL"]["shape"]
+    assert shape["raise_most"]["per_area"] > 0 > shape["lower_most"]["per_area"]
+    assert (tmp_path / "s.vtp").stat().st_size > 0
+    with pytest.raises(ValueError, match="reference_area"):
+        potflow.tasks.sensitivity(wing)
+    with pytest.raises(ValueError, match="unknown coefficient"):
+        potflow.tasks.sensitivity(wing, of=("lift",), reference_area=5)
+
+
 def test_mcp_tools(wing):
     mcp_server = pytest.importorskip("potflow.mcp_server")
     pytest.importorskip("mcp")
@@ -114,15 +137,19 @@ def test_mcp_tools(wing):
 
     async def call():
         tools = {t.name for t in await server.list_tools()}
-        assert {"mesh_info", "solve_flow", "sweep_angles"} <= tools
-        return await server.call_tool("solve_flow", {"mesh_path": str(wing), "alpha_deg": 4.0,
-                                                     "reference_area": 5.0})
+        assert {"mesh_info", "solve_flow", "sweep_angles", "shape_sensitivity"} <= tools
+        args = {"mesh_path": str(wing), "alpha_deg": 4.0, "reference_area": 5.0}
+        return (await server.call_tool("solve_flow", args),
+                await server.call_tool("shape_sensitivity", {**args, "coefficients": ["CD"]}))
 
-    result = asyncio.run(call())
-    # mcp 2 returns a CallToolResult; mcp 1 content blocks, possibly with structured output.
-    if hasattr(result, "content"):
-        blocks = result.content
-    else:
-        blocks = result[0] if isinstance(result, tuple) else result
-    payload = json.loads(blocks[0].text)
-    assert payload["coefficients"]["CL"] > 0.2
+    def payload(result):
+        # mcp 2 returns a CallToolResult; mcp 1 content blocks, possibly with structured output.
+        if hasattr(result, "content"):
+            blocks = result.content
+        else:
+            blocks = result[0] if isinstance(result, tuple) else result
+        return json.loads(blocks[0].text)
+
+    solved, sensitivity = asyncio.run(call())
+    assert payload(solved)["coefficients"]["CL"] > 0.2
+    assert payload(sensitivity)["derivatives"]["CD"]["alpha_deg"] > 0

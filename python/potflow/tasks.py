@@ -15,7 +15,16 @@ from typing import Iterable, Optional, Sequence, Union
 
 import numpy as np
 
-from . import Conditions, Mesh, Plane, Solver, coefficients, read_mesh, write_vtp
+from . import (
+    Conditions,
+    Mesh,
+    Plane,
+    Solver,
+    coefficient_gradients,
+    coefficients,
+    read_mesh,
+    write_vtp,
+)
 
 Vec = Sequence[float]
 MeshLike = Union[str, Path, Mesh]
@@ -229,3 +238,124 @@ def sweep(mesh: MeshLike, alphas_deg: Iterable[float], betas_deg: Iterable[float
         "seconds": time.perf_counter() - t0,
         "warnings": _warnings(solver, lifting_expected=False) + _flow_warnings(results),
     }
+
+
+COEFFICIENTS = ("CL", "CD", "CFx", "CFy", "CFz", "CMx", "CMy", "CMz")
+
+
+def _angles(v) -> tuple:
+    """Speed, alpha and beta (radians) of a freestream velocity, as freestream() takes them."""
+    v = np.asarray(v, dtype=float)
+    speed = float(np.linalg.norm(v))
+    return speed, math.atan2(v[2], v[0]), math.asin(max(-1.0, min(1.0, v[1] / speed)))
+
+
+def _normal_sensitivity(mesh: Mesh, g: np.ndarray) -> tuple:
+    """Per vertex, the objective's change per unit of outward displacement per unit area:
+    (g_v . n_v) / A_v, with n_v its faces' area-weighted normal and A_v a third of their area,
+    so that moving the surface by d(x) along its normals changes the objective by about the
+    integral of this times d. Unlike g, it does not shrink as the mesh is refined. Zero at
+    vertices of no face. Also whether each vertex is on smooth surface: its faces' area vectors
+    sum to at least half their areas (sharp edges' and corners' normals cancel)."""
+    x = np.asarray(mesh.vertices, dtype=float)
+    f = np.asarray(mesh.faces, dtype=np.int64)
+    area = np.cross(x[f[:, 1]] - x[f[:, 0]], x[f[:, 2]] - x[f[:, 0]]) / 6.0
+    n, a = np.zeros_like(x), np.zeros(len(x))
+    for k in range(3):
+        np.add.at(n, f[:, k], area)
+        np.add.at(a, f[:, k], np.linalg.norm(area, axis=1))
+    size = np.linalg.norm(n, axis=1)
+    out = np.zeros(len(x))
+    used = (size > 0) & (a > 0)
+    out[used] = np.einsum("ij,ij->i", g[used], n[used]) / (size[used] * a[used])
+    return out, used & (size >= 0.5 * a)
+
+
+def sensitivity(mesh: MeshLike, of: Sequence[str] = ("CL",), speed: float = 1.0,
+                alpha_deg: float = 0.0, beta_deg: float = 0.0, velocity: Optional[Vec] = None,
+                rotation: Vec = (0.0, 0.0, 0.0), reference_point: Vec = (0.0, 0.0, 0.0),
+                density: float = 1.225, mach: float = 0.0,
+                reference_area: Optional[float] = None, reference_length: float = 1.0,
+                backend: str = "auto", wakes: bool = True, trailing_edge_angle: float = 135.0,
+                thin_sheets: bool = True, symmetry: Sequence[str] = (),
+                output: Optional[Union[str, Path]] = None, accuracy: str = "standard") -> dict:
+    """Solves one condition, then the derivatives of force and moment coefficients (names in
+    COEFFICIENTS) with respect to the conditions and the shape, all through one adjoint solve.
+
+    Per coefficient: its derivatives per degree of alpha and beta, per unit of Mach number, of
+    rotation (rad per unit time: damping derivatives) and of the reference point; and where on the
+    surface (sharp edges aside) moving it outward raises or lowers the coefficient most, per unit
+    area (see _normal_sensitivity). Lift's sensitivity to the shape is singular at sharp trailing
+    edges (as (1 - x/c)^-1.5 in thin-airfoil theory), so these places are near them and their
+    values grow as the mesh there is refined: compare places, not sizes, across meshes. output
+    writes per vertex d<name>_dx (the derivative with respect to the vertex's position) and
+    d<name>_dn (the outward sensitivity per unit area) to .vtp.
+    """
+    if not reference_area:
+        raise ValueError("sensitivity needs reference_area for the coefficients")
+    names = list(dict.fromkeys(of))
+    for name in names:
+        if name not in COEFFICIENTS:
+            raise ValueError(f"unknown coefficient {name!r}: expected one of "
+                             f"{', '.join(COEFFICIENTS)}")
+    theta = _tree_theta(accuracy)
+    t0 = time.perf_counter()
+    m = _load(mesh)
+    t1 = time.perf_counter()
+    solver = Solver(m, backend=backend, wakes=wakes, trailing_edge_angle=trailing_edge_angle,
+                    thin_sheets=thin_sheets, symmetry_planes=[plane(s) for s in symmetry],
+                    tree_theta=theta)
+    v = tuple(velocity) if velocity is not None else freestream(speed, alpha_deg, beta_deg)
+    result = solver.solve(velocity=v, rotation=tuple(rotation),
+                          reference_point=tuple(reference_point), density=density, mach=mach)
+    t2 = time.perf_counter()
+    grads = coefficient_gradients(solver, result, reference_area, reference_length, tuple(names))
+    t3 = time.perf_counter()
+
+    values = coefficients(result, reference_area, reference_length)
+    s, a, b = _angles(v)
+    per_degree = math.pi / 180.0
+    dv_da = s * np.array([-math.sin(a) * math.cos(b), 0.0, math.cos(a) * math.cos(b)])
+    dv_db = s * np.array([-math.cos(a) * math.sin(b), math.cos(b), -math.sin(a) * math.sin(b)])
+    x = np.asarray(m.vertices, dtype=float)
+    derivatives, points = {}, {}
+    for name, g in grads.items():
+        gv = np.asarray(g.vertices, dtype=float)
+        dn, smooth = _normal_sensitivity(m, gv)
+        where = np.flatnonzero(smooth) if smooth.any() else np.arange(len(dn))
+        up, down = int(where[np.argmax(dn[where])]), int(where[np.argmin(dn[where])])
+        dvel = np.asarray(g.velocity, dtype=float)
+        derivatives[name] = {
+            "alpha_deg": float(dvel @ dv_da) * per_degree,
+            "beta_deg": float(dvel @ dv_db) * per_degree,
+            "mach": g.mach,
+            "rotation": _vec(g.rotation),
+            "reference_point": _vec(g.reference_point),
+            "shape": {
+                "raise_most": {"vertex": up, "position": _vec(x[up]), "per_area": float(dn[up])},
+                "lower_most": {"vertex": down, "position": _vec(x[down]),
+                               "per_area": float(dn[down])},
+            },
+        }
+        points[f"d{name}_dx"] = gv
+        points[f"d{name}_dn"] = dn
+    first = next(iter(grads.values()))
+    st = solver.stats
+    out = {
+        "panels": st.panels,
+        "trailing_edges": st.trailing_edges,
+        "sheet_panels": st.sheet_panels,
+        "backend": st.backend,
+        "coefficients": {n: (values[n] if n in ("CL", "CD") else
+                             values["CF" if n[1] == "F" else "CM"]["xyz".index(n[-1])])
+                         for n in names},
+        "derivatives": derivatives,
+        "adjoint": {"iterations": first.iterations, "residual": first.residual},
+        "seconds": {"read": t1 - t0, "solve": t2 - t1, "gradient": t3 - t2},
+        "warnings": _warnings(solver, lifting_expected=False) + _flow_warnings([result]),
+    }
+    if output is not None:
+        path = Path(output).expanduser()
+        write_vtp(path, m, point_data=points)
+        out["output"] = str(path)
+    return out
