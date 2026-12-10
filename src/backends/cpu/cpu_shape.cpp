@@ -17,7 +17,7 @@ namespace potflow::detail::cpu {
 namespace {
 
 using M = pf::Mask<W>;
-using D3 = pf::Dual<B, 3>;
+using D1 = pf::Dual<B, 1>;
 using D6 = pf::Dual<B, 6>;
 using D9 = pf::Dual<B, 9>;
 
@@ -53,12 +53,21 @@ template <class T>
 V derivative(const T& x, int first) {
     return pf::make_v3(x.d[first], x.d[first + 1], x.d[first + 2]);
 }
-template <class T>
-pf::V3<T> to_frame_t(const V f[3], const pf::V3<T>& r) {
-    return pf::make_v3(pf::dot(constant<T>(f[0]), r), pf::dot(constant<T>(f[1]), r),
-                       pf::dot(constant<T>(f[2]), r));
-}
 
+// A term w . G(t), G the gradient of a source's potential (a Neumann row's, w = q, or the flow
+// field's velocity at a point, w its weight), has d/dw G and d/dt H w (H = grad G, symmetric): G's
+// derivative along w, which a dual number with w its one tangent gives with G, where one with a
+// tangent per coordinate of t (and of q) would cost several times more.
+pf::V3<D1> along(const V& x, const V& v) {
+    pf::V3<D1> r = constant<D1>(x);
+    r.x.d[0] = v.x, r.y.d[0] = v.y, r.z.d[0] = v.z;
+    return r;
+}
+V tangent(const pf::V3<D1>& g) { return pf::make_v3(g.x.d[0], g.y.d[0], g.z.d[0]); }
+pf::V3<D1> pick(M m, const pf::V3<D1>& a, const pf::V3<D1>& b) {
+    return pf::make_v3(pf::pf_select(m, a.x, b.x), pf::pf_select(m, a.y, b.y),
+                       pf::pf_select(m, a.z, b.z));
+}
 V vertex(const PanelRecord& p, int k) { return broadcast(k == 0 ? p.o0 : k == 1 ? p.o1 : p.o2); }
 
 // What the operators take for panel p at a batch (rows R): the exact doublet for the whole batch
@@ -110,6 +119,30 @@ Pair<T> neumann_pair(const pf::V3<T>& dd, const pf::V3<T>& q, const pf::V3<T> o[
         }
     }
     return k;
+}
+
+// Its kernels' gradient times the strengths, sigma G_source - mu G_doublet (q . G the row's
+// term), as neumann_pair chooses them, for the targets moving along q (dd's tangent).
+pf::V3<D1> neumann_gradient(const pf::V3<D1>& dd, const V o[3], const Choice& c, float mu,
+                            float sigma) {
+    const pf::V3<D1> ov[3] = {constant<D1>(o[0]), constant<D1>(o[1]), constant<D1>(o[2])};
+    const pf::V3<D1> area = pf::cross(ov[1] - ov[0], ov[2] - ov[0]) * D1(0.5f);
+    const pf::V3<D1> r = dd - (ov[0] + ov[1] + ov[2]) * (D1(1.0f) / D1(3.0f));
+    const D1 inv = pf::pf_rsqrt(pf::dot(r, r));
+    const D1 inv3 = inv * inv * inv;
+    const pf::V3<D1> d0 = ov[0] - dd, d1 = ov[1] - dd, d2 = ov[2] - dd;
+    pf::V3<D1> g = c.exact ? pf::solid_angle_grad_d(d0, d1, d2)
+                           : area * inv3 - r * (D1(3.0f) * pf::dot(area, r) * inv3 * inv * inv);
+    g = g * D1(-mu);
+    if (sigma != 0) {
+        const D1 inv_a = pf::pf_rsqrt(pf::dot(area, area));
+        pf::V3<D1> gs = r * (D1(0.0f) - pf::dot(area, area) * inv_a * inv3);
+        if (pf::pf_any(c.near)) {
+            gs = pick(c.near, pf::source_doublet_d(d0, d1, d2, area * inv_a, area).source_grad, gs);
+        }
+        g = g + gs * D1(sigma);
+    }
+    return g;
 }
 
 // The flow field's velocity kernel times the strengths (panel_velocity_kernels): the point forms,
@@ -222,14 +255,11 @@ void target_panel(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, I
         st.add(select(other & nonzero(lam) & dirichlet_lanes<R>(b), g * lam, zero()));
     }
     if constexpr (R != Rows::Dirichlet) {
-        const pf::V3<D6> o[3] = {constant<D6>(vertex(p, 0)), constant<D6>(vertex(p, 1)),
-                                 constant<D6>(vertex(p, 2))};
-        const Pair<D6> k = neumann_pair(variable<D6>(offset(b.t, b.tl, p), 0),
-                                        variable<D6>(b.q, 3), o, c, sigma != 0);
-        const D6 f = k.source * D6(sigma) - k.doublet * D6(mu);
+        const V o[3] = {vertex(p, 0), vertex(p, 1), vertex(p, 2)};
+        const pf::V3<D1> g = neumann_gradient(along(offset(b.t, b.tl, p), b.q), o, c, mu, sigma);
         const M lanes = other & nonzero(lam) & b.neumann;
-        st.add(select(lanes, derivative(f, 0) * lam, zero()));
-        sq.add(select(lanes, derivative(f, 3) * lam, zero()));
+        st.add(select(lanes, tangent(g) * lam, zero()));
+        sq.add(select(lanes, value(g) * lam, zero()));
     }
 }
 
@@ -253,11 +283,10 @@ void target_strip(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, s
         tq.add(select(lanes, pf::cross(ta, gt), zero()));
     }
     if constexpr (R != Rows::Dirichlet) {
-        const pf::V3<D6> dav = constant<D6>(da) - variable<D6>(zero(), 0);
-        const D6 f = pf::dot(variable<D6>(b.q, 3),
-                             pf::solid_angle_strip_grad_r(dav, constant<D6>(l), constant<D6>(e)));
+        const pf::V3<D1> g =
+            pf::solid_angle_strip_grad_r(along(da, zero() - b.q), constant<D1>(l), constant<D1>(e));
         const M lanes = nonzero(lam) & b.neumann;
-        const V gt = derivative(f, 0) * weight, gq = derivative(f, 3) * weight;
+        const V gt = tangent(g) * weight, gq = value(g) * weight;
         st.add(select(lanes, gt, zero()));
         sq.add(select(lanes, gq, zero()));
         tq.add(select(lanes, pf::cross(ta, gt) + pf::cross(b.q, gq), zero()));
@@ -274,16 +303,11 @@ void target_cluster(const TreeCode& tc, const float* mc, const Targets& b, B lam
         st.add(select(nonzero(lam) & dirichlet_lanes<R>(b), g * lam, zero()));
     }
     if constexpr (R != Rows::Dirichlet) {
-        const pf::V3<D6> rv = variable<D6>(r, 0);
-        const pf::Taylor<D6> ak =
-            pf::taylor_derivative(rv, pf::pf_rsqrt(pf::dot(rv, rv)), variable<D6>(b.q, 3));
-        D6 f = ak.a[0] * D6(mc[0]);
-        for (std::size_t i = 1; i < kTreeTerms; ++i) {
-            f = f + ak.a[i] * D6(mc[i]);
-        }
+        const pf::V3<D1> rv = along(r, b.q);
+        const pf::V3<D1> g = pf::expansion_gradient(rv, pf::pf_rsqrt(pf::dot(rv, rv)), mc);
         const M lanes = nonzero(lam) & b.neumann;
-        st.add(select(lanes, derivative(f, 0) * lam, zero()));
-        sq.add(select(lanes, derivative(f, 3) * lam, zero()));
+        st.add(select(lanes, tangent(g) * lam, zero()));
+        sq.add(select(lanes, value(g) * lam, zero()));
     }
 }
 
@@ -303,15 +327,12 @@ void target_strip_cluster(const TreeCode& tc, const V f[3], const float* mc, con
         tq.add(select(lanes, pf::cross(r, g), zero()));
     }
     if constexpr (R != Rows::Dirichlet) {
-        const pf::V3<D6> rf = to_frame_t(f, variable<D6>(r, 0));
-        const pf::Taylor<D6> ak = pf::strip_taylor_derivative(
-            rf, pf::pf_rsqrt(pf::dot(rf, rf)), to_frame_t(f, variable<D6>(b.q, 3)));
-        D6 v = ak.a[1] * D6(mc[1]);  // a doublet layer has no monopole moment
-        for (std::size_t i = 2; i < kTreeTerms; ++i) {
-            v = v + ak.a[i] * D6(mc[i]);
-        }
+        const pf::V3<D1> rf = along(to_frame(f, r), to_frame(f, b.q));
+        const pf::V3<D1> gr = pf::strip_expansion_gradient(rf, pf::pf_rsqrt(pf::dot(rf, rf)), mc);
+        const V gf = tangent(gr), vf = value(gr);
         const M lanes = nonzero(lam) & b.neumann;
-        const V gt = derivative(v, 0) * weight, gq = derivative(v, 3) * weight;
+        const V gt = (f[0] * gf.x + f[1] * gf.y + f[2] * gf.z) * weight;
+        const V gq = (f[0] * vf.x + f[1] * vf.y + f[2] * vf.z) * weight;
         st.add(select(lanes, gt, zero()));
         sq.add(select(lanes, gq, zero()));
         tq.add(select(lanes, pf::cross(r, gt) + pf::cross(b.q, gq), zero()));
@@ -580,7 +601,6 @@ void field_point_batch(const Data& d, const TreeCode* tc, const FieldLists* l,
     const V t = chunk_t(f, i0), tl = chunk_tl(f, i0), w = chunk_w(f, i0);
     const IB self = load_int(f.self + i0);
     const M active = weighted(w);
-    const pf::V3<D3> wv = constant<D3>(w);
     VSums sums, sm;
     const auto panel = [&](std::size_t j) {
         const float mu = s.mu[j], sigma = s.sigma[j];
@@ -590,22 +610,19 @@ void field_point_batch(const Data& d, const TreeCode* tc, const FieldLists* l,
         const PanelRecord& p = d.panels[j];
         const V r = t - broadcast(p.c);
         const M near = pf::dot(r, r) <= B(p.far2);
-        const pf::V3<D3> o[3] = {constant<D3>(vertex(p, 0)), constant<D3>(vertex(p, 1)),
-                                 constant<D3>(vertex(p, 2))};
-        const D3 x = pf::dot(wv, field_velocity(variable<D3>(offset(t, tl, p), 0), o, near, mu,
-                                                sigma));
-        sums.add(select(active & !(self == IB(static_cast<std::int32_t>(j))), derivative(x, 0),
-                        zero()));
+        const pf::V3<D1> o[3] = {constant<D1>(vertex(p, 0)), constant<D1>(vertex(p, 1)),
+                                 constant<D1>(vertex(p, 2))};
+        const pf::V3<D1> v = field_velocity(along(offset(t, tl, p), w), o, near, mu, sigma);
+        sums.add(select(active & !(self == IB(static_cast<std::int32_t>(j))), tangent(v), zero()));
     };
     const V e = broadcast(d.dir);
     const auto strip = [&](std::size_t k) {
         const StripRecord& rec = d.strips[k];
         const V da = (broadcast(rec.a) - t) + (broadcast(rec.a_lo) - tl);
-        const pf::V3<D3> dav = constant<D3>(da) - variable<D3>(zero(), 0);
-        const pf::V3<D3> v =
-            pf::solid_angle_strip_grad_r(dav, constant<D3>(broadcast(rec.l)), constant<D3>(e));
+        const pf::V3<D1> v = pf::solid_angle_strip_grad_r(
+            along(da, zero() - w), constant<D1>(broadcast(rec.l)), constant<D1>(e));
         const B sw(s.sw[k]);
-        const V g = derivative(pf::dot(wv, v), 0) * sw;
+        const V g = tangent(v) * sw;
         sums.add(select(active, g, zero()));
         sm.add(select(active, pf::cross(zero() - da, g) + pf::cross(w, value(v) * sw), zero()));
     };
@@ -625,23 +642,23 @@ void field_point_batch(const Data& d, const TreeCode* tc, const FieldLists* l,
         }
         for (std::uint32_t k = l->far_offset[q]; k < l->far_offset[q + 1]; ++k) {
             const std::size_t a = l->far[k];
-            const pf::V3<D3> rv = variable<D3>(t - broadcast(&tc->center[4 * a]), 0);
-            const D3 x = pf::dot(wv, pf::expansion_gradient(rv, pf::pf_rsqrt(pf::dot(rv, rv)),
-                                                            s.moments + a * kTreeTerms));
-            sums.add(select(active, derivative(x, 0), zero()));
+            const pf::V3<D1> rv = along(t - broadcast(&tc->center[4 * a]), w);
+            const pf::V3<D1> v = pf::expansion_gradient(rv, pf::pf_rsqrt(pf::dot(rv, rv)),
+                                                        s.moments + a * kTreeTerms);
+            sums.add(select(active, tangent(v), zero()));
         }
         if (tc->strip_nodes > 0) {
             const V fr[3] = {broadcast(&tc->frame[0]), broadcast(&tc->frame[3]),
                              broadcast(&tc->frame[6])};
-            const pf::V3<D3> wf = constant<D3>(to_frame(fr, w));
+            const V wf = to_frame(fr, w);
             for (std::uint32_t k = l->strip_far_offset[q]; k < l->strip_far_offset[q + 1]; ++k) {
                 const std::size_t a = l->strip_far[k];
                 const V r = t - broadcast(&tc->strip_center[4 * a]);
-                const pf::V3<D3> rf = to_frame_t(fr, variable<D3>(r, 0));
-                const pf::V3<D3> vf = pf::strip_expansion_gradient(
+                const pf::V3<D1> rf = along(to_frame(fr, r), wf);
+                const pf::V3<D1> vf = pf::strip_expansion_gradient(
                     rf, pf::pf_rsqrt(pf::dot(rf, rf)), s.strip_moments + a * kTreeTerms);
-                const V g = derivative(pf::dot(wf, vf), 0);
-                const V vff = value(vf);
+                const V gf = tangent(vf), vff = value(vf);
+                const V g = fr[0] * gf.x + fr[1] * gf.y + fr[2] * gf.z;
                 const V v = fr[0] * vff.x + fr[1] * vff.y + fr[2] * vff.z;
                 sums.add(select(active, g, zero()));
                 sm.add(select(active, pf::cross(r, g) + pf::cross(w, v), zero()));
