@@ -71,3 +71,39 @@ def test_gradient_checks_its_cotangents():
         solver.gradient(r, potflow.Cotangents(cp=np.ones(3)))
     with pytest.raises(ValueError):
         potflow.Cotangents(points=np.zeros((2, 3)), field=np.zeros((1, 3)))
+
+
+def test_coefficient_gradients_match_finite_differences():
+    mesh = wing()
+    opts = dict(backend="reference", tolerance=1e-12)
+    area, length = 4.0, 1.0
+    velocity = np.array([20.0, 1.0, 2.0])
+    solver = potflow.Solver(mesh, **opts)
+    r = solver.solve(velocity=velocity, density=1.1)
+    which = ("CL", "CD", "CMy", "CFy")
+    grads = potflow.coefficient_gradients(solver, r, area, length, which=which)
+
+    def values(vertices, vel, density=1.1):
+        s = potflow.Solver(potflow.Mesh(vertices, mesh.faces), **opts)
+        c = potflow.coefficients(s.solve(velocity=vel, density=density), area, length)
+        return {"CL": c["CL"], "CD": c["CD"], "CMy": c["CM"][1], "CFy": c["CF"][1]}
+
+    rng = np.random.default_rng(5)
+    move = rng.standard_normal(mesh.vertices.shape)
+    h = 1e-6
+    up = values(mesh.vertices + h * move, velocity)
+    down = values(mesh.vertices - h * move, velocity)
+    for name in which:
+        fd = (up[name] - down[name]) / (2 * h)
+        assert np.sum(grads[name].vertices * move) == pytest.approx(fd, rel=2e-6, abs=1e-9)
+    h = 1e-4
+    for axis in range(3):
+        e = np.eye(3)[axis] * h
+        up, down = values(mesh.vertices, velocity + e), values(mesh.vertices, velocity - e)
+        for name in which:
+            fd = (up[name] - down[name]) / (2 * h)
+            assert grads[name].velocity[axis] == pytest.approx(fd, rel=1e-5, abs=1e-9)
+    up = values(mesh.vertices, velocity, 1.1 + 1e-4)
+    down = values(mesh.vertices, velocity, 1.1 - 1e-4)
+    for name in which:
+        assert grads[name].density == pytest.approx((up[name] - down[name]) / 2e-4, abs=1e-8)
