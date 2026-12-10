@@ -806,23 +806,21 @@ kernel void pf_velocity(device const PanelRecord* panels [[buffer(0)]],
 // group_lists decides); a leaf that is not, panel by panel with the operators' SIMD-group vote;
 // and the strips' tree likewise (strip clusters by their expansions' gradients, leaves strip by
 // strip). Results go to the points' own order.
-inline V3<float> panel_velocity(device const PanelRecord& p, float a, float mu, float sigma,
+// Panel p's velocity at a field point (th + tl) by the exact kernels.
+inline V3<float> exact_velocity(device const PanelRecord& p, float a, float mu, float sigma,
                                 float3 th, float3 tl) {
     const V3<float> area = v3(p.area);
-    const V3<float> c = v3(p.c);
-    const V3<float> t = v3(th);
-    const V3<float> r = t - c;
-    V3<float> gr = pf::solid_angle_grad_far(t, c, area) * mu - pf::source_grad_far(t, c, a) * sigma;
-    const bool near = pf::dot(r, r) <= p.far2;
-    if (metal::simd_any(near)) {
-        if (near) {
-            const Corners cn = corners(p, offset(th, tl, p));
-            const pf::SourceDoublet<float> k =
-                pf::source_doublet_d(cn.d0, cn.d1, cn.d2, area * (1.0f / a), area);
-            gr = pf::solid_angle_grad_d(cn.d0, cn.d1, cn.d2) * mu - k.source_grad * sigma;
-        }
-    }
-    return gr;
+    const Corners cn = corners(p, offset(th, tl, p));
+    const pf::SourceDoublet<float> k =
+        pf::source_doublet_d(cn.d0, cn.d1, cn.d2, area * (1.0f / a), area);
+    return pf::solid_angle_grad_d(cn.d0, cn.d1, cn.d2) * mu - k.source_grad * sigma;
+}
+
+// The same far from it (beyond p.far2), as a point source and doublet.
+inline V3<float> far_velocity(device const PanelRecord& p, float a, float mu, float sigma,
+                              float3 th) {
+    const V3<float> c = v3(p.c), t = v3(th);
+    return pf::solid_angle_grad_far(t, c, v3(p.area)) * mu - pf::source_grad_far(t, c, a) * sigma;
 }
 
 // Adds part into the float-float sums every kTile terms.
@@ -855,10 +853,16 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
                              device const int2* strip_child [[buffer(20)]],
                              device const uint2* strip_range [[buffer(21)]],
                              device const float* strip_moments [[buffer(22)]],
-                             uint i [[thread_position_in_grid]]) {
-    const uint S = prm.stride;  // a multiple of kTreeGroup: whole SIMD-groups take part
+                             uint lid [[thread_index_in_threadgroup]],
+                             uint tg [[threadgroup_position_in_grid]],
+                             uint tgs [[threadgroups_per_grid]]) {
+    // SIMD-group w of thread group b takes group w * groups + b: neighbouring groups, often alike
+    // in their work (points about the body, near many panels, take a hundred times the mean), go
+    // to different thread groups. (The grid: whole thread groups.)
+    const uint wq = lid / 32, lane = lid % 32;
+    const uint i = (wq * tgs + tg) * 32 + lane, S = prm.stride;
     if (i >= S) {
-        return;
+        return;  // S is a multiple of kTreeGroup: whole SIMD-groups return
     }
     const float3 th = float3(points[i], points[S + i], points[2 * S + i]);
     const float3 tl = float3(points[3 * S + i], points[4 * S + i], points[5 * S + i]);
@@ -880,6 +884,32 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
     float2 acc[3] = {float2(0.0f), float2(0.0f), float2(0.0f)};
     V3<float> part = make_v3(0.0f, 0.0f, 0.0f);
     uint count = 0;
+    // The exact kernels a SIMD-group at a time: the (panel, lane) pairs that need them queue here,
+    // and each 32 of them go one to a lane, so that the few lanes near a panel do not hold their
+    // SIMD-group panel by panel; each lane then adds its own, in the queue's order. A panel that
+    // many lanes are near takes them at once (M4 Max, a million points about the aircraft and
+    // the 81,920-panel sphere: 12.2 -> 10.8 ms and 10.7 -> 8.0 with the interleaving above).
+    constexpr uint kQueueBelow = 8;  // lanes near a panel
+    threadgroup uint queue[kGroup / 32][64];
+    threadgroup float3 result[kGroup / 32][32];
+    uint queued = 0;
+    const auto flush = [&](uint n) {  // the first n (at most 32) pairs queued
+        const uint e = queue[wq][metal::min(lane, n - 1)], owner = e & 31u, j = e >> 5;
+        const float3 oh = metal::simd_shuffle(th, owner), ol = metal::simd_shuffle(tl, owner);
+        if (lane < n) {
+            const V3<float> v = exact_velocity(panels[j], area[j], mu[j], sigma[j], oh, ol);
+            result[wq][lane] = float3(v.x, v.y, v.z);
+        }
+        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint q = 0; q < n; ++q) {
+            if ((queue[wq][q] & 31u) == lane) {
+                const float3 v = result[wq][q];
+                part = part + make_v3(v.x, v.y, v.z);
+            }
+        }
+        add_part(acc, part, count, false);
+        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    };
     int stack[64];
     int top = 0;
     stack[top++] = 0;
@@ -896,13 +926,40 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
         } else if (left[a] < 0) {
             const uint2 rg = range[a];
             for (uint j = rg.x; j < rg.y; ++j) {
-                part = part + panel_velocity(panels[j], area[j], mu[j], sigma[j], th, tl);
+                const float3 r = th - f3(panels[j].c);
+                const bool is_near = metal::dot(r, r) <= panels[j].far2;
+                uint near = uint(metal::simd_vote::vote_t(metal::simd_ballot(is_near)));
+                device const PanelRecord& pj = panels[j];
+                if (metal::popcount(near) >= kQueueBelow) {  // enough lanes near: all of them now
+                    part = part + (is_near ? exact_velocity(pj, area[j], mu[j], sigma[j], th, tl)
+                                           : far_velocity(pj, area[j], mu[j], sigma[j], th));
+                    near = 0;
+                } else if (is_near) {
+                    queue[wq][queued + metal::popcount(near & ((1u << lane) - 1u))] = j << 5 | lane;
+                } else {
+                    part = part + far_velocity(panels[j], area[j], mu[j], sigma[j], th);
+                }
                 add_part(acc, part, count, false);
+                if (near != 0) {
+                    queued += metal::popcount(near);
+                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    if (queued >= 32) {
+                        flush(32);
+                        queued -= 32;
+                        if (lane < queued) {
+                            queue[wq][lane] = queue[wq][32 + lane];
+                        }
+                        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    }
+                }
             }
         } else {
             stack[top++] = right[a];
             stack[top++] = left[a];
         }
+    }
+    if (queued > 0) {
+        flush(queued);
     }
     // The strips' tree likewise, far from the ray from a cluster's centre along the wake.
     const Frame f = frame(prm);

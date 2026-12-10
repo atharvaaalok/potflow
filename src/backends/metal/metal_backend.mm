@@ -339,7 +339,8 @@ private:
         params_.stride = static_cast<std::uint32_t>(fp.mpad);
         params_.theta = static_cast<float>(t.theta);
         params_.strip_theta = static_cast<float>(t.theta * kStripTheta);
-        run(dev_.velocity_tree, nullptr, static_cast<int>(fp.mpad), 1,
+        const std::size_t whole = (fp.mpad + kGroup - 1) / kGroup * kGroup;  // thread groups
+        run(dev_.velocity_tree, nullptr, static_cast<int>(whole), 1,
             {panels_, points_, s_, sigma_, sw_, strips_, area_, out_, nil, centre_, left_, right_,
              range_, field_order_, field_moments_, nil, nil, nil, field_part_, strip_centre_,
              strip_child_, strip_range_, strip_moments_},  // 15-17: the targets' (run)
