@@ -295,7 +295,7 @@ public:
     }
 
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
-                  Vec3d* grad) override {
+                  const FieldMap& map, Vec3d* v) override {
         if (m == 0) {
             return;
         }
@@ -306,28 +306,29 @@ public:
         ensure(out_, 3 * m * 2 * sizeof(float));
         params_.m = static_cast<std::uint32_t>(m);
         if (const TreeCode* t = field_tree()) {
-            velocity_tree(*t, points, m);
+            velocity_tree(*t, points, m, map);
         } else {
             float* p = floats(points_, 6 * m);
             for (std::size_t i = 0; i < m; ++i) {
-                split(points[i], &p[6 * i], &p[6 * i + 3]);
+                split(map.to_solved(points[i]), &p[6 * i], &p[6 * i + 3]);
             }
             run(dev_.velocity, nullptr, static_cast<int>(m), 1,
                 {panels_, points_, s_, sigma_, sw_, strips_, nil, out_});
         }
         const auto* o = static_cast<const float*>(out_.contents);
         parallel_for(m, [&](std::size_t i) {
-            const float* q = o + 6 * i;
-            grad[i] = {double(q[0]) + double(q[1]), double(q[2]) + double(q[3]),
-                       double(q[4]) + double(q[5])};
+            const float* g = o + 6 * i;
+            v[i] = map.velocity(map.to_solved(points[i]),
+                                {double(g[0]) + double(g[1]), double(g[2]) + double(g[3]),
+                                 double(g[4]) + double(g[5])});
         });
     }
 
 private:
     // The velocity at m field points by the treecode (pf_velocity_tree), for mu and sigma in s_ and
     // sigma_, into out_ in the points' order: the points sorted in Morton order, as six arrays.
-    void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m) {
-        const FieldPoints fp = sort_points(points, m, floats(points_, 6 * field_padded(m)));
+    void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m, const FieldMap& map) {
+        const FieldPoints fp = sort_points(points, m, map, floats(points_, 6 * field_padded(m)));
         ensure(field_moments_, t.nodes * kTreeTerms * sizeof(float));
         ensure(field_order_, fp.m * sizeof(std::uint32_t));
         std::memcpy(field_order_.contents, fp.order.data(), fp.m * sizeof(std::uint32_t));

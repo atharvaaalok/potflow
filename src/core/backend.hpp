@@ -11,6 +11,26 @@
 
 namespace potflow::detail {
 
+// The flow field's points and velocities as Backend::velocity takes them: a point p lies at
+// q = a p + b in the problem solved, and its velocity is c q + d + e g, with g the gradient
+// (times 4 pi) of the perturbation potential there. The backends fold these into their own passes
+// over the points. By default q = p and the velocity is g.
+struct FieldMap {
+    double a[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, b[3] = {};
+    double c[9] = {}, d[3] = {}, e[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+
+    [[nodiscard]] Vec3d to_solved(const Vec3d& p) const {
+        return {a[0] * p.x + a[1] * p.y + a[2] * p.z + b[0],
+                a[3] * p.x + a[4] * p.y + a[5] * p.z + b[1],
+                a[6] * p.x + a[7] * p.y + a[8] * p.z + b[2]};
+    }
+    [[nodiscard]] Vec3d velocity(const Vec3d& q, const Vec3d& g) const {
+        return {c[0] * q.x + c[1] * q.y + c[2] * q.z + d[0] + e[0] * g.x + e[1] * g.y + e[2] * g.z,
+                c[3] * q.x + c[4] * q.y + c[5] * q.z + d[1] + e[3] * g.x + e[4] * g.y + e[5] * g.z,
+                c[6] * q.x + c[7] * q.y + c[8] * q.z + d[2] + e[6] * g.x + e[7] * g.y + e[8] * g.z};
+    }
+};
+
 // Evaluates the discrete operators of the Morino (internal Dirichlet) formulation for one geometry.
 // Vectors are fields of its unknowns, length n = geometry.unknowns() (all panels but mirror
 // images, whose strengths are their originals'); a block of k vectors is stored as k consecutive
@@ -33,10 +53,11 @@ public:
     // zero there.
     virtual void source(const double* sigma, double* b, int k) = 0;
 
-    // Gradient of the perturbation potential (times 4 pi) at m field points, for one solution.
-    // points and grad may be one array: every point is read before its gradient is written.
+    // The velocity at m field points, for one solution: the gradient g of the perturbation
+    // potential (times 4 pi) at each point q = map.to_solved(p), as map.velocity(q, g). points and
+    // v may be one array: every point is read before its velocity is written.
     virtual void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
-                          Vec3d* grad) = 0;
+                          const FieldMap& map, Vec3d* v) = 0;
 
     // GMRES's vectors and operations on the backend's own device, for k systems A x = b (b: k
     // vectors; x starts at zero), with a preconditioner of the backend's own whose reach is

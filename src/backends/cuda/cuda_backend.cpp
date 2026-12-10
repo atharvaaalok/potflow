@@ -529,7 +529,7 @@ public:
     }
 
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
-                  Vec3d* grad) override {
+                  const FieldMap& map, Vec3d* v) override {
         if (m == 0) {
             return;
         }
@@ -546,21 +546,30 @@ public:
         CUdeviceptr dout = out_.ensure(3 * m * sizeof(double));
         Params prm = params_;
         prm.m = static_cast<std::uint32_t>(m);
-        if (const TreeCode* t = field_tree()) {
-            FieldArgs fa = field_args(*t, points, m, dmu, dsg, dsw);
-            void* args[] = {&dp, &dmu, &dsg, &dsw, &dst, &dout, &prm, &fa};
-            run(dev_.velocity_tree, groups(fa.stride), 1, args);
-        } else {
-            std::vector<float> p(6 * m);
-            for (std::size_t i = 0; i < m; ++i) {
-                split(points[i], &p[6 * i], &p[6 * i + 3]);
-            }
-            CUdeviceptr dpts = points_.upload(p.data(), p.size() * sizeof(float));
-            void* args[] = {&dp, &dpts, &dmu, &dsg, &dsw, &dst, &dout, &prm};
-            run(dev_.velocity, groups(m), 1, args);
-        }
         static_assert(sizeof(Vec3d) == 3 * sizeof(double));
-        dev_.check(dev_.api.cuMemcpyDtoH(grad, dout, 3 * m * sizeof(double)), "download");
+        if (const TreeCode* t = field_tree()) {
+            // The maps on the GPU: the points' in pf_points_keys, the velocities' in
+            // pf_velocity_tree.
+            FieldArgs fa = field_args(*t, points, m, map, dmu, dsg, dsw);
+            FieldMap fm = map;
+            void* args[] = {&dp, &dmu, &dsg, &dsw, &dst, &dout, &prm, &fa, &fm};
+            run(dev_.velocity_tree, groups(fa.stride), 1, args);
+            dev_.check(dev_.api.cuMemcpyDtoH(v, dout, 3 * m * sizeof(double)), "download");
+            return;
+        }
+        std::vector<Vec3d> q(m);
+        std::vector<float> p(6 * m);
+        for (std::size_t i = 0; i < m; ++i) {
+            q[i] = map.to_solved(points[i]);
+            split(q[i], &p[6 * i], &p[6 * i + 3]);
+        }
+        CUdeviceptr dpts = points_.upload(p.data(), p.size() * sizeof(float));
+        void* args[] = {&dp, &dpts, &dmu, &dsg, &dsw, &dst, &dout, &prm};
+        run(dev_.velocity, groups(m), 1, args);
+        dev_.check(dev_.api.cuMemcpyDtoH(v, dout, 3 * m * sizeof(double)), "download");
+        for (std::size_t i = 0; i < m; ++i) {
+            v[i] = map.velocity(q[i], v[i]);
+        }
     }
 
 private:
@@ -568,10 +577,10 @@ private:
 
     // The arguments of pf_velocity_tree for m field points and mu and sigma (sorted, on the GPU):
     // the points in Morton order, as six arrays, and the clusters' moments of both layers.
-    FieldArgs field_args(const TreeCode& t, const Vec3d* points, std::size_t m, CUdeviceptr mu,
-                         CUdeviceptr sigma, CUdeviceptr sw) {
+    FieldArgs field_args(const TreeCode& t, const Vec3d* points, std::size_t m, const FieldMap& map,
+                         CUdeviceptr mu, CUdeviceptr sigma, CUdeviceptr sw) {
         FieldArgs fa{};
-        const std::size_t S = sort_field_points(points, m);
+        const std::size_t S = sort_field_points(points, m, map);
         fa.points = field_points_.get();
         fa.order = field_order_.get();
         fa.part = field_part_.get();
@@ -597,10 +606,11 @@ private:
 
     // The m field points sorted on the GPU as sort_points sorts them on the host (pf_points_box,
     // pf_points_keys, a pass of pf_sort_count, pf_sort_scan and pf_sort_scatter a byte of the keys,
-    // and pf_points_finish), into field_points_ (six float arrays), field_order_ and field_part_.
+    // and pf_points_finish), into field_points_ (six float arrays), field_order_ and field_part_;
+    // in field_raw_, the points at map.to_solved(p).
     // Returns their padded count. (L40S, a million points: 0.3 ms, against 23 to 27 on the 4
     // vCPUs of a g6e.xlarge.)
-    std::size_t sort_field_points(const Vec3d* points, std::size_t m) {
+    std::size_t sort_field_points(const Vec3d* points, std::size_t m, const FieldMap& map) {
         static_assert(sizeof(Vec3d) == 3 * sizeof(double));
         const std::size_t S = field_padded(m), tiles = (m + kSortTile - 1) / kSortTile;
         const MortonBits mb = morton_bits(m);
@@ -614,9 +624,10 @@ private:
         CUdeviceptr out = field_key2_.ensure(m * sizeof(std::uint64_t));
         CUdeviceptr count = field_count_.ensure(kDigits * (tiles + 1) * sizeof(std::uint32_t));
         CUdeviceptr total = count + kDigits * tiles * sizeof(std::uint32_t);
-        void* box_args[] = {&p, &mm, &box};
+        FieldMap fm = map;
+        void* box_args[] = {&p, &mm, &fm, &box};
         run(dev_.points_box, kBoxBlocks, 1, box_args);
-        void* key_args[] = {&p, &mm, &box, &bits, &index_bits, &key};
+        void* key_args[] = {&p, &mm, &fm, &box, &bits, &index_bits, &key};
         run(dev_.points_keys, groups(m), 1, key_args);
         for (std::uint32_t shift = index_bits; shift < index_bits + 3 * bits; shift += 8) {
             void* count_args[] = {&key, &mm, &shift, &count};

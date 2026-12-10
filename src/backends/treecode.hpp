@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "backends/panel_data.hpp"
+#include "core/backend.hpp"
 #include "kernels/expansion.hpp"
 
 namespace potflow::detail {
@@ -154,8 +155,8 @@ struct FieldPoints {
     [[nodiscard]] const float* ly() const { return xyz + 4 * mpad; }
     [[nodiscard]] const float* lz() const { return xyz + 5 * mpad; }
 };
-// The padded count for m points, and the points sorted, their coordinates into `into` (6 x the
-// padded count floats) if given: a GPU's own buffer, saving a copy.
+// The padded count for m points, and the points (at map.to_solved(p)) sorted, their coordinates
+// into `into` (6 x the padded count floats) if given: a GPU's own buffer, saving a copy.
 std::size_t field_padded(std::size_t m);
 // The bits of sort_points' keys for m points: each point's index in the lowest `index`, above
 // them its Morton code at `axis` bits an axis.
@@ -163,7 +164,8 @@ struct MortonBits {
     int index, axis;
 };
 MortonBits morton_bits(std::size_t m);
-FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into = nullptr);
+FieldPoints sort_points(const Vec3d* points, std::size_t m, const FieldMap& map = {},
+                        float* into = nullptr);
 
 // Interaction lists for groups [g0, g1) of field points, as TreeCode's for its targets and with
 // its theta. The gradient's error is an order of theta larger than the potential's, but on a

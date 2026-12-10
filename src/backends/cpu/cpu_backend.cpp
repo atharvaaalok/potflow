@@ -5,6 +5,7 @@
 
 #include "backends/cpu/cpu_kernels.hpp"
 #include "core/backend.hpp"
+#include "core/parallel.hpp"
 
 namespace potflow::detail {
 namespace cpu {
@@ -87,7 +88,7 @@ public:
     }
 
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
-                  Vec3d* grad) override {
+                  const FieldMap& map, Vec3d* v) override {
         if (m == 0) {
             return;
         }
@@ -97,17 +98,19 @@ public:
         std::vector<float> sig(d_.n);
         gather_sorted(d_, sigma, 1, sig.data());
         if (const TreeCode* t = field_tree()) {
-            velocity_tree(*t, points, m, sig, grad);
+            velocity_tree(*t, points, m, sig, map, v);
             return;
         }
+        std::vector<Vec3d> q(m);
         std::vector<float> pts(6 * m);
         for (std::size_t i = 0; i < m; ++i) {
-            split(points[i], &pts[6 * i], &pts[6 * i + 3]);
+            q[i] = map.to_solved(points[i]);
+            split(q[i], &pts[6 * i], &pts[6 * i + 3]);
         }
         std::vector<double> g(3 * m);
         k_.velocity(d_, pts.data(), m, s_.data(), sw_.data(), sig.data(), g.data());
         for (std::size_t i = 0; i < m; ++i) {
-            grad[i] = {g[3 * i], g[3 * i + 1], g[3 * i + 2]};
+            v[i] = map.velocity(q[i], {g[3 * i], g[3 * i + 1], g[3 * i + 2]});
         }
     }
 
@@ -116,8 +119,8 @@ private:
     // time (to bound the lists' memory), against the clusters of the doublet layer less those of
     // the source layer.
     void velocity_tree(const TreeCode& t, const Vec3d* points, std::size_t m,
-                       const std::vector<float>& sigma, Vec3d* grad) {
-        const FieldPoints p = sort_points(points, m);
+                       const std::vector<float>& sigma, const FieldMap& map, Vec3d* v) {
+        const FieldPoints p = sort_points(points, m, map);
         const std::size_t size = t.nodes * kTreeTerms;
         std::vector<float> mo(size), ms(size);
         tree_moments(d_, t, s_.data(), 1, true, mo.data(), work_);
@@ -135,10 +138,13 @@ private:
             const FieldLists l = field_lists(d_, t, p, g0, g1);
             k_.velocity_tree(d_, t, mo.data(), strip_moments_.data(), p, l, g0, g1, s_.data(),
                              sw_.data(), sigma.data(), g.data());
-            for (std::size_t s = g0 * kTreeGroup; s < std::min(g1 * kTreeGroup, m); ++s) {
-                const double* gs = &g[3 * (s - g0 * kTreeGroup)];
-                grad[p.order[s]] = {gs[0], gs[1], gs[2]};
-            }
+            parallel_for(std::min(g1 * kTreeGroup, m) - g0 * kTreeGroup, [&](std::size_t k) {
+                const std::size_t s = g0 * kTreeGroup + k;
+                const Vec3d q{double(p.x()[s]) + double(p.lx()[s]),
+                              double(p.y()[s]) + double(p.ly()[s]),
+                              double(p.z()[s]) + double(p.lz()[s])};
+                v[p.order[s]] = map.velocity(q, {g[3 * k], g[3 * k + 1], g[3 * k + 2]});
+            });
         }
     }
 

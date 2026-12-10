@@ -65,11 +65,12 @@ public:
     void source(const double* sigma, double* b, int k) override { gemv(s_, sigma, b, k); }
 
     void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
-                  Vec3d* grad) override {
+                  const FieldMap& map, Vec3d* out) override {
         const PanelSet& b = g_.body;
         const Wake& w = g_.wake;
         parallel_for(m, [&](std::size_t i) {
-            const pf::V3<double> p = v(points[i]);
+            const Vec3d q = map.to_solved(points[i]);
+            const pf::V3<double> p = v(q);
             pf::V3<double> sum = pf::make_v3(0.0, 0.0, 0.0);
             for (std::size_t j = 0; j < all_; ++j) {
                 const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
@@ -82,7 +83,7 @@ public:
                                   (w.lower[j] != kNoPanel ? mu[w.lower[j] % n_] : 0.0);
                 sum = sum + pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]), v(w.direction)) * mw;
             }
-            grad[i] = v(sum);
+            out[i] = map.velocity(q, v(sum));
         });
     }
 

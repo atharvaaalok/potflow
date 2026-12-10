@@ -590,7 +590,7 @@ MortonBits morton_bits(std::size_t m) {
     return {index, std::min(std::clamp((index + 2) / 3 + 3, 4, 21), (64 - index) / 3)};
 }
 
-FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
+FieldPoints sort_points(const Vec3d* points, std::size_t m, const FieldMap& map, float* into) {
     FieldPoints p;
     p.m = m;
     p.mpad = field_padded(m);
@@ -598,11 +598,12 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
     const std::size_t chunks =
         std::max<std::size_t>(1, std::min(static_cast<std::size_t>(num_threads()), m / 16384));
     const std::size_t per = (m + chunks - 1) / chunks;
-    std::vector<Vec3d> clo(chunks, points[0]), chi(chunks, points[0]);
+    const Vec3d first = map.to_solved(points[0]);
+    std::vector<Vec3d> clo(chunks, first), chi(chunks, first);
     parallel_for(chunks, [&](std::size_t c) {
-        Vec3d l = points[0], h = l;  // in registers: chunks' bounds share cache lines
+        Vec3d l = first, h = l;  // in registers: chunks' bounds share cache lines
         for (std::size_t i = c * per, e = std::min(m, i + per); i < e; ++i) {
-            const Vec3d q = points[i];
+            const Vec3d q = map.to_solved(points[i]);
             l = {std::min(l.x, q.x), std::min(l.y, q.y), std::min(l.z, q.z)};
             h = {std::max(h.x, q.x), std::max(h.y, q.y), std::max(h.z, q.z)};
         }
@@ -622,7 +623,7 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
     const double scale = std::ldexp(1.0, bits) / span * (1 - 1e-12);
     std::vector<std::uint64_t> key(m);
     parallel_for(m, [&](std::size_t i) {
-        const Vec3d q = (points[i] - lo) * scale;
+        const Vec3d q = (map.to_solved(points[i]) - lo) * scale;
         key[i] = (spread(static_cast<std::uint64_t>(q.x)) << 2 |
                   spread(static_cast<std::uint64_t>(q.y)) << 1 |
                   spread(static_cast<std::uint64_t>(q.z)))
@@ -668,7 +669,7 @@ FieldPoints sort_points(const Vec3d* points, std::size_t m, float* into) {
     const std::size_t S = p.mpad;
     parallel_for(S, [&](std::size_t s) {
         float h[3], l[3];
-        split(points[p.order[std::min(s, m - 1)]], h, l);
+        split(map.to_solved(points[p.order[std::min(s, m - 1)]]), h, l);
         into[s] = h[0], into[S + s] = h[1], into[2 * S + s] = h[2];
         into[3 * S + s] = l[0], into[4 * S + s] = l[1], into[5 * S + s] = l[2];
     });

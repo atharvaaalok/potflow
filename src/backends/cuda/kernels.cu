@@ -915,17 +915,39 @@ __device__ __forceinline__ unsigned block_scan(unsigned x, unsigned& total) {
 
 }  // namespace
 
-// The bounding boxes of shares of the m points p (x, y, z): block b's low and high corners at
-// box[6 b ..]. Grid: kBoxBlocks.
+// The flow field's maps, as src/core/backend.hpp's FieldMap: a point p at q = a p + b in the
+// problem solved, its velocity c q + d + e g there.
+struct FieldMap {
+    double a[9], b[3], c[9], d[3], e[9];
+};
+
+namespace {
+
+// Point i of p (x, y, z) at map.a p + map.b, as FieldMap::to_solved.
+__device__ __forceinline__ void to_solved(const FieldMap& map, const double* __restrict__ p,
+                                          unsigned i, double q[3]) {
+    const double x = p[3 * i], y = p[3 * i + 1], z = p[3 * i + 2];
+#pragma unroll
+    for (unsigned k = 0; k < 3; ++k) {
+        q[k] = map.a[3 * k] * x + map.a[3 * k + 1] * y + map.a[3 * k + 2] * z + map.b[k];
+    }
+}
+
+}  // namespace
+
+// The bounding boxes of shares of the m points p (x, y, z) at map.to_solved(p): block b's low and
+// high corners at box[6 b ..]. Grid: kBoxBlocks.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_points_box(const double* __restrict__ p, unsigned m, double* __restrict__ box) {
+    pf_points_box(const double* __restrict__ p, unsigned m, FieldMap map,
+                  double* __restrict__ box) {
     double v[6] = {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < m; i += gridDim.x * blockDim.x) {
+        double q[3];
+        to_solved(map, p, i, q);
 #pragma unroll
         for (unsigned k = 0; k < 3; ++k) {
-            const double x = p[3 * i + k];
-            v[k] = fmin(v[k], x);
-            v[k + 3] = fmax(v[k + 3], x);
+            v[k] = fmin(v[k], q[k]);
+            v[k + 3] = fmax(v[k + 3], q[k]);
         }
     }
     __shared__ double part[kGroup / 32][6];
@@ -951,9 +973,9 @@ extern "C" __global__ void __launch_bounds__(kGroup)
 }
 
 // Each point's key: its Morton code at `bits` bits an axis across the box (box's kBoxBlocks
-// shares'), above its index's index_bits bits.
+// shares'), above its index's index_bits bits; and in its place in p, map.to_solved(p).
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_points_keys(const double* __restrict__ p, unsigned m, const double* __restrict__ box,
+    pf_points_keys(double* __restrict__ p, unsigned m, FieldMap map, const double* __restrict__ box,
                    unsigned bits, unsigned index_bits, unsigned long long* __restrict__ key) {
     static_assert(kBoxBlocks == 64);
     __shared__ double b[6];
@@ -976,10 +998,13 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     }
     const double span = fmax(fmax(b[3] - b[0], b[4] - b[1]), fmax(b[5] - b[2], 1e-300));
     const double scale = ldexp(1.0, static_cast<int>(bits)) / span * (1 - 1e-12);
-    const auto q = [&](unsigned k) {
-        return spread(static_cast<unsigned long long>((p[3 * i + k] - b[k]) * scale));
+    double q[3];
+    to_solved(map, p, i, q);
+    const auto c = [&](unsigned k) {
+        return spread(static_cast<unsigned long long>((q[k] - b[k]) * scale));
     };
-    key[i] = (q(0) << 2 | q(1) << 1 | q(2)) << index_bits | i;
+    key[i] = (c(0) << 2 | c(1) << 1 | c(2)) << index_bits | i;
+    p[3 * i] = q[0], p[3 * i + 1] = q[1], p[3 * i + 2] = q[2];
 }
 
 // Each tile of kSortTile keys' count of each digit, (key >> shift) & 255, at
@@ -1113,7 +1138,8 @@ extern "C" __global__ void __launch_bounds__(kGroup)
 // cluster acts through the gradient of its expansion (the doublet layer's moments less the source
 // layer's) when it is far from the ball about the warp's points, or from each of the balls about
 // its parts' (as group_lists decides); a leaf that is not, panel by panel with a warp vote for the
-// exact kernels; and every wake strip directly. Results go to the points' own order.
+// exact kernels; and the wake strips' tree likewise. Results, the velocities (map.velocity), go to
+// the points' own order.
 
 // The field points and the tree, as cuda_backend.cpp passes them.
 struct FieldArgs {
@@ -1173,8 +1199,8 @@ __device__ __noinline__ V3<float> near_velocity(const PanelRecord* __restrict__ 
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_velocity_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ mu,
                      const float* __restrict__ sigma, const float* __restrict__ sw,
-                     const StripRecord* __restrict__ strips, double* __restrict__ g, Params prm,
-                     FieldArgs fa) {
+                     const StripRecord* __restrict__ strips, double* __restrict__ v, Params prm,
+                     FieldArgs fa, FieldMap map) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, S = fa.stride;
     if (i >= S) {
         return;  // S is a multiple of 32: whole warps return
@@ -1294,11 +1320,17 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             stack[top++] = ch.x;
         }
     }
-    if (i < prm.m) {
+    if (i < prm.m) {  // map.velocity(q, g), as FieldMap's
+        const double g[3] = {acc[0] + part.x, acc[1] + part.y, acc[2] + part.z};
+        const double q[3] = {static_cast<double>(tg.x) + tg.xl, static_cast<double>(tg.y) + tg.yl,
+                             static_cast<double>(tg.z) + tg.zl};
         const unsigned o = fa.order[i];
-        g[3 * o] = acc[0] + part.x;
-        g[3 * o + 1] = acc[1] + part.y;
-        g[3 * o + 2] = acc[2] + part.z;
+#pragma unroll
+        for (unsigned k = 0; k < 3; ++k) {
+            v[3 * o + k] = map.c[3 * k] * q[0] + map.c[3 * k + 1] * q[1] + map.c[3 * k + 2] * q[2] +
+                           map.d[k] + map.e[3 * k] * g[0] + map.e[3 * k + 1] * g[1] +
+                           map.e[3 * k + 2] * g[2];
+        }
     }
 }
 

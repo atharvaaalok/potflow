@@ -111,8 +111,8 @@ void compare(const detail::Geometry& g, detail::Backend& ref, detail::Backend& f
     }
     const std::vector<double> sigma = random_vector(n, 3);
     std::vector<Vec3d> gr(pts.size()), gf(pts.size());
-    ref.velocity(pts.data(), pts.size(), x.data(), sigma.data(), gr.data());
-    fast.velocity(pts.data(), pts.size(), x.data(), sigma.data(), gf.data());
+    ref.velocity(pts.data(), pts.size(), x.data(), sigma.data(), {}, gr.data());
+    fast.velocity(pts.data(), pts.size(), x.data(), sigma.data(), {}, gf.data());
     std::vector<double> flat_r, flat_f;
     for (std::size_t i = 0; i < pts.size(); ++i) {
         flat_r.insert(flat_r.end(), {gr[i].x, gr[i].y, gr[i].z});
@@ -351,6 +351,60 @@ TEST_CASE("the treecode's flow field matches the direct sums") {
             }
             const double rms = std::sqrt(sq / static_cast<double>(pts.size()));
             MESSAGE(tree.stats().backend, ": RMS ", rms, ", max ", worst);
+            CHECK(rms < 2e-4);
+            CHECK(worst < 3e-3);
+        }
+    }
+}
+
+TEST_CASE("the flow field of a spinning wing at Mach 0.5, far from the origin, as the reference's") {
+    // The field's frames (FieldMap: the stretch, the origin, the onset's rotation) as each backend
+    // folds them into its own passes, against the reference backend's for the same solution.
+    std::vector<potflow::Backend> backends = {potflow::Backend::Cpu};
+#if defined(POTFLOW_HAVE_METAL)
+    backends.push_back(potflow::Backend::Metal);
+#endif
+#if defined(POTFLOW_HAVE_CUDA)
+    backends.push_back(potflow::Backend::Cuda);
+#endif
+    TriMesh m = shapes::naca_wing("0012", 1, 6, 24, 32);
+    const Vec3d shift{40, -25, 12};
+    for (Vec3d& v : m.vertices) {
+        v = v + shift;
+    }
+    Conditions c;
+    c.velocity = {std::cos(0.07), 0, std::sin(0.07)};
+    c.rotation = {0.02, 0.05, -0.03};
+    c.reference_point = shift + Vec3d{0.3, 0, 0};
+    c.mach = 0.5;
+    SolverOptions ro;
+    ro.backend = potflow::Backend::Reference;
+    Solver exact(m, ro);
+    const Result r = exact.solve(c);
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<double> ux(-0.5, 2.5), uy(-4, 4), uz(-0.6, 0.6);
+    std::vector<Vec3d> pts(500);
+    for (Vec3d& p : pts) {
+        p = shift + Vec3d{ux(rng), uy(rng), uz(rng)};
+    }
+    const std::vector<Vec3d> ve = exact.velocity_at(pts, r);
+    for (const potflow::Backend be : backends) {
+        for (const double theta : {0.0, 0.4}) {
+            CAPTURE(static_cast<int>(be));
+            CAPTURE(theta);
+            SolverOptions o;
+            o.backend = be;
+            o.tree_theta = theta;
+            Solver s(m, o);
+            const std::vector<Vec3d> v = s.velocity_at(pts, r);
+            double sq = 0, worst = 0;
+            for (std::size_t i = 0; i < pts.size(); ++i) {
+                const double e = norm(v[i] - ve[i]);
+                sq += e * e;
+                worst = std::max(worst, e);
+            }
+            const double rms = std::sqrt(sq / static_cast<double>(pts.size()));
+            MESSAGE(s.stats().backend, ": RMS ", rms, ", max ", worst);
             CHECK(rms < 2e-4);
             CHECK(worst < 3e-3);
         }

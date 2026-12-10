@@ -201,6 +201,29 @@ struct Solver::Impl {
         return mach > 0 ? (g + axis * ((1 / beta - 1) * dot(g, axis))) / beta : g;
     }
 
+    // velocity_at's points and velocities for a condition, as the backends take them: a point p of
+    // the body's frame at q = to_solved_point(p - origin), its velocity the onset flow there plus
+    // to_physical(g / (4 pi)). Columns: the images of the unit vectors.
+    [[nodiscard]] detail::FieldMap field_map(const Conditions& c) const {
+        detail::FieldMap f;
+        const auto put = [](double* m, std::size_t k, const Vec3d& v) {
+            m[k] = v.x, m[3 + k] = v.y, m[6 + k] = v.z;
+        };
+        const Vec3d unit[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        for (std::size_t k = 0; k < 3; ++k) {
+            put(f.a, k, to_solved_point(unit[k]));
+            // The onset's part -w x r, with r = p - origin from q: stretched back along the axis.
+            const Vec3d r = mach > 0 ? unit[k] + axis * ((beta - 1) * dot(unit[k], axis)) : unit[k];
+            put(f.c, k, cross(r, c.rotation));
+            put(f.e, k, to_physical(unit[k]) * kInv4Pi);
+        }
+        const Vec3d b = to_solved_point(geo.origin * -1.0);
+        const Vec3d d = c.velocity + cross(c.rotation, c.reference_point - geo.origin);
+        f.b[0] = b.x, f.b[1] = b.y, f.b[2] = b.z;
+        f.d[0] = d.x, f.d[1] = d.y, f.d[2] = d.z;
+        return f;
+    }
+
     // The onset flow at panel i's centroid, in the problem solved.
     [[nodiscard]] Vec3d panel_onset(const Conditions& c, std::size_t i, const Vec3d& ref) const {
         return to_solved(onset(c, geo.body.centroid[i], ref));
@@ -343,7 +366,7 @@ struct Solver::Impl {
             std::vector<Vec3d> grad(at.size());
             std::vector<double> sigma(n);
             sources(c, sigma.data());
-            backend->velocity(at.data(), at.size(), mu.data(), sigma.data(), grad.data());
+            backend->velocity(at.data(), at.size(), mu.data(), sigma.data(), {}, grad.data());
             for (std::size_t i = 0, q = 0; i < n; ++i) {
                 if (geo.is_sheet(i)) {
                     mean[i] = onset(c, b.centroid[i], ref) + to_physical(grad[q++] * kInv4Pi);
@@ -529,14 +552,8 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
     if (result.potential.size() != n) {
         throw std::invalid_argument("potflow: result does not belong to this solver's mesh");
     }
-    const Vec3d ref = c.reference_point - g.origin;
     std::vector<double> sigma(n);
     impl_->sources(c, sigma.data());
-    // The points in the solved frame, then in their place the gradients (Backend::velocity).
-    std::vector<Vec3d> grad(points.size());
-    detail::parallel_for(points.size(), [&](std::size_t i) {
-        grad[i] = impl_->to_solved_point(points[i] - g.origin);
-    });
     // The potential of the problem solved: beta times the physical one.
     std::vector<double> mu;
     if (impl_->mach > 0) {
@@ -545,13 +562,11 @@ std::vector<Vec3d> Solver::velocity_at(std::span<const Vec3d> points, const Resu
             mu[i] = result.potential[i] * impl_->beta;
         }
     }
-    impl_->backend->velocity(grad.data(), grad.size(),
+    std::vector<Vec3d> v(points.size());
+    impl_->backend->velocity(points.data(), points.size(),
                              mu.empty() ? result.potential.data() : mu.data(), sigma.data(),
-                             grad.data());
-    detail::parallel_for(points.size(), [&](std::size_t i) {
-        grad[i] = Impl::onset(c, points[i] - g.origin, ref) + impl_->to_physical(grad[i] * kInv4Pi);
-    });
-    return grad;
+                             impl_->field_map(c), v.data());
+    return v;
 }
 
 const TriMesh& Solver::mesh() const { return impl_->copies > 1 ? impl_->own : impl_->mesh; }
