@@ -84,7 +84,9 @@ static_assert(kTreeTerms == pf::kExpansionTerms);
 
 struct TreeCode {
     std::size_t nodes = 0;
+    double theta = 0;                    // the opening angle the lists were made for
     std::vector<float> center;           // 4 per node: expansion centre, radius
+    std::vector<double> radius;          // the radii, unrounded
     std::vector<std::int32_t> left, right;  // children; -1 for leaves
     // The upward pass on CPUs: subtrees in parallel, then the nodes above them (children first);
     // on GPUs: the leaves, then the other nodes a level at a time from the deepest.
