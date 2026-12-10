@@ -34,6 +34,7 @@ public:
     virtual void source(const double* sigma, double* b, int k) = 0;
 
     // Gradient of the perturbation potential (times 4 pi) at m field points, for one solution.
+    // points and grad may be one array: every point is read before its gradient is written.
     virtual void velocity(const Vec3d* points, std::size_t m, const double* mu, const double* sigma,
                           Vec3d* grad) = 0;
 
