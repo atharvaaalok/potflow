@@ -17,9 +17,21 @@ Solves are designs, each with its gradients; times are on an Apple M4 Max, the f
 its CPU backend, the others on its GPU (Metal).
 
 ```sh
-pip install -r requirements.txt       # besides potflow: scipy, torch, jax, matplotlib, gmsh
+pip install -r requirements.txt       # besides potflow: scipy, torch, jax, matplotlib, gmsh,
+                                      # pyvista
 python optimize_scipy.py              # each writes its results under output/
 ```
+
+Then `render.py` draws each case's first and final designs and films its whole run: the scripts
+save every accepted iterate, which it solves again and draws in 3D beside the run's charts.
+
+```sh
+python render.py                      # every case run so far; or some: python render.py tower
+```
+
+It writes `output/render/<case>.png` and `<case>.mp4` (films need `ffmpeg` on the PATH), with
+PyVista and Matplotlib in the gallery's colours. Twists too small to see are drawn larger, and the
+pictures say so.
 
 The solves run in single precision on the fast backends, which makes objectives smooth to about
 1e-6 of their size: optimizer tolerances much below that only add iterations, spent wandering in

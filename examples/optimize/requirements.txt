@@ -3,3 +3,4 @@ torch>=2.1
 jax>=0.4.34
 matplotlib>=3.8
 gmsh>=4.11
+pyvista>=0.44
