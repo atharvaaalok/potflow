@@ -21,7 +21,9 @@ public:
     // Splits at the median of the longest side until nodes have at most `leaf_size` points. With
     // classes (class[i] for point i, if not empty) the points come in increasing class, each class
     // a subtree: the root's right subtree holds the highest class present, its left the others,
-    // split the same way.
+    // split the same way. The tree and its order are functions of the points alone, on every
+    // platform and whatever their order: points equal along the split axis are ordered by their
+    // coordinates (by index only where they coincide), and each leaf's points in that order.
     KdTree(const std::vector<Vec3d>& points, std::size_t leaf_size = 16,
            const std::vector<std::uint8_t>& classes = {});
 
@@ -31,6 +33,28 @@ public:
 
     [[nodiscard]] const std::vector<std::uint32_t>& order() const { return order_; }
     [[nodiscard]] const std::vector<Node>& nodes() const { return nodes_; }
+
+    // A strict total order of points by position, axis first: the coordinate along it, then x, y
+    // and z, then the index. Ties broken this way do not depend on the standard library.
+    template <int Axis>
+    static bool before(const std::vector<Vec3d>& p, std::uint32_t a, std::uint32_t b) {
+        const Vec3d &u = p[a], &v = p[b];
+        const double ua = Axis == 0 ? u.x : (Axis == 1 ? u.y : u.z);
+        const double va = Axis == 0 ? v.x : (Axis == 1 ? v.y : v.z);
+        if (ua != va) {
+            return ua < va;
+        }
+        if (u.x != v.x) {
+            return u.x < v.x;
+        }
+        if (u.y != v.y) {
+            return u.y < v.y;
+        }
+        if (u.z != v.z) {
+            return u.z < v.z;
+        }
+        return a < b;
+    }
 
 private:
     // Appends the node for points [begin, end) and its descendants, in pre-order, recording each

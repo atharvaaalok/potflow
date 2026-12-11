@@ -2,6 +2,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -35,6 +36,45 @@ TEST_CASE("k-d tree ball queries find exactly the points within the radius") {
         }
         std::ranges::sort(got);
         CHECK(got == want);
+    }
+}
+
+TEST_CASE("the k-d tree is a function of its points, whatever their order") {
+    // A regular grid, like a structured wing's panels: every split falls among equal coordinates,
+    // whose sides the standard library's nth_element would choose. Two classes, as wakes' strips.
+    std::vector<Vec3d> pts;
+    std::vector<std::uint8_t> classes;
+    for (int i = 0; i < 40; ++i) {
+        for (int j = 0; j < 25; ++j) {
+            for (int k = 0; k < 3; ++k) {
+                pts.push_back({0.1 * i, 0.3 * j, 0.01 * k});
+                classes.push_back(static_cast<std::uint8_t>(k == 2));
+            }
+        }
+    }
+    std::vector<std::uint32_t> perm(pts.size());
+    std::iota(perm.begin(), perm.end(), 0u);
+    std::shuffle(perm.begin(), perm.end(), std::mt19937(5));
+    std::vector<Vec3d> shuffled(pts.size());
+    std::vector<std::uint8_t> shuffled_classes(pts.size());
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+        shuffled[i] = pts[perm[i]];
+        shuffled_classes[i] = classes[perm[i]];
+    }
+    for (const bool with_classes : {false, true}) {
+        const detail::KdTree a(pts, 16, with_classes ? classes : std::vector<std::uint8_t>{});
+        const detail::KdTree b(shuffled, 16,
+                               with_classes ? shuffled_classes : std::vector<std::uint8_t>{});
+        REQUIRE(a.nodes().size() == b.nodes().size());
+        for (std::size_t k = 0; k < pts.size(); ++k) {
+            const Vec3d &p = pts[a.order()[k]], &q = shuffled[b.order()[k]];
+            REQUIRE((p.x == q.x && p.y == q.y && p.z == q.z));
+        }
+        for (std::size_t n = 0; n < a.nodes().size(); ++n) {
+            const auto &u = a.nodes()[n], &v = b.nodes()[n];
+            CHECK((u.begin == v.begin && u.end == v.end && u.left == v.left));
+            CHECK((u.lo.x == v.lo.x && u.hi.y == v.hi.y && u.hi.z == v.hi.z));
+        }
     }
 }
 

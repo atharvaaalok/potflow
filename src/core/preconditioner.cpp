@@ -215,9 +215,11 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.unknowns
                     r.push_back(pj);
                 });
                 if (r.size() > cap) {
+                    // Ties (common on regular meshes) by position: the same choice everywhere.
                     auto closer = [&](std::uint32_t p, std::uint32_t q) {
                         const Vec3d dp = b.centroid[p] - x, dq = b.centroid[q] - x;
-                        return dot(dp, dp) < dot(dq, dq);
+                        const double ep = dot(dp, dp), eq = dot(dq, dq);
+                        return ep != eq ? ep < eq : KdTree::before<0>(b.centroid, p, q);
                     };
                     std::ranges::nth_element(r, r.begin() + static_cast<std::ptrdiff_t>(cap),
                                              closer);

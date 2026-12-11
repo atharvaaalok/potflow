@@ -97,18 +97,29 @@ void KdTree::split(std::size_t id) {
         nd.lo = {std::min(nd.lo.x, q.x), std::min(nd.lo.y, q.y), std::min(nd.lo.z, q.z)};
         nd.hi = {std::max(nd.hi.x, q.x), std::max(nd.hi.y, q.y), std::max(nd.hi.z, q.z)};
     }
-    if (nd.left < 0 || fixed_[id] != 0) {
+    const auto first = order_.begin() + nd.begin, last = order_.begin() + nd.end;
+    if (nd.left < 0) {
+        // A leaf: its points in order, which nth_element left to the standard library.
+        std::sort(first, last, [&](std::uint32_t a, std::uint32_t b) {
+            return before<0>(points_, a, b);
+        });
         return;
     }
-    // At the median of the longest side.
+    if (fixed_[id] != 0) {
+        return;
+    }
+    // At the median of the longest side, in a strict total order: which of the points equal
+    // along the axis go to which side is then the same everywhere.
     const Vec3d ext = nd.hi - nd.lo;
     const int axis = ext.x >= ext.y && ext.x >= ext.z ? 0 : (ext.y >= ext.z ? 1 : 2);
-    const auto coord = [&](std::uint32_t i) {
-        return axis == 0 ? points_[i].x : (axis == 1 ? points_[i].y : points_[i].z);
+    const auto mid = order_.begin() + (nd.begin + (nd.end - nd.begin) / 2);
+    const auto by = [&]<int A>() {
+        std::nth_element(first, mid, last, [&](std::uint32_t a, std::uint32_t b) {
+            return before<A>(points_, a, b);
+        });
     };
-    const std::uint32_t mid = nd.begin + (nd.end - nd.begin) / 2;
-    std::nth_element(order_.begin() + nd.begin, order_.begin() + mid, order_.begin() + nd.end,
-                     [&](std::uint32_t a, std::uint32_t b) { return coord(a) < coord(b); });
+    axis == 0 ? by.template operator()<0>()
+              : (axis == 1 ? by.template operator()<1>() : by.template operator()<2>());
 }
 
 }  // namespace potflow::detail
