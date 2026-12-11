@@ -124,12 +124,14 @@ def _curves_along(segments, tol=1e-4):
     return tags
 
 
-def _refine_near(curves, near: float, far: float, growth: float = 0.4) -> int:
-    """A size field: `near` on the curves, growing by `growth` times the distance up to `far`."""
+def _refine_near(curves, near: float, far: float, growth: float = 0.4,
+                 sampling: int = 1000) -> int:
+    """A size field: `near` on the curves, growing by `growth` times the distance up to `far`.
+    The distance is to `sampling` points per curve, which must be closer than `near`."""
     f = gmsh.model.mesh.field
     dist = f.add("Distance")
     f.setNumbers(dist, "CurvesList", curves)
-    f.setNumber(dist, "Sampling", 1000)
+    f.setNumber(dist, "Sampling", sampling)
     thr = f.add("Threshold")
     f.setNumber(thr, "InField", dist)
     f.setNumber(thr, "SizeMin", near)
@@ -142,9 +144,9 @@ def _refine_near(curves, near: float, far: float, growth: float = 0.4) -> int:
 # ---- Cases ------------------------------------------------------------------------------------
 
 
-def aircraft(size: float = 0.07):
+def aircraft(size: float = 0.07, refine: float = 1.0):
     """A light transport: 12 m fuselage, 13 m swept, tapered wing with dihedral and washout, and
-    a conventional tail."""
+    a conventional tail. `refine` divides every mesh size (about refine^2 times the panels)."""
     _start("aircraft")
     length, radius, nose, tail = 12.0, 0.9, 2.0, 7.4
     xs = np.concatenate([nose * (1 - np.cos(np.linspace(0, math.pi / 2, 16))),
@@ -179,14 +181,16 @@ def aircraft(size: float = 0.07):
     occ.synchronize()
     # Small panels along the lifting surfaces' leading and trailing edges, growing away from them
     # (curvature-based sizing is slow on the fuselage's surface of revolution).
-    fields = [_refine_near(_curves_along(wle + hle + vle), 0.010, size),
-              _refine_near(_curves_along(wte + hte + vte), 0.014, size)]
+    size /= refine
+    sampling = int(1000 * refine)
+    fields = [_refine_near(_curves_along(wle + hle + vle), 0.010 / refine, size, sampling=sampling),
+              _refine_near(_curves_along(wte + hte + vte), 0.014 / refine, size, sampling=sampling)]
     smallest = gmsh.model.mesh.field.add("Min")
     gmsh.model.mesh.field.setNumbers(smallest, "FieldsList", fields)
     gmsh.model.mesh.field.setAsBackgroundMesh(smallest)
     gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
     gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-    return _mesh(size, 0.005)
+    return _mesh(size, 0.005 / refine)
 
 
 def quadcopter(size: float = 0.004):

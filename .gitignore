@@ -28,3 +28,4 @@ _skbuild/
 # Example results
 examples/gallery/output/
 examples/optimize/output/
+examples/scaling/output/
