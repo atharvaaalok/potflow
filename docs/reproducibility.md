@@ -49,8 +49,9 @@ vector width) and math libraries round differently. On wings with wakes:
 | Portable vs AVX2 or AVX-512 kernels (CI's bound) | 2e-6 | 2e-5 | 5e-4 |
 
 Lift is relative; Cp is absolute. The largest Cp differences sit at trailing edges, and most of
-all where they meet the tips, whose surface-gradient stencils amplify rounding. Gradients agree to about 1e-4 of their largest entry.
-CI checks repeats, thread counts, solver history, instruction sets and the mesh's order on Linux
+all where they meet the tips, whose surface-gradient stencils amplify rounding. Per-vertex
+gradients, which cancel large terms, agree to about 1e-4 of their largest entry on the 6,524-panel
+wing, and less closely on finer meshes (as between backends, below). CI checks repeats, thread counts, solver history, instruction sets and the mesh's order on Linux
 x86, Linux ARM and macOS (`tests/test_reproducibility.cpp`), and compares lift, induced drag,
 moment and a gradient's norm with values stored from macOS.
 

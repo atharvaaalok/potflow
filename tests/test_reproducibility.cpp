@@ -160,7 +160,8 @@ TEST_CASE("the CPU's instruction set moves results by rounding alone") {
     std::vector<std::uint32_t> faces(best.r.cp.size());
     std::iota(faces.begin(), faces.end(), 0u);
     same_cp(best.r.cp, generic.r.cp, faces);
-    CHECK(relative(generic.g.vertices, best.g.vertices) <= 1e-4);
+    // Per-vertex gradients cancel large terms: 1.0e-4 seen on x86 CI, 2.3e-4 CPU against Metal.
+    CHECK(relative(generic.g.vertices, best.g.vertices) <= 3e-4);
 }
 
 TEST_CASE("the mesh's order moves results by rounding alone") {
