@@ -257,6 +257,17 @@ design step (`Solver.moved`) solves and differentiates as a new solver for the m
 bit for bit, so a design's gradient does not depend on the designs before it. The method, what it
 holds fixed, its accuracy and costs are in [`docs/gradients.md`](docs/gradients.md).
 
+## Reproducibility
+
+With the same build on the same machine, solves, flow fields and gradients repeat bit for bit on
+the CPU, reference and Metal backends, on any number of threads and whatever the solver did
+before. Other platforms, compilers and instruction sets solve the same discrete problem and agree
+to float rounding (lift to about 1e-6); other backends, or less memory (where the host's ILU
+replaces the block preconditioner), agree within the solves' tolerance. `potflow.build_info()`,
+`Stats.backend` and `Stats.preconditioner` record what a result needs to be reproduced, and the
+CLI's and MCP tools' results include them. What repeats, what agrees to what, and why:
+[`docs/reproducibility.md`](docs/reproducibility.md).
+
 ## C++
 
 ```cmake
