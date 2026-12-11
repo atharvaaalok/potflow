@@ -10,9 +10,10 @@ the answer, the optimizer finds it.
 | `optimize_scipy.py`, `optimize_torch.py` | wing twist for elliptic loading | 4 | CL, CDi | 3,164 | 9 | 0.7 s |
 | `inverse_design.py` | airfoil from its pressures (JAX) | 16 | Cp of every face | 4,796 | 75 | 19 s |
 | `bending_moment.py` | span and twist at a given root bending moment (PyTorch) | 6 | CDi, lift, a bending moment written in PyTorch | 6,236 | 54 | 12 s |
+| `tower.py` | a tower's plan for calmer streets, over a wind rose | 50 | the wind at 72 points, 8 directions | 6,560 | 115 | 35 s |
 
 Solves are designs, each with its gradients; times are on an Apple M4 Max, the first and third on
-its CPU backend, the second on its GPU (Metal).
+its CPU backend, the others on its GPU (Metal).
 
 ```sh
 pip install -r requirements.txt       # besides potflow: scipy, torch, jax, matplotlib
@@ -136,3 +137,35 @@ theory's: its aspect ratio of 8 to 10.4, its thickness and its Trefftz-plane dra
 span keep the two drags within 0.7%. The drag is nearly flat along some combinations of the
 stations' twist: at the elliptic wing's span, designs whose stations differ by a degree have the
 same drag to a few parts in a million.
+
+## A tower's plan for calmer streets (field points)
+
+Wind speeds up around a tall building's sides and corners, and comfort criteria count the hours
+the wind at street level blows above a threshold. A 90 m tower of 30 m x 30 m plan stands on the
+ground (a symmetry plane). The objective is the year's mean of the fourth power of the wind speed
+(over the free wind's) at 72 points 2 m above the ground on a ring of radius 30 m about its axis,
+which weighs the windiest places most, over 8 wind directions weighted by a wind rose. The design
+is the tower's plan: a lattice of 5 x 5 control points moving in x and y alike at every height
+(50 variables), with the floor area held and each control point's move within 4.5 m.
+
+Each design is one Solver; `solve_all` solves the 8 winds together (at most six solves),
+`velocity_at` gives the wind at the points, and `gradient_all` gives the 8 objectives' gradients
+in one lockstep adjoint solve, whose cotangents are the points' velocities' weights
+(`Cotangents.field`). The floor area's gradient is closed-form.
+
+```sh
+python tower.py                       # a prevailing rose, then equally likely winds
+```
+
+| Wind rose | Square tower | Optimized | Circle of the same area | Designs | Time |
+|---|---:|---:|---:|---:|---:|
+| Equally likely winds | 1.4173 | 1.3218 (-6.7%) | 1.3201 (-6.9%) | 12 | 3.7 s |
+| Prevailing from W and SW | 1.4162 | 1.3187 (-6.9%) | 1.3201 (-6.8%) | 103 | 31 s |
+
+With every direction alike, the optimizer rounds the square into a circle: the optimized plan's
+radius is 16.83 to 16.99 m, the circle's 16.93 m. Far from a body in plane potential flow its
+disturbance is a dipole, whose strength averaged over directions is least, among the shapes of
+its area, for the circle. The lattice's circle is not exact, hence its 0.13% gap. Under the prevailing
+rose the plan stretches 8% along the prevailing wind (35.1 m by 32.6 m), which beats the circle
+slightly. Potential flow has no separation: this is the speed-up of the flow around the tower,
+not the wake behind it or the downwash down its windward face.
