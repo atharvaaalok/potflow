@@ -162,8 +162,8 @@ repeat solve on the c7i then takes 2,078 ms instead of 2,483.
 
 Panels near a target are integrated exactly, and from 10 panel radii on act as points. Distant
 clusters act through a treecode (Cartesian Taylor expansions of order 4, opening angle 0.4) from
-6,000 panels on CPUs, 5,000 on Apple GPUs and 30,000 on NVIDIA GPUs, so an operator application
-grows as n log n instead of n². At 128,636 panels one takes 4.4 ms on the M4 Max GPU (59 ms with
+6,000 panels on every backend, so that they all solve the same discrete problem, and an operator
+application grows as n log n instead of n². At 128,636 panels one takes 4.4 ms on the M4 Max GPU (59 ms with
 direct sums), 1.8 ms on the L40S (16.9 ms) and 22 ms on the c7i; at 801,596 panels, 12 ms on the
 L40S (481 ms). A preconditioner keeps GMRES short: the 128,636-panel wing takes 116 iterations
 without it. It is restricted additive Schwarz: clusters of up to 256 panels, each with the panels

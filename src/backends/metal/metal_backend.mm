@@ -218,14 +218,10 @@ public:
     static constexpr std::size_t kTreeSplits = 8;
     static constexpr std::size_t kMaxNeumannSplits = 32;
 
-    // The treecode pays off from about this many panels (M4 Max, solves: 1.4 times as fast at 12k
-    // panels, 2.2 at 37k, 4.3 at 129k, 8.2 at 329k; slightly faster even at 5k).
-    static constexpr std::size_t kTreeMinPanels = 5000;
-
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)),
           neumann_from_(d_.npad), field_theta_(field_theta(options)) {
-        if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
+        if (const double theta = tree_theta_for(options, d_.n); theta > 0) {
             tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta, kTreeLists));
             const TreeCode& t = *tree_;
             upload_clusters(t);

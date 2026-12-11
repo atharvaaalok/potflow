@@ -156,11 +156,19 @@ struct BackendOptions {
 // problems.
 std::unique_ptr<Backend> make_reference_backend(const Geometry& geometry);
 
-// The opening angle to use: the one asked for, else theta from min_panels panels on and 0 (dense)
-// below.
+// Panels (images included) from which a backend uses the treecode unless told otherwise. One
+// number for every backend, so that each solves the same discrete problem (dense and treecode
+// solutions differ by the treecode's error: on a 9,756-panel wing, 6e-4 of the lift). The CPU's
+// treecode pays off from about here (M4 Max, solves: 2.2 times as fast at 6.4k panels, 3.9 at
+// 37k, 9.3 at 129k; about even at 5k), and the GPUs' about from 5k (M4 Max) and 30k (L40S, whose
+// host builds the lists).
+inline constexpr std::size_t kTreeMinPanels = 6000;
+
+// The opening angle to use: the one asked for, else theta from kTreeMinPanels panels on and 0
+// (dense) below.
 inline double tree_theta_for(const BackendOptions& options, std::size_t panels,
-                             std::size_t min_panels, double theta = 0.4) {
-    return options.tree_theta.value_or(panels >= min_panels ? theta : 0.0);
+                             double theta = 0.4) {
+    return options.tree_theta.value_or(panels >= kTreeMinPanels ? theta : 0.0);
 }
 
 // The opening angle for the flow field (Backend::velocity): its points far outnumber the panels,

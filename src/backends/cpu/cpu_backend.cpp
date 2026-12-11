@@ -51,12 +51,8 @@ std::size_t physical_memory() {
 
 class CpuBackend final : public Backend {
 public:
-    // The treecode pays off from a few thousand panels (M4 Max, solves: 2.2 times as fast at 6.4k
-    // panels, 3.9 at 37k, 9.3 at 129k; about even at 5k).
-    static constexpr std::size_t kTreeMinPanels = 6000;
-
     CpuBackend(const Geometry& g, const BackendOptions& options)
-        : CpuBackend(g, options, tree_theta_for(options, g.body.count(), kTreeMinPanels)) {}
+        : CpuBackend(g, options, tree_theta_for(options, g.body.count())) {}
 
     CpuBackend(const Geometry& g, const BackendOptions& options, double theta)
         : field_theta_(field_theta(options)), k_(cpu::best_kernels()),

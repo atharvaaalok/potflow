@@ -461,10 +461,6 @@ class CudaKrylov;
 
 class CudaBackend final : public Backend {
 public:
-    // The treecode pays off from about this many panels (L40S, solves: 1.3 times as fast at 37k
-    // panels, 1.5 at 129k, 2.4 at 329k the first time, 1.8, 2.2 and 4.0 again; the host's set-up
-    // of the treecode about cancels its gain below 30k).
-    static constexpr std::size_t kTreeMinPanels = 30000;
     static constexpr std::size_t kTreeSplits = 16;
 
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
@@ -529,7 +525,7 @@ public:
         params_.strips = static_cast<std::uint32_t>(d_.strips.size());
         std::memcpy(params_.dir, d_.dir, sizeof(params_.dir));
         field_theta_ = field_theta(options);
-        if (const double theta = tree_theta_for(options, d_.n, kTreeMinPanels); theta > 0) {
+        if (const double theta = tree_theta_for(options, d_.n); theta > 0) {
             tree_ = std::make_unique<TreeCode>(make_treecode(d_, theta, 0));
             upload_clusters(*tree_);
             make_lists(*tree_);
