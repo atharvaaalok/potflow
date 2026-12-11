@@ -211,6 +211,9 @@ NB_MODULE(_core, m) {
         });
 
     m.def("read_mesh", &read_mesh, "path"_a, "Reads a .stl (binary or ASCII) or .obj file.");
+    m.def("build_info", &build_info,
+          "The library's version and build: compiler, standard library, target and backends. "
+          "Record it, with Stats.backend, beside results to reproduce them.");
     m.def(
         "write_vtp",
         [](const std::filesystem::path& path, const TriMesh& mesh, const nb::dict& cell_data,
@@ -418,6 +421,10 @@ NB_MODULE(_core, m) {
                 "touch. A CAD export's tessellation is mostly such panels and gives wrong results: "
                 "remesh it with a surface mesher.")
         .def_ro("backend", &Stats::backend)
+        .def_ro("preconditioner", &Stats::preconditioner,
+                "The preconditioner the solves have used: 'blocks', 'ILU' (where the blocks would "
+                "not fit in memory; its solutions differ from theirs within the tolerance) or "
+                "'none'.")
         .def_ro("repair", &Stats::repair)
         .def("__repr__", [](const Stats& s) {
             return "Stats(panels=" + std::to_string(s.panels) +
@@ -426,7 +433,7 @@ NB_MODULE(_core, m) {
                    ", sheet_panels=" + std::to_string(s.sheet_panels) +
                    ", hole_edges=" + std::to_string(s.hole_edges) +
                    ", oversized_area=" + std::to_string(s.oversized_area) + ", backend='" +
-                   s.backend + "')";
+                   s.backend + "', preconditioner='" + s.preconditioner + "')";
         });
 
     nb::class_<Solver>(m, "Solver", "A potential-flow solver for one mesh.")

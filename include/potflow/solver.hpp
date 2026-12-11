@@ -165,8 +165,17 @@ struct Stats {
     // before solving, unlike the counts above.
     double oversized_area = 0;
     std::string backend;
+    // The preconditioner the solves of the problem have used: "blocks" (the backend's), "ILU" (the
+    // host's, where the blocks would not fit in memory: its solutions differ from theirs within
+    // the solves' tolerance) or "none" (no solve has needed one).
+    std::string preconditioner;
     RepairReport repair;
 };
+
+// The library's version and build: compiler, standard library, target and backends. Results of
+// different builds agree to rounding (docs/reproducibility.md); record this, with Stats::backend,
+// beside results to reproduce them.
+[[nodiscard]] std::string build_info();
 
 class Solver {
 public:

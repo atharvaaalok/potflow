@@ -20,6 +20,7 @@ add_library(potflow_core STATIC
     core/trefftz.cpp
 )
 add_library(potflow::core ALIAS potflow_core)
+target_compile_definitions(potflow_core PRIVATE POTFLOW_VERSION="${PROJECT_VERSION}")
 
 # The CPU kernels, compiled once per instruction set and chosen at run time.
 function(potflow_cpu_kernels isa width)

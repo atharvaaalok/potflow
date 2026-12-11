@@ -109,6 +109,23 @@ TEST_CASE("a solve and its gradient repeat bit for bit, whatever the solver solv
     CHECK(same(fresh.gradient({&r, 1}, {&ct, 1}).front().vertices, g.vertices));
 }
 
+TEST_CASE("Stats records the preconditioner the solves used, and build_info the build") {
+    SolverOptions opt;
+    opt.backend = Backend::Cpu;
+    opt.wakes = false;
+    Solver sphere(shapes::sphere(1, 3), opt), box(shapes::box(4, 1, 0.2, 16), opt);
+    sphere.solve({.velocity = {1, 0, 0}});  // converges unaided
+    box.solve({.velocity = {1, 0, 0.1}});
+    CHECK(sphere.stats().preconditioner == "none");
+    CHECK(box.stats().preconditioner == "blocks");
+    opt.backend = Backend::Reference;  // a lifting wing: preconditioned, by the host's ILU
+    opt.wakes = true;
+    Solver reference(shapes::naca_wing("2412", 1, 4, 8, 6), opt);
+    reference.solve({.velocity = {1, 0, 0.1}});
+    CHECK(reference.stats().preconditioner == "ILU");
+    CHECK(build_info().starts_with("potflow "));
+}
+
 TEST_CASE("results and gradients do not depend on the number of threads") {
     const TriMesh mesh = wing();
     const int threads = detail::num_threads();

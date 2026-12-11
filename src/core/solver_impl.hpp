@@ -50,6 +50,7 @@ struct Solver::Impl {
     // needed.
     std::unique_ptr<detail::Backend> adjoint_backend;
     std::unique_ptr<detail::Preconditioner> preconditioner;  // the host's, built when needed
+    bool preconditioned = false;  // a solve of the problem as made has used a preconditioner
     double radius = 0;  // preconditioner radius for this backend
     // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
     // other bodies get it in each solve that turns out to need it (run).
@@ -77,6 +78,7 @@ struct Solver::Impl {
         backend.reset();
         adjoint_backend.reset();
         preconditioner.reset();
+        preconditioned = false;
         mach = 0, beta = 1;
         flow = {};
         // Wakes couple surfaces strongly, and a sheet's condition (its normal velocity) is less
@@ -206,6 +208,7 @@ struct Solver::Impl {
             backend.reset();
             adjoint_backend.reset();
             preconditioner.reset();
+            preconditioned = false;
             mach = m;
             beta = std::sqrt(1 - m * m);
             axis = dir;
@@ -361,6 +364,7 @@ struct Solver::Impl {
         go.tolerance = options.tolerance;
         go.max_iterations = options.max_iterations;
         if (needs_preconditioner && kr.precondition()) {
+            preconditioned = true;
             return detail::gmres(kr, k, go);
         }
         const bool can_precondition = radius > 0;
@@ -371,6 +375,7 @@ struct Solver::Impl {
         if (!stats.converged && can_precondition && stats.iterations < options.max_iterations &&
             kr.precondition()) {
             // Continue from the current iterate, preconditioned from now on.
+            preconditioned = true;
             go.max_iterations = options.max_iterations - stats.iterations;
             const detail::GmresStats more = detail::gmres(kr, k, go);
             stats.iterations += more.iterations;

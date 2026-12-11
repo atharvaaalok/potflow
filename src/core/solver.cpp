@@ -1,6 +1,7 @@
 #include "potflow/solver.hpp"
 
 #include <stdexcept>
+#include <string>
 
 #include "core/mesh_quality.hpp"
 #include "core/mesh_repair.hpp"
@@ -197,7 +198,47 @@ Stats Solver::stats() const {
         }
         s.hole_edges = g.hole_edges / impl_->copies;
         s.backend = impl_->backend ? impl_->backend->name() : "";
+        // The host's ILU stands in for the backend's blocks where these would not fit.
+        s.preconditioner = !impl_->preconditioned  ? "none"
+                           : impl_->preconditioner ? "ILU"
+                                                   : "blocks";
     }
+    return s;
+}
+
+std::string build_info() {
+    std::string s = "potflow " POTFLOW_VERSION;
+#if defined(__clang__)
+    s += ", Clang " __clang_version__;
+#elif defined(__GNUC__)
+    s += ", GCC " __VERSION__;
+#elif defined(_MSC_VER)
+    s += ", MSVC " + std::to_string(_MSC_VER);
+#endif
+#if defined(_LIBCPP_VERSION)
+    s += ", libc++ " + std::to_string(_LIBCPP_VERSION);
+#elif defined(__GLIBCXX__)
+    s += ", libstdc++ " + std::to_string(__GLIBCXX__);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    s += ", arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    s += ", x86-64";
+#endif
+#if defined(__APPLE__)
+    s += " macOS";
+#elif defined(__linux__)
+    s += " Linux";
+#elif defined(_WIN32)
+    s += " Windows";
+#endif
+    s += ", backends: reference cpu";
+#if defined(POTFLOW_HAVE_METAL)
+    s += " metal";
+#endif
+#if defined(POTFLOW_HAVE_CUDA)
+    s += " cuda";
+#endif
     return s;
 }
 
