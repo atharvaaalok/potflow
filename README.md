@@ -193,6 +193,16 @@ wings and at most 1.4e-4 about the spheres. NVIDIA GPUs sort the points themselv
 | Wing | 128,636 | 38 | 14 | 66 | 23 |
 | Wing | 328,700 | 56 | 27 | 83 | 29 |
 
+## Large and complex cases
+
+One L40S solves a 21-million-panel wing in 48 s from mesh to forces, and a 6.4-million-panel
+aircraft and the gradient of its lift in 42 s; memory, about 3 GB per million panels, is the
+limit. Cases with many bodies (1,600 buildings, 49 wings), tight slots and NASA's Common Research
+Model from its CAD solve too, and their forces settle as the mesh refines. What does not hold is
+a wake that runs into, through or along a surface, or a mesh fault such as a trailing edge the
+solver does not find: the answer is wrong, and nothing says so. Times, memory and every case are
+in [`docs/scaling.md`](docs/scaling.md).
+
 ## Accuracy
 
 Sphere against the exact solution: Cp RMS error 0.0067, 0.0029 and 0.0014 at 1,280, 5,120 and
