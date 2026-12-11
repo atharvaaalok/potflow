@@ -42,14 +42,14 @@ vector width) and math libraries round differently. On wings with wakes:
 | Compared | Lift | Cp, RMS | Cp, largest |
 |---|---:|---:|---:|
 | Run to run, threads, solver history | identical | identical | identical |
-| macOS (Clang, libc++) vs Linux (GCC, libstdc++), 9,756 panels | 4e-7 | | |
-| The same, 96,476 panels | 1.2e-6 | | |
+| macOS (Clang, libc++) vs Linux (GCC, libstdc++), 9,756 panels | 4e-7 | 7e-6 | 1.3e-4 |
+| The same, 96,476 panels | 1.2e-6 | 5e-5 | 4.4e-3 |
 | Faces and vertices shuffled, 6,524 panels | 1e-7 | 5e-6 | 9e-5 |
 | Moved 10 chords along x, 6,524 panels | 1e-7 | 1.4e-5 | 5e-4 |
 | Portable vs AVX2 or AVX-512 kernels (CI's bound) | 2e-6 | 2e-5 | 5e-4 |
 
-Lift is relative; Cp is absolute. The largest Cp differences sit at trailing edges, whose
-surface-gradient stencils amplify rounding. Gradients agree to about 1e-4 of their largest entry.
+Lift is relative; Cp is absolute. The largest Cp differences sit at trailing edges, and most of
+all where they meet the tips, whose surface-gradient stencils amplify rounding. Gradients agree to about 1e-4 of their largest entry.
 CI checks repeats, thread counts, solver history, instruction sets and the mesh's order on Linux
 x86, Linux ARM and macOS (`tests/test_reproducibility.cpp`), and compares lift, induced drag,
 moment and a gradient's norm with values stored from macOS.
