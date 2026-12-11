@@ -6,8 +6,9 @@
 // hold it, cut into chunks of a few groups. A warp takes a chunk, its lanes the targets of each
 // group in turn as in the operators' kernels, so that every pair takes the operator's own
 // decisions (near or far, exact or point form) and the sums are its transpose to rounding. Each
-// chunk adds its warp's sums into the outputs in double, atomically, as the operators' splits add
-// theirs. One vector at a time: the adjoint solves rarely have more.
+// chunk stores its warp's sums in its own slots, which pf_chunk_sums adds per item in chunk order,
+// and every other sum here is in a fixed order too, without atomics, so that gradients repeat bit
+// for bit. One vector at a time: the adjoint solves rarely have more.
 
 // Entries [begin, end) of item `item`'s inverse list (its groups).
 struct Chunk {
@@ -37,12 +38,17 @@ struct AdjointArgs {
     const float* sigma;
     const float* sw;
     double* top;  // the far passes' to order p + 1 (_ext): per cluster, the terms of order p + 1
+    float* slots;    // the gathers': per chunk, its sums (pf_chunk_sums adds them)
+    double* dslots;  // the dense passes': per split (grid y), panel and value (pf_split_sums)
+    const int* self;  // the flow field's (field.cu): per point, the panel whose centroid it is, or
+                      // -1; null for the operators' targets (each its own panel's)
 };
 
 namespace {
 
 constexpr unsigned kWarps = kGroup / 32;
 constexpr unsigned kTop = pf::kExpansionExt - pf::kExpansionTerms;  // terms of order p + 1
+constexpr unsigned kLeafSlots = 8;  // panels per leaf at most (kLeafSize)
 
 // The exact kernels' derivatives along q (near_doublet_q, near_source_q) with the target by value:
 // the transposes' target changes from pair to pair, and by reference each call would store it to
@@ -96,9 +102,9 @@ __device__ __forceinline__ float near_at(const PanelRecord* __restrict__ panels,
                    : near_source(panels, j, t.x, t.y, t.z, t.xl, t.yl, t.zl);
 }
 
-// The chunk this warp takes, or false past the last.
-__device__ __forceinline__ bool warp_chunk(const AdjointArgs& a, Chunk& c) {
-    const unsigned w = blockIdx.x * kWarps + threadIdx.x / 32;
+// The chunk this warp takes, c, and its index w, or false past the last.
+__device__ __forceinline__ bool warp_chunk(const AdjointArgs& a, Chunk& c, unsigned& w) {
+    w = blockIdx.x * kWarps + threadIdx.x / 32;
     if (w >= a.count) {
         return false;
     }
@@ -134,11 +140,12 @@ __device__ __forceinline__ float reduce_scatter(float (&v)[32], unsigned lane) {
 // Cluster (strip cluster, Strips) c.item's adjoint expansion from the chunk's targets: the sum of
 // lambda_i times the expansion's terms at target i (their derivatives along q at Neumann rows),
 // the transposes of tree_sums' far part and strip_tree_sums'. Ext (gradients' shape pass): to
-// order p + 1, those of order p + 1 into a.top, for the clusters' centres.
+// order p + 1, those of order p + 1 in the slots after order p's, for the clusters' centres.
 template <bool Sheets, bool Strips, bool Ext = false>
 __device__ __forceinline__ void far_t(const AdjointArgs& a, const Params& prm) {
     Chunk c;
-    if (!warp_chunk(a, c)) {
+    unsigned w;
+    if (!warp_chunk(a, c, w)) {
         return;
     }
     const unsigned lane = threadIdx.x % 32;
@@ -210,21 +217,15 @@ __device__ __forceinline__ void far_t(const AdjointArgs& a, const Params& prm) {
             add(expansion<Sheets>(t, rx, ry, rz));
         }
     }
-    double* out = a.out + static_cast<size_t>(c.item) * pf::kExpansionTerms;
-    const float s = reduce_scatter(acc, lane);
-    if (s != 0.0f) {
-        atomicAdd(&out[lane], static_cast<double>(s));
-    }
+    float* slot = a.slots + static_cast<size_t>(w) * kTerms;
+    slot[lane] = reduce_scatter(acc, lane);
     // The terms past the 32nd by warp sums (Ext's 24 padded and scattered as acc went to local
     // memory).
-    double* top = Ext ? a.top + static_cast<size_t>(c.item) * kTop : nullptr;
 #pragma unroll
     for (unsigned k = 0; k < kTail; ++k) {
         const float v = warp_sum(tail[k]);
-        if (lane == k && v != 0.0f) {
-            const unsigned term = 32 + k;
-            atomicAdd(term < pf::kExpansionTerms ? &out[term] : &top[term - pf::kExpansionTerms],
-                      static_cast<double>(v));
+        if (lane == k) {
+            slot[32 + k] = v;
         }
     }
 }
@@ -235,7 +236,8 @@ __device__ __forceinline__ void far_t(const AdjointArgs& a, const Params& prm) {
 template <bool Sheets, bool Doublet>
 __device__ __forceinline__ void near_t(const AdjointArgs& a, const Params& prm) {
     Chunk c;
-    if (!warp_chunk(a, c)) {
+    unsigned w;
+    if (!warp_chunk(a, c, w)) {
         return;
     }
     const unsigned lane = threadIdx.x % 32;
@@ -266,8 +268,8 @@ __device__ __forceinline__ void near_t(const AdjointArgs& a, const Params& prm) 
             acc = fmaf(k, a.lambda[i], acc);
         }
         const float s = warp_sum(acc);
-        if (lane == 0 && s != 0.0f) {
-            atomicAdd(&a.out[j], static_cast<double>(s));
+        if (lane == 0) {
+            a.slots[static_cast<size_t>(w) * kLeafSlots + (j - r.x)] = s;
         }
     }
 }
@@ -315,9 +317,9 @@ __device__ __forceinline__ void target_tiles(const AdjointArgs& a, const Params&
 
 // The dense operators' transposes: panel j's (a thread's) sum over split p of P (grid y) of the
 // targets [prm.first, prm.m) of lambda_i times its doublet (Doublet) or source kernel there, as the
-// dense operators' kernels evaluate it; the splits add atomically. The panel's data stays in
-// registers, as the operators' kernels keep their tiles' in shared memory, and the exact kernels
-// read it from own_panel's copy.
+// dense operators' kernels evaluate it, into its slot (pf_split_sums adds the splits'). The
+// panel's data stays in registers, as the operators' kernels keep their tiles' in shared memory,
+// and the exact kernels read it from own_panel's copy.
 template <bool Sheets, bool Doublet>
 __device__ __forceinline__ void dense_t(const AdjointArgs& a, const Params& prm) {
     const unsigned jt = blockIdx.x * kGroup + threadIdx.x, j = min(jt, prm.n - 1);
@@ -350,8 +352,8 @@ __device__ __forceinline__ void dense_t(const AdjointArgs& a, const Params& prm)
             acc += part;
             part = 0.0f;
         });
-    if (jt < prm.n && acc != 0.0) {
-        atomicAdd(&a.out[j], acc);
+    if (jt < prm.n) {
+        a.dslots[static_cast<size_t>(blockIdx.y) * prm.n + j] = acc;
     }
 }
 
@@ -359,7 +361,8 @@ __device__ __forceinline__ void dense_t(const AdjointArgs& a, const Params& prm)
 template <bool Sheets>
 __device__ __forceinline__ void strip_near_t(const AdjointArgs& a, const Params& prm) {
     Chunk c;
-    if (!warp_chunk(a, c)) {
+    unsigned w;
+    if (!warp_chunk(a, c, w)) {
         return;
     }
     const unsigned lane = threadIdx.x % 32;
@@ -375,8 +378,8 @@ __device__ __forceinline__ void strip_near_t(const AdjointArgs& a, const Params&
         }
     }
     const float v = warp_sum(acc);
-    if (lane == 0 && v != 0.0f) {
-        atomicAdd(&a.out[c.item], static_cast<double>(v));
+    if (lane == 0) {
+        a.slots[w] = v;
     }
 }
 
@@ -424,6 +427,69 @@ __device__ __forceinline__ void strip_near_t(const AdjointArgs& a, const Params&
 
 PF_ADJOINT_ENTRY_POINTS(false, )
 PF_ADJOINT_ENTRY_POINTS(true, _sheets)
+
+// The gathers' sums from their chunks' slots (width floats each), added per item in chunk order:
+// item a's chunks of the plain targets [plain[a], plain[a + 1]), then the Neumann rows'
+// [sheets[a], sheets[a + 1]) after sheets_base. Its item is id[a] (null: a). Its values go to out
+// at item * split + k for the first split, and to top for the rest; or with leaf ranges (range not
+// null), `per` values for each of the leaf's panels j, value c to out at j * per + c, or with a
+// stride at c * stride + j. A thread per item and value.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_chunk_sums(const float* __restrict__ slots, unsigned width, unsigned split,
+                  const unsigned* __restrict__ plain, const unsigned* __restrict__ sheets,
+                  unsigned sheets_base, const unsigned* __restrict__ id,
+                  const uint2* __restrict__ range, unsigned per, unsigned stride, unsigned items,
+                  double* __restrict__ out, double* __restrict__ top) {
+    const unsigned t = blockIdx.x * kGroup + threadIdx.x, a = t / width, k = t % width;
+    if (a >= items) {
+        return;
+    }
+    const unsigned pb = plain[a], pe = plain[a + 1], sb = sheets[a], se = sheets[a + 1];
+    if (pb == pe && sb == se) {
+        return;
+    }
+    const unsigned item = id != nullptr ? id[a] : a;
+    size_t at = 0;
+    if (range != nullptr) {
+        const uint2 r = range[item];
+        if (k >= (r.y - r.x) * per) {
+            return;
+        }
+        const unsigned j = r.x + k / per, c = k % per;
+        at = stride != 0 ? static_cast<size_t>(c) * stride + j : static_cast<size_t>(j) * per + c;
+    }
+    double sum = 0.0;
+    for (unsigned q = pb; q < pe; ++q) {
+        sum += slots[static_cast<size_t>(q) * width + k];
+    }
+    for (unsigned q = sb; q < se; ++q) {
+        sum += slots[static_cast<size_t>(sheets_base + q) * width + k];
+    }
+    if (range != nullptr) {
+        out[at] += sum;
+    } else if (k < split) {
+        out[static_cast<size_t>(item) * split + k] += sum;
+    } else {
+        top[static_cast<size_t>(item) * (width - split) + (k - split)] += sum;
+    }
+}
+
+// The dense passes' sums from their splits' slots (split, panel, width values): out at j * width +
+// k gains panel j's over all `splits` in order (the plain targets' splits, then the Neumann
+// rows'). A thread per panel and value.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_split_sums(const double* __restrict__ slots, unsigned splits, unsigned n, unsigned width,
+                  double* __restrict__ out) {
+    const unsigned t = blockIdx.x * kGroup + threadIdx.x;
+    if (t >= n * width) {
+        return;
+    }
+    double sum = 0.0;
+    for (unsigned p = 0; p < splits; ++p) {
+        sum += slots[static_cast<size_t>(p) * n * width + t];
+    }
+    out[t] += sum;
+}
 
 // One level of the downward pass, the transpose of pf_shift_moments: each node's L (cluster,
 // term) pushed into its children's, moved to their centres, in float as the upward pass shifts.
@@ -492,74 +558,86 @@ extern "C" __global__ void pf_leaf_t(const unsigned* __restrict__ leaves,
 }
 
 // The transpose of pf_strip_moments: each strip's zw gains SL_a . its row of unit moments for each
-// strip cluster a holding it. Grid: clusters; the cluster's strips across the threads.
+// strip cluster a holding it, in the clusters' order: its entries [offset[j], offset[j + 1]) of
+// entry, each (cluster, its row of the table). A thread per strip.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_strip_moments_t(const uint2* __restrict__ range, const unsigned* __restrict__ table_offset,
+    pf_strip_moments_t(const unsigned* __restrict__ offset, const uint2* __restrict__ entry,
                        const float* __restrict__ table, const double* __restrict__ SL,
-                       double* __restrict__ zw) {
-    const unsigned a = blockIdx.x;
-    const uint2 rg = range[a];
-    const float* __restrict__ rows =
-        table + static_cast<size_t>(table_offset[a]) * pf::kExpansionTerms;
-    const double* la = SL + static_cast<size_t>(a) * pf::kExpansionTerms;
-    for (unsigned j = rg.x + threadIdx.x; j < rg.y; j += kGroup) {
-        const float* r = rows + static_cast<size_t>(j - rg.x) * pf::kExpansionTerms;
+                       double* __restrict__ zw, unsigned strips) {
+    const unsigned j = blockIdx.x * kGroup + threadIdx.x;
+    if (j >= strips) {
+        return;
+    }
+    double sum = 0.0;
+    for (unsigned e = offset[j]; e < offset[j + 1]; ++e) {
+        const uint2 ar = entry[e];
+        const double* la = SL + static_cast<size_t>(ar.x) * pf::kExpansionTerms;
+        const float* r = table + static_cast<size_t>(ar.y) * pf::kExpansionTerms;
         double v = 0.0;
         for (unsigned i = 1; i < pf::kExpansionTerms; ++i) {  // no monopole moment
             v = fma(la[i], static_cast<double>(__ldg(&r[i])), v);
         }
-        atomicAdd(&zw[j], v);
+        sum += v;
     }
+    zw[j] += sum;
 }
 
-// The precise path's corrections (pf_correct) transposed: z (panel) += val lambda (row).
+// The precise path's corrections (pf_finish's) transposed: z (panel j) += val lambda (row), over
+// its entries [offset[j], offset[j + 1]) in order (row, val). A thread per panel.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_correct_t(const unsigned* __restrict__ row, const unsigned* __restrict__ offset,
-                 const unsigned* __restrict__ col, const double* __restrict__ val,
-                 const float* __restrict__ lambda, double* __restrict__ z, unsigned rows) {
-    const unsigned q = blockIdx.x * kGroup + threadIdx.x;
-    if (q >= rows) {
+    pf_correct_t(const unsigned* __restrict__ offset, const unsigned* __restrict__ row,
+                 const double* __restrict__ val, const float* __restrict__ lambda,
+                 double* __restrict__ z, unsigned n) {
+    const unsigned j = blockIdx.x * kGroup + threadIdx.x;
+    if (j >= n) {
         return;
     }
-    const double l = lambda[row[q]];
-    if (l == 0.0) {
-        return;
+    double acc = 0.0;
+    for (unsigned e = offset[j]; e < offset[j + 1]; ++e) {
+        acc = fma(val[e], static_cast<double>(lambda[row[e]]), acc);
     }
-    for (unsigned e = offset[q]; e < offset[q + 1]; ++e) {
-        atomicAdd(&z[col[e]], val[e] * l);
-    }
+    z[j] += acc;
 }
 
 // The strips' strengths transposed (strip_strengths_transposed): z (panel) gains zw at each strip's
-// upper panel and loses it at its lower.
+// upper panel and loses it at its lower. Panel panel[t] takes entries [offset[t], offset[t + 1])
+// in order, each w + 1 for strip w's upper panel, -(w + 1) for its lower. A thread per panel with
+// strips.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_strip_strengths_t(const double* __restrict__ zw, const unsigned* __restrict__ upper,
-                         const unsigned* __restrict__ lower, double* __restrict__ z,
-                         unsigned strips) {
-    const unsigned w = blockIdx.x * kGroup + threadIdx.x;
-    if (w >= strips || zw[w] == 0.0) {
+    pf_strip_strengths_t(const double* __restrict__ zw, const unsigned* __restrict__ panel,
+                         const unsigned* __restrict__ offset, const int* __restrict__ entry,
+                         double* __restrict__ z, unsigned count) {
+    const unsigned t = blockIdx.x * kGroup + threadIdx.x;
+    if (t >= count) {
         return;
     }
-    atomicAdd(&z[upper[w]], zw[w]);
-    if (lower[w] != 0xffffffffu) {
-        atomicAdd(&z[lower[w]], -zw[w]);
+    double sum = 0.0;
+    for (unsigned e = offset[t]; e < offset[t + 1]; ++e) {
+        const int w = entry[e];
+        sum += w > 0 ? zw[w - 1] : -zw[-w - 1];
     }
+    z[panel[t]] += sum;
 }
 
 // The sorted panels' sums z into their unknowns' (gather_sorted_transposed in the sorted order):
-// y (zeroed with mirror images) at unknown[p], or p without them.
+// y[u] the sum of z over unknown u's panels, entries [offset[u], offset[u + 1]) of panel in order;
+// without mirror images (offset null) y = z. A thread per unknown.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_fold_t(const double* __restrict__ z, const unsigned* __restrict__ unknown,
-              double* __restrict__ y, unsigned n) {
-    const unsigned p = blockIdx.x * kGroup + threadIdx.x;
-    if (p >= n) {
+    pf_fold_t(const double* __restrict__ z, const unsigned* __restrict__ offset,
+              const unsigned* __restrict__ panel, double* __restrict__ y, unsigned m) {
+    const unsigned u = blockIdx.x * kGroup + threadIdx.x;
+    if (u >= m) {
         return;
     }
-    if (unknown != nullptr) {
-        atomicAdd(&y[unknown[p]], z[p]);
-    } else {
-        y[p] = z[p];
+    if (offset == nullptr) {
+        y[u] = z[u];
+        return;
     }
+    double sum = 0.0;
+    for (unsigned e = offset[u]; e < offset[u + 1]; ++e) {
+        sum += z[panel[e]];
+    }
+    y[u] = sum;
 }
 
 // GMRES's vector (sorted unknowns, double) as the gathers' lambda (float, npad, zero past m).
@@ -591,16 +669,17 @@ __device__ __forceinline__ void transposed_update(const float* __restrict__ col,
     }
 }
 
-// z += M^-T v for the active systems' vectors (k of them, sorted unknowns; z zeroed first), the
-// transpose of pf_block_solve: each block's core rows of v through U^-T (from the top) and L^-T
-// (unit, from the bottom), whose rows are the factors' columns, then back through the row
-// permutation into the unknowns, adding as the blocks overlap. One thread block per block, the
+// M^-T v for the active systems' vectors (k of them, sorted unknowns), the transpose of
+// pf_block_solve: each block's core rows of v through U^-T (from the top) and L^-T (unit, from the
+// bottom), whose rows are the factors' columns, then back through the row permutation into its
+// rows of slots (vector c's at c rows), which pf_block_gather_t adds where the blocks overlap, in
+// the blocks' order. One thread block per block, the
 // unknowns in shared memory (k s floats, dynamic). Warp 0 solves the diagonal 32 x 32 triangles as
 // pf_block_solve does; the updates beyond them take a row per thread, whose 32 entries in the
 // triangle's columns are contiguous in memory.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_block_solve_t(BlockArgs b, const unsigned* __restrict__ core_size,
-                     const unsigned* __restrict__ unknown, ConstVectors v, Vectors z, unsigned k) {
+    pf_block_solve_t(BlockArgs b, const unsigned* __restrict__ core_size, ConstVectors v,
+                     float* __restrict__ slots, unsigned rows, unsigned k) {
     extern __shared__ float x[];
     const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
     const unsigned tid = threadIdx.x, lane = tid % 32;
@@ -682,7 +761,24 @@ extern "C" __global__ void __launch_bounds__(kGroup)
         }
     }
     for (unsigned q = tid; q < k * s; q += kGroup) {
-        const unsigned p = P[perm[q % s]];
-        atomicAdd(&z.p[q / s][unknown != nullptr ? unknown[p] : p], static_cast<double>(x[q]));
+        slots[static_cast<size_t>(q / s) * rows + first + perm[q % s]] = x[q];
     }
+}
+
+// z = M^-T v from pf_block_solve_t's slots: unknown u's entries [offset[u], offset[u + 1]) of row
+// (the blocks' rows that hold it, in the blocks' order), for each of k vectors (grid y).
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_block_gather_t(const float* __restrict__ slots, unsigned rows,
+                      const unsigned* __restrict__ offset, const unsigned* __restrict__ row,
+                      Vectors z, unsigned m) {
+    const unsigned u = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
+    if (u >= m) {
+        return;
+    }
+    const float* x = slots + static_cast<size_t>(c) * rows;
+    double sum = 0.0;
+    for (unsigned e = offset[u]; e < offset[u + 1]; ++e) {
+        sum += x[row[e]];
+    }
+    z.p[c][u] = sum;
 }

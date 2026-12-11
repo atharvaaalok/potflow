@@ -1399,6 +1399,13 @@ TEST_CASE("gradients on CUDA match the CPU backend's") {
         gpu_gradients(Backend::Cuda);
     }
 }
+
+TEST_CASE("CUDA repeats solves, flow fields and gradients bit for bit") {
+    const TriMesh probe = shapes::naca_wing("2412", 1, 4, 16, 12);
+    if (cuda_backend(detail::build_geometry(probe, true, {}), {})) {
+        gpu_repeats(Backend::Cuda);
+    }
+}
 #endif
 
 TEST_CASE("Solver::moved: a design step solves and differentiates as a new solver would, bit for "

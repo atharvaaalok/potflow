@@ -7,20 +7,21 @@ memory changes the preconditioner, they agree within the solves' tolerance.
 
 ## Bit for bit
 
-On the CPU, reference and Metal backends, a solve, `velocity_at` and a gradient repeat exactly:
+On every backend (CPU, reference, Metal and CUDA), a solve, `velocity_at` and a gradient repeat
+exactly:
 
 - **from run to run** and on **any number of threads.** Sums are in a fixed order: GMRES's dot
-  products in fixed chunks, the CPU's kernels per target, the GPU's in each SIMD-group's order,
-  and the transposes and shape passes gather over inverted lists into fixed slots, without
-  atomics.
+  products in fixed chunks, the CPU's kernels per target, the GPUs' in each SIMD-group's or
+  warp's order (CUDA's parts of a split sum stored apart and added in order), and the transposes
+  and shape passes gather over inverted lists into fixed slots, without atomics.
 - **whatever the solver did before.** Each solve, and each adjoint solve, starts from zero and
   decides afresh whether to precondition. A design step (`Solver.moved`) solves and
   differentiates as a new solver for the moved mesh would. A design's gradient therefore does not
   depend on the designs before it, and an optimizer sees no hysteresis.
 
-On NVIDIA GPUs the operators still add their splits' partial sums atomically, and how many
-splits they take depends on the GPU's size, so CUDA's results can differ between runs and GPUs by
-rounding, within the solve's tolerance.
+On NVIDIA GPUs how many parts a sum is split into depends on the problem, not on the GPU's size,
+so GPUs of different sizes add in the same order; they differ only where their compiled kernels
+round differently (below).
 
 ## To rounding: the same discrete problem everywhere
 
@@ -55,7 +56,9 @@ wing, and less closely on finer meshes (as between backends, below).
 
 CI checks repeats, thread counts, solver history, instruction sets and the mesh's order on Linux
 x86, Linux ARM and macOS (`tests/test_reproducibility.cpp`), and compares lift, induced drag,
-moment and a gradient's norm with values stored from macOS.
+moment and a gradient's norm with values stored from macOS. Where a GPU is present,
+`tests/test_gradient.cpp` checks that Metal's or CUDA's solves, flow fields and gradients repeat
+bit for bit.
 
 GPUs compile their kernels for the device present: Metal at run time, CUDA through its driver
 unless `POTFLOW_CUDA_ARCHS` names architectures. Another GPU model or driver may therefore round

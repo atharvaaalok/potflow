@@ -446,8 +446,8 @@ __device__ __forceinline__ void strip_tree_sums(const Target& t,
     }
 }
 
-// Split p's (grid y) share of A mu for K vectors s (K x n, float), into its slots of y (store_split),
-// which pf_finish adds.
+// Split p's (grid y) share of A mu for K vectors s (K x n, float), into its slots of y
+// (store_split), which pf_finish adds.
 template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
 apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,

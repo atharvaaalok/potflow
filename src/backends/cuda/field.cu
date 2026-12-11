@@ -2,87 +2,36 @@
 // for the velocity at thin sheets' centroids (AdjointSeeds::g) and at field points. Included at
 // the end of kernels.cu, after shape.cu.
 //
-// Both walk the tree as pf_velocity_tree does, a warp per group of 32 sorted points, with its
-// decisions, and take each term where it evaluates one: its transpose (pf_field_t) or its shape
-// derivatives (pf_field_shape). The velocity w . grad (mu Omega - sigma S) at a point with weight
-// w is an operators' Neumann row's term with q = w and lambda = -1 (theirs being sigma S -
-// mu Omega), so shape.cu's pair functions serve. The walk adds into the clusters' adjoint
-// expansions and the panels' and strips' sums atomically, the warp's lanes summed first.
+// The velocity w . grad (mu Omega - sigma S) at a point with weight w is an operators' Neumann
+// row's term with q = w and lambda = -1 (theirs being sigma S - mu Omega), so the transposes'
+// and shape.cu's gathers serve, the points their targets. The flow field has no interaction lists
+// of its own: its walk (field_walk, a warp per group of 32 sorted points, with pf_velocity_tree's
+// decisions) writes each group's, which the host turns around and cuts into chunks, as the
+// operators'. The gathers then take each item's terms in a fixed order, without atomics, so that
+// the sums are the same on every run. A point's own terms (d/dx: pf_field_targets) the walk
+// takes, a thread per point.
 
-// What the field's kernels add into, as cuda_backend.cpp passes it.
+// What the walk writes, as cuda_backend.cpp passes it.
 struct FieldAdjoint {
     const float4* w;  // per sorted point: its weight (zero for padding)
-    const int* self;  // pf_field_shape: per sorted point, the sorted panel whose centroid it is
+    const int* self;  // pf_field_targets: per sorted point, the sorted panel whose centroid it is
                       // (its own terms the host's), or -1
-    double* L;        // per cluster: lam times the weights' terms of its expansion
-    double* SL;       // per strip cluster, likewise
-    double* zm;       // pf_field_t: per panel, w . grad Omega_j summed over the points
-    double* zs;       //   and w . grad S_j
-    double* zw;       //   per strip, w . its velocity per unit strength
-    double* gv;       // pf_field_shape: per panel, d/dv_k (9)
-    double* gs;       //   per strip, d/da and d/db (6)
-    double* gt;       //   at self's targets (rows of npad, as shape_targets'): d/dx, and the
-                      //   strips' terms' moments in rows 6 to 8
-    double* gx;       //   per sorted point without self: d/dx, then the strips' moments (6)
+    unsigned* counts;  // per group, its lists' lengths (4 g + kind): clusters, panel ranges
+                       // (begin and end), strip clusters, strip ranges (likewise)
+    const unsigned* offsets;  // where they start in lists (the lists modes)
+    unsigned* lists;
+    double* gt;  // pf_field_targets: at self's targets (rows of npad, as shape_targets'): d/dx,
+                 // and the strips' terms' moments in rows 6 to 8
+    double* gx;  //   per sorted point without self: d/dx, then the strips' moments (6)
     unsigned npad;
-    float lam;  // 1 (pf_field_t) or -1 (pf_field_shape)
-    double* T;  // pf_field_shape: per cluster, the terms of order p + 1 of its expansion (kTop)
-    double* ST; //   per strip cluster, likewise
 };
 
 namespace {
 
-constexpr unsigned kTail = pf::kExpansionTerms - 32;
+// The walk's modes: count the lists, write them, or write them and the points' own terms.
+constexpr unsigned kFieldCount = 0, kFieldLists = 1, kFieldTargets = 2;
 
-// The warp's sums of acc (term l of 32) and tail (the terms past), added into out.
-__device__ __forceinline__ void add_expansion(double* out, float (&acc)[32],
-                                              const float (&tail)[kTail], unsigned lane) {
-    const float s = reduce_scatter(acc, lane);
-    if (s != 0.0f) {
-        atomicAdd(&out[lane], static_cast<double>(s));
-    }
-#pragma unroll
-    for (unsigned k = 0; k < kTail; ++k) {
-        const float v = warp_sum(tail[k]);
-        if (lane == k && v != 0.0f) {
-            atomicAdd(&out[32 + k], static_cast<double>(v));
-        }
-    }
-}
-
-// The same to order p + 1 (pf_field_shape's): ak's terms times lw, those to order p into out and
-// those of order p + 1 into top.
-__device__ __forceinline__ void add_expansion_ext(double* out, double* top,
-                                                  const pf::TaylorExt<float>& ak, float lw,
-                                                  unsigned lane) {
-    float acc[32];
-#pragma unroll
-    for (unsigned k = 0; k < 32; ++k) {
-        acc[k] = lw * ak.a[k];
-    }
-    const float s = reduce_scatter(acc, lane);
-    if (s != 0.0f) {
-        atomicAdd(&out[lane], static_cast<double>(s));
-    }
-#pragma unroll
-    for (unsigned k = 32; k < pf::kExpansionExt; ++k) {  // by warp sums, as far_t's
-        const float v = warp_sum(lw * ak.a[k]);
-        if (lane == k - 32 && v != 0.0f) {
-            atomicAdd(k < pf::kExpansionTerms ? &out[k] : &top[k - pf::kExpansionTerms],
-                      static_cast<double>(v));
-        }
-    }
-}
-
-// The warp's sum of v, added into *out.
-__device__ __forceinline__ void add_sum(double* out, float v, unsigned lane) {
-    const float s = warp_sum(v);
-    if (lane == 0 && s != 0.0f) {
-        atomicAdd(out, static_cast<double>(s));
-    }
-}
-
-template <bool Shape>
+template <unsigned Mode>
 __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panels,
                                            const float* __restrict__ mu,
                                            const float* __restrict__ sigma,
@@ -124,6 +73,7 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
             p = make_float4(cx, cy, cz, r);
         }
     }
+    constexpr bool Shape = Mode == kFieldTargets;
     const int self = Shape && fx.self != nullptr ? fx.self[i] : -1;
     Sums9 s;
 #pragma unroll
@@ -132,7 +82,14 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
     }
     s.st = s.sq = s.sm = make_v3(0.0f, 0.0f, 0.0f);
     s.count = 0;
-    const float lw = live ? fx.lam : 0.0f;  // this lane's weight in the expansions
+    // Entry v of the group's list of kind k, its n[k]-th.
+    unsigned n[4] = {0, 0, 0, 0};
+    const auto put = [&](unsigned k, unsigned v) {
+        if (Mode != kFieldCount && lane == 0) {
+            fx.lists[fx.offsets[4 * group + k] + n[k]] = v;
+        }
+        ++n[k];
+    };
     int stack[64];
     int top = 0;
     stack[top++] = 0;
@@ -146,27 +103,7 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
         const bool far_part =
             cr.w <= fa.theta * (sqrtf(fmaf(px, px, fmaf(py, py, pz * pz))) - p.w);
         if (far_all || __all_sync(0xffffffffu, far_part)) {
-            const float rx = tg.x - cr.x, ry = tg.y - cr.y, rz = tg.z - cr.z;
-            const V3<float> r = make_v3(rx, ry, rz);
-            const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
-            if constexpr (Shape) {
-                add_expansion_ext(fx.L + static_cast<size_t>(a) * pf::kExpansionTerms,
-                                  fx.T + static_cast<size_t>(a) * kTop,
-                                  pf::taylor_derivative_ext(r, inv_r, tg.q), lw, lane);
-            } else {
-                const pf::Taylor<float> ak = pf::taylor_derivative(r, inv_r, tg.q);
-                float acc[32], tail[kTail];
-#pragma unroll
-                for (unsigned k = 0; k < 32; ++k) {
-                    acc[k] = lw * ak.a[k];
-                }
-#pragma unroll
-                for (unsigned k = 0; k < kTail; ++k) {
-                    tail[k] = lw * ak.a[32 + k];
-                }
-                add_expansion(fx.L + static_cast<size_t>(a) * pf::kExpansionTerms, acc, tail,
-                              lane);
-            }
+            put(0, static_cast<unsigned>(a));
             if constexpr (Shape) {
                 if (live) {
                     target_cluster<true>(
@@ -177,49 +114,19 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
             }
         } else if (__ldg(&fa.left[a]) < 0) {
             const uint2 rg = __ldg(&fa.range[a]);
-            for (unsigned j = rg.x; j < rg.y; ++j) {
-                const PanelRecord& pj = panels[j];
-                if constexpr (Shape) {
+            put(1, rg.x);
+            put(1, rg.y);
+            if constexpr (Shape) {
+                for (unsigned j = rg.x; j < rg.y; ++j) {
+                    const PanelRecord& pj = panels[j];
                     const float mj = __ldg(&mu[j]), sj = __ldg(&sigma[j]);
-                    if (mj == 0.0f && sj == 0.0f) {
-                        continue;
-                    }
-                    const float4 c4 = make_float4(pj.c[0], pj.c[1], pj.c[2], pj.far2);
-                    const float4 a4 =
-                        make_float4(pj.area[0], pj.area[1], pj.area[2], __ldg(&fa.area[j]));
-                    VertexSums v;
-                    v.clear();
-                    if (live && static_cast<int>(j) != self) {
+                    if (live && static_cast<int>(j) != self && (mj != 0.0f || sj != 0.0f)) {
+                        const float4 c4 = make_float4(pj.c[0], pj.c[1], pj.c[2], pj.far2);
+                        const float4 a4 =
+                            make_float4(pj.area[0], pj.area[1], pj.area[2], __ldg(&fa.area[j]));
                         panel_terms<true>(s, tg, j, panels, c4, a4, mj, sj, -1.0f);
                         s.counted();
-                        source_pair<true>(v, tg, panels, j, c4, a4, mj, sj, -1.0f);
                     }
-                    const pf::VertexGrad<float> g = v.total(pj);
-                    const float gk[9] = {g.v0.x, g.v0.y, g.v0.z, g.v1.x, g.v1.y,
-                                         g.v1.z, g.v2.x, g.v2.y, g.v2.z};
-#pragma unroll
-                    for (unsigned k = 0; k < 9; ++k) {
-                        add_sum(&fx.gv[static_cast<size_t>(j) * 9 + k], gk[k], lane);
-                    }
-                } else {
-                    // As pf_velocity_tree: the point forms, or the exact kernels in the near field.
-                    const V3<float> c = v3(pj.c), r = t - c;
-                    float kd = 0.0f, ks = 0.0f;
-                    if (live) {
-                        kd = pf::dot(tg.q, pf::solid_angle_grad_far(t, c, v3(pj.area)));
-                        ks = pf::dot(tg.q, pf::source_grad_far(t, c, __ldg(&fa.area[j])));
-                    }
-                    const bool is_near = live && pf::dot(r, r) <= pj.far2;
-                    if (__any_sync(0xffffffffu, is_near)) {
-                        if (is_near) {
-                            kd = near_doublet_qv(panels, j, tg.x, tg.y, tg.z, tg.xl, tg.yl, tg.zl,
-                                                 tg.q.x, tg.q.y, tg.q.z);
-                            ks = near_source_qv(panels, j, ~0u, tg.x, tg.y, tg.z, tg.xl, tg.yl,
-                                                tg.zl, tg.q.x, tg.q.y, tg.q.z);
-                        }
-                    }
-                    add_sum(&fx.zm[j], kd, lane);
-                    add_sum(&fx.zs[j], ks, lane);
                 }
             }
         } else {
@@ -247,29 +154,7 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
         const bool far_part =
             cr.w <= fa.strip_theta * (ray(p.x - cr.x, p.y - cr.y, p.z - cr.z) - p.w);
         if (far_all || __all_sync(0xffffffffu, far_part)) {
-            const float rx = tg.x - cr.x, ry = tg.y - cr.y, rz = tg.z - cr.z;
-            const V3<float> r = to_frame(f, rx, ry, rz), q = to_frame(f, tg.q.x, tg.q.y, tg.q.z);
-            const float inv_r = rsqrtf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)));
-            if constexpr (Shape) {
-                pf::TaylorExt<float> ak = pf::strip_taylor_derivative_ext(r, inv_r, q);
-                ak.a[0] = 0.0f;  // no monopole moment
-                add_expansion_ext(fx.SL + static_cast<size_t>(a) * pf::kExpansionTerms,
-                                  fx.ST + static_cast<size_t>(a) * kTop, ak, lw, lane);
-            } else {
-                pf::Taylor<float> ak = pf::strip_taylor_derivative(r, inv_r, q);
-                ak.a[0] = 0.0f;  // no monopole moment
-                float acc[32], tail[kTail];
-#pragma unroll
-                for (unsigned k = 0; k < 32; ++k) {
-                    acc[k] = lw * ak.a[k];
-                }
-#pragma unroll
-                for (unsigned k = 0; k < kTail; ++k) {
-                    tail[k] = lw * ak.a[32 + k];
-                }
-                add_expansion(fx.SL + static_cast<size_t>(a) * pf::kExpansionTerms, acc, tail,
-                              lane);
-            }
+            put(2, static_cast<unsigned>(a));
             if constexpr (Shape) {
                 if (live) {
                     target_strip_cluster<true>(
@@ -280,32 +165,15 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
             }
         } else if (__ldg(&fa.strip_child[a]).x < 0) {
             const uint2 rg = __ldg(&fa.strip_range[a]);
-            for (unsigned w = rg.x; w < rg.y; ++w) {
-                const StripRecord& rec = strips[w];
-                if constexpr (Shape) {
+            put(3, rg.x);
+            put(3, rg.y);
+            if constexpr (Shape) {
+                for (unsigned w = rg.x; w < rg.y; ++w) {
                     const float sv = __ldg(&sw[w]);
-                    if (sv == 0.0f) {
-                        continue;
-                    }
-                    V3<float> ga = make_v3(0.0f, 0.0f, 0.0f), gb = ga;
-                    if (live) {
-                        target_strip<true>(s, tg, rec, e, sv);
+                    if (live && sv != 0.0f) {
+                        target_strip<true>(s, tg, strips[w], e, sv);
                         s.counted();
-                        strip_pair<true>(ga, gb, tg, rec, e, sv);
                     }
-                    const float gk[6] = {ga.x, ga.y, ga.z, gb.x, gb.y, gb.z};
-#pragma unroll
-                    for (unsigned k = 0; k < 6; ++k) {
-                        add_sum(&fx.gs[static_cast<size_t>(w) * 6 + k], gk[k], lane);
-                    }
-                } else {
-                    const V3<float> da = make_v3((rec.a[0] - tg.x) + (rec.a_lo[0] - tg.xl),
-                                                 (rec.a[1] - tg.y) + (rec.a_lo[1] - tg.yl),
-                                                 (rec.a[2] - tg.z) + (rec.a_lo[2] - tg.zl));
-                    const float k =
-                        live ? pf::dot(tg.q, pf::solid_angle_strip_grad_r(da, v3(rec.l), e))
-                             : 0.0f;
-                    add_sum(&fx.zw[w], k, lane);
                 }
             }
         } else {
@@ -314,15 +182,21 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
             stack[top++] = ch.x;
         }
     }
+    if (lane == 0) {  // every mode, for the host to check that the lists' walk took the same
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            fx.counts[4 * group + k] = n[k];
+        }
+    }
     if constexpr (Shape) {
         s.flush();
         if (self >= 0) {
-            if (live) {
+            if (live) {  // each panel the centroid of one point at most
+                const auto o = static_cast<unsigned>(self);
 #pragma unroll
                 for (unsigned c = 0; c < 3; ++c) {
-                    atomicAdd(&fx.gt[c * fx.npad + static_cast<unsigned>(self)], s.acc[c]);
-                    atomicAdd(&fx.gt[(6 + c) * fx.npad + static_cast<unsigned>(self)],
-                              s.acc[6 + c]);
+                    fx.gt[c * fx.npad + o] += s.acc[c];
+                    fx.gt[(6 + c) * fx.npad + o] += s.acc[6 + c];
                 }
             }
         } else if (fx.gx != nullptr) {  // not the sheets' padding
@@ -337,15 +211,69 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
 
 }  // namespace
 
+#define PF_FIELD_WALK(NAME, MODE)                                                                 \
+    extern "C" __global__ void __launch_bounds__(kGroup)                                          \
+        NAME(const PanelRecord* panels, const float* mu, const float* sigma, const float* sw,     \
+             const StripRecord* strips, Params prm, FieldArgs fa, FieldAdjoint fx) {              \
+        field_walk<MODE>(panels, mu, sigma, sw, strips, prm, fa, fx);                             \
+    }
+PF_FIELD_WALK(pf_field_count, kFieldCount)
+PF_FIELD_WALK(pf_field_lists, kFieldLists)
+PF_FIELD_WALK(pf_field_targets, kFieldTargets)
+
+// The sorted points' rounding errors (their last three arrays, stride S) as the gathers' targets'
+// (Params::tlo).
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_field_t(const PanelRecord* panels, const StripRecord* strips, Params prm, FieldArgs fa,
-               FieldAdjoint fx) {
-    field_walk<false>(panels, nullptr, nullptr, nullptr, strips, prm, fa, fx);
+    pf_field_lows(const float* __restrict__ points, unsigned S, float4* __restrict__ lo) {
+    const unsigned i = blockIdx.x * kGroup + threadIdx.x;
+    if (i < S) {
+        lo[i] = make_float4(points[3 * S + i], points[4 * S + i], points[5 * S + i], 0.0f);
+    }
 }
 
-extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_field_shape(const PanelRecord* panels, const float* mu, const float* sigma,
-                   const float* sw, const StripRecord* strips, Params prm, FieldArgs fa,
-                   FieldAdjoint fx) {
-    field_walk<true>(panels, mu, sigma, sw, strips, prm, fa, fx);
+// The flow field's panels' terms transposed: per panel j of leaf c.item, the sums over the
+// chunk's points (lambda nonzero: live) of w . grad Omega_j and w . grad S_j, as
+// pf_velocity_tree evaluates them (the exact kernels in the near field, else the point forms),
+// two a panel into the chunk's slots.
+extern "C" __global__ void __launch_bounds__(kGroup) pf_field_near_t(AdjointArgs a, Params prm) {
+    Chunk c;
+    unsigned w;
+    if (!warp_chunk(a, c, w)) {
+        return;
+    }
+    const unsigned lane = threadIdx.x % 32;
+    const uint2 r = a.range[c.item];
+    float* slot = a.slots + static_cast<size_t>(w) * 2 * kLeafSlots;
+    for (unsigned j = r.x; j < r.y; ++j) {
+        const PanelRecord& pj = a.panels[j];
+        const V3<float> cj = v3(pj.c);
+        float sd = 0.0f, ss = 0.0f;
+        for (unsigned e = c.begin; e < c.end; ++e) {
+            const unsigned i = a.list[e] * kTreeGroup + lane;
+            const bool live = a.lambda[i] != 0.0f;
+            const Target tg = target<true>(a.tx, a.ty, a.tz, prm, a.qn, i);
+            const V3<float> t = make_v3(tg.x, tg.y, tg.z), rt = t - cj;
+            float kd = 0.0f, ks = 0.0f;
+            if (live) {
+                kd = pf::dot(tg.q, pf::solid_angle_grad_far(t, cj, v3(pj.area)));
+                ks = pf::dot(tg.q, pf::source_grad_far(t, cj, __ldg(&a.area[j])));
+            }
+            const bool is_near = live && pf::dot(rt, rt) <= pj.far2;
+            if (__any_sync(0xffffffffu, is_near)) {
+                if (is_near) {
+                    kd = near_doublet_qv(a.panels, j, tg.x, tg.y, tg.z, tg.xl, tg.yl, tg.zl,
+                                         tg.q.x, tg.q.y, tg.q.z);
+                    ks = near_source_qv(a.panels, j, ~0u, tg.x, tg.y, tg.z, tg.xl, tg.yl, tg.zl,
+                                        tg.q.x, tg.q.y, tg.q.z);
+                }
+            }
+            sd += kd;
+            ss += ks;
+        }
+        const float vd = warp_sum(sd), vs = warp_sum(ss);
+        if (lane == 0) {
+            slot[2 * (j - r.x)] = vd;
+            slot[2 * (j - r.x) + 1] = vs;
+        }
+    }
 }

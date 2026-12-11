@@ -267,16 +267,17 @@ dense flow fields, a CPU backend takes the flow field's terms.) On the M4 Max's 
 | Plate | 9,216 | 25 | 19 | 35 | 1.37 |
 | Plate | 36,864 | 83 | 66 | 105 | 1.26 |
 
-On NVIDIA GPUs (CUDA) all of it runs on the GPU as well, the flow field's terms by the same walk, a
-warp per 32 points. On an L40S:
+On NVIDIA GPUs (CUDA) all of it runs on the GPU in the same way, the flow field's walk a warp per
+32 points, and every sum is in a fixed order there too, so a gradient repeats bit for bit. On an
+L40S:
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve |
 |---|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 6 | 1 | 3 | 0.57 |
-| Sphere | 20,480 | 19 | 4 | 18 | 0.99 |
-| Wing | 12,476 | 22 | 10 | 18 | 0.84 |
-| Wing | 37,244 | 51 | 14 | 44 | 0.87 |
-| Plate | 9,216 | 22 | 12 | 21 | 0.98 |
-| Plate | 36,864 | 59 | 25 | 52 | 0.89 |
+| Sphere | 5,120 | 6 | 1 | 4 | 0.70 |
+| Sphere | 20,480 | 16 | 2 | 12 | 0.75 |
+| Wing | 12,476 | 20 | 7 | 17 | 0.84 |
+| Wing | 37,244 | 51 | 13 | 44 | 0.86 |
+| Plate | 9,216 | 19 | 8 | 19 | 1.00 |
+| Plate | 36,864 | 59 | 25 | 57 | 0.96 |
 
 A first solve there is mostly setup, which a gradient reuses.

@@ -7,9 +7,11 @@
 // kernels for targets, kernels/shape.hpp for vertices); Neumann rows, whose terms are derivatives
 // of those along q, take them on dual numbers with q their one tangent (the strips' few pairs,
 // dual numbers through the kernels). The targets' side gathers each target's sources as the
-// operators do, a thread per target; the sources' side gathers the groups listing each leaf or
-// strip as the transposes do (adjoint.cu), a warp per chunk. Both add into double outputs
-// atomically. A target's own panel is left out (its terms are the host's).
+// operators do, a thread per target, its splits' sums into their slots (pf_finish adds them);
+// the sources' side gathers the groups listing each leaf or strip as the transposes do
+// (adjoint.cu), a warp per chunk, into the chunks' slots (pf_chunk_sums adds them). Every sum is
+// in a fixed order, so that gradients repeat bit for bit. A target's own panel is left out (its
+// terms are the host's).
 #include "kernels/dual.hpp"
 #include "kernels/shape.hpp"
 
@@ -374,12 +376,7 @@ __device__ __forceinline__ void shape_targets(const PanelRecord* __restrict__ pa
         }
     }
     s.flush();
-#pragma unroll
-    for (unsigned c = 0; c < 9; ++c) {
-        if (s.acc[c] != 0.0) {
-            atomicAdd(&out[c * prm.npad + i], s.acc[c]);
-        }
-    }
+    store_split<9>(out, s.acc, prm, i);
 }
 
 // ---- The sources' side: d/dv_k of each panel of leaf c.item (9 components) and d/da, d/db of
@@ -476,14 +473,19 @@ __device__ __forceinline__ void source_pair(VertexSums& v, const Target& t,
 template <bool Sheets>
 __device__ __forceinline__ void shape_sources(const AdjointArgs& a, const Params& prm) {
     Chunk c;
-    if (!warp_chunk(a, c)) {
+    unsigned w;
+    if (!warp_chunk(a, c, w)) {
         return;
     }
     const unsigned lane = threadIdx.x % 32;
     const uint2 r = a.range[c.item];
     for (unsigned j = r.x; j < r.y; ++j) {
+        float* slot = a.slots + (static_cast<size_t>(w) * kLeafSlots + (j - r.x)) * 9;
         const float mj = a.mu[j], sj = a.sigma[j];
         if (mj == 0.0f && sj == 0.0f) {
+            if (lane < 9) {
+                slot[lane] = 0.0f;
+            }
             continue;
         }
         const PanelRecord& p = a.panels[j];
@@ -497,7 +499,8 @@ __device__ __forceinline__ void shape_sources(const AdjointArgs& a, const Params
         for (unsigned e = c.begin; e < c.end; ++e) {
             const unsigned i = a.list[e] * kTreeGroup + lane;
             const float lam = a.lambda[i];
-            if (lam != 0.0f && i != j) {
+            const bool own = a.self != nullptr ? a.self[i] == static_cast<int>(j) : i == j;
+            if (lam != 0.0f && !own) {
                 const Target t = target<Sheets>(a.tx, a.ty, a.tz, prm, a.qn, i);
                 source_pair<Sheets>(v, t, a.panels, j, pj, area, mj, sj, lam);
             }
@@ -508,15 +511,15 @@ __device__ __forceinline__ void shape_sources(const AdjointArgs& a, const Params
 #pragma unroll
         for (unsigned k = 0; k < 9; ++k) {
             const float s = warp_sum(gs[k]);
-            if (lane == 0 && s != 0.0f) {
-                atomicAdd(&a.out[static_cast<size_t>(j) * 9 + k], static_cast<double>(s));
+            if (lane == 0) {
+                slot[k] = s;
             }
         }
     }
 }
 
 // The dense operators' sources' side: panel j's (a thread's) d/dv_k from split p of P (grid y) of
-// the targets [prm.first, prm.m), as dense_t gathers them.
+// the targets [prm.first, prm.m), as dense_t gathers them, into its slots (pf_split_sums).
 template <bool Sheets>
 __device__ __forceinline__ void dense_shape_sources(const AdjointArgs& a, const Params& prm) {
     const unsigned jt = blockIdx.x * kGroup + threadIdx.x, j = min(jt, prm.n - 1);
@@ -548,12 +551,10 @@ __device__ __forceinline__ void dense_shape_sources(const AdjointArgs& a, const 
             }
             v.clear();
         });
-    if (live) {
+    if (jt < prm.n) {
 #pragma unroll
         for (unsigned k = 0; k < 9; ++k) {
-            if (acc[k] != 0.0) {
-                atomicAdd(&a.out[static_cast<size_t>(j) * 9 + k], acc[k]);
-            }
+            a.dslots[(static_cast<size_t>(blockIdx.y) * prm.n + j) * 9 + k] = acc[k];
         }
     }
 }
@@ -585,12 +586,17 @@ __device__ __forceinline__ void strip_pair(V3<float>& ga, V3<float>& gb, const T
 template <bool Sheets>
 __device__ __forceinline__ void shape_strips(const AdjointArgs& a, const Params& prm) {
     Chunk c;
-    if (!warp_chunk(a, c)) {
+    unsigned w;
+    if (!warp_chunk(a, c, w)) {
         return;
     }
     const unsigned lane = threadIdx.x % 32;
+    float* slot = a.slots + static_cast<size_t>(w) * 6;
     const float s = a.sw[c.item];
     if (s == 0.0f) {
+        if (lane < 6) {
+            slot[lane] = 0.0f;
+        }
         return;
     }
     const StripRecord& rec = a.strips[c.item];
@@ -608,8 +614,8 @@ __device__ __forceinline__ void shape_strips(const AdjointArgs& a, const Params&
 #pragma unroll
     for (unsigned k = 0; k < 6; ++k) {
         const float v = warp_sum(g[k]);
-        if (lane == 0 && v != 0.0f) {
-            atomicAdd(&a.out[static_cast<size_t>(c.item) * 6 + k], static_cast<double>(v));
+        if (lane == 0) {
+            slot[k] = v;
         }
     }
 }
@@ -659,8 +665,6 @@ __device__ __forceinline__ void moving_vertices(const PanelRecord& p, unsigned q
     (q % 3 == 0 ? m.x : q % 3 == 1 ? m.y : m.z).d[0] = 1.0f;
 }
 
-constexpr unsigned kLeafSlots = 8;  // panels per leaf at most (kLeafSize)
-
 }  // namespace
 
 // The far field's shape derivatives through the moments (as treecode.cpp's tree_moments_shape):
@@ -706,14 +710,13 @@ extern "C" __global__ void __launch_bounds__(kGroup)
 
 // The clusters' centres' terms (as treecode.cpp's tree_centres_shape): each centre's derivative,
 // its adjoint expansion's terms of order p + 1, T (kTop a cluster), contracted with its moments
-// of order p (A mu's less S sigma's, so negated), goes half to the least and half to the greatest
-// of its panels' vertices along each axis, extreme's (6 a cluster, vertex 3 j + k of sorted panel
-// j). Term (k0, k1, k2) of order o is the o (o + 1) (o + 2) / 6 + x (x + 1) / 2 + x - k1'th, with
-// x = o - k0. A thread per cluster.
+// of order p (A mu's less S sigma's, so negated), into g (3 a cluster), which the host gives
+// half to the least and half to the greatest of its panels' vertices along each axis. Term (k0,
+// k1, k2) of order o is the o (o + 1) (o + 2) / 6 + x (x + 1) / 2 + x - k1'th, with x = o - k0.
+// A thread per cluster.
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_centres_shape(const double* __restrict__ T, const float* __restrict__ moments,
-                     const unsigned* __restrict__ extreme, double* __restrict__ gv,
-                     unsigned nodes) {
+                     double* __restrict__ out, unsigned nodes) {
     const unsigned a = blockIdx.x * kGroup + threadIdx.x;
     if (a >= nodes) {
         return;
@@ -733,11 +736,9 @@ extern "C" __global__ void __launch_bounds__(kGroup)
             g[2] = fma(static_cast<double>(x - k1 + 1) * mk, t[up + 1], g[2]);
         }
     }
-    const unsigned* ex = extreme + 6 * static_cast<size_t>(a);
 #pragma unroll
     for (unsigned c = 0; c < 3; ++c) {
-        atomicAdd(&gv[3 * static_cast<size_t>(ex[2 * c]) + c], 0.5 * g[c]);
-        atomicAdd(&gv[3 * static_cast<size_t>(ex[2 * c + 1]) + c], 0.5 * g[c]);
+        out[3 * static_cast<size_t>(a) + c] = g[c];
     }
 }
 
