@@ -374,10 +374,11 @@ B point_source(const Targets& b, float area, const V& r, B r2) {
 }
 
 // The far(j, k) and near(j) kernels of add_panels for the doublet and source operators at a batch
-// of targets (first target i0). When some lane is in a panel's near field the whole batch takes
-// its exact doublet kernel, accurate at any distance; but lanes outside keep the source's point
-// form, since from a sliver of width w the exact source cancels to a relative error of about
-// eps r / w (on a fine wing's trailing edge, 0.2% of the lift).
+// of targets (first target i0): the exact kernels at the lanes in a panel's near field, the point
+// forms at the others, lane by lane, so that a target's kernels do not depend on the batch it is
+// in (its width differs between instruction sets) and are the GPUs' (a thread per target). Far
+// from a sliver of width w, the exact source would cancel to a relative error of about eps r / w
+// (on a fine wing's trailing edge, 0.2% of the lift).
 template <Rows R>
 auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
     auto far = [&d, &b](std::size_t j, B& k) {
@@ -391,7 +392,12 @@ auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
         return false;
     };
     auto near = [&d, &b, self = lane_index(i0)](std::size_t j) {
-        return near_doublet<R>(b, d.panels[j], d.lo[j], self, j);
+        const PanelRecord& p = d.panels[j];
+        const B exact = near_doublet<R>(b, p, d.lo[j], self, j);
+        const V r = b.t - broadcast(p.c);
+        const B r2 = pf::dot(r, r);
+        const auto in = r2 <= near_limit<R>(b, p.far2);
+        return pf::pf_any(!in) ? pf::pf_select(in, exact, point_doublet<R>(b, p, r, r2)) : exact;
     };
     return std::make_pair(far, near);
 }

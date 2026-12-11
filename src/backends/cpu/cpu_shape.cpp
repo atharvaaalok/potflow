@@ -71,8 +71,8 @@ pf::V3<D1> pick(M m, const pf::V3<D1>& a, const pf::V3<D1>& b) {
 }
 V vertex(const PanelRecord& p, int k) { return broadcast(k == 0 ? p.o0 : k == 1 ? p.o1 : p.o2); }
 
-// What the operators take for panel p at a batch (rows R): the exact doublet for the whole batch
-// if any lane is near, the source's exact kernel at the near lanes; r = t - c.
+// What the operators take for panel p at a batch (rows R): the exact kernels at the near lanes,
+// the point forms at the others (exact: some lane is near); r = t - c.
 struct Choice {
     bool exact;
     M near;
@@ -97,8 +97,10 @@ pf::V3<D1> neumann_gradient(const pf::V3<D1>& dd, const V o[3], const Choice& c,
     const D1 inv = pf::pf_rsqrt(pf::dot(r, r));
     const D1 inv3 = inv * inv * inv;
     const pf::V3<D1> d0 = ov[0] - dd, d1 = ov[1] - dd, d2 = ov[2] - dd;
-    pf::V3<D1> g = c.exact ? pf::solid_angle_grad_d(d0, d1, d2)
-                           : area * inv3 - r * (D1(3.0f) * pf::dot(area, r) * inv3 * inv * inv);
+    pf::V3<D1> g = area * inv3 - r * (D1(3.0f) * pf::dot(area, r) * inv3 * inv * inv);
+    if (c.exact) {
+        g = pick(c.near, pf::solid_angle_grad_d(d0, d1, d2), g);
+    }
     g = g * D1(-mu);
     if (sigma != 0) {
         const D1 inv_a = pf::pf_rsqrt(pf::dot(area, area));
@@ -239,13 +241,11 @@ void target_panel(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, I
         const V area = broadcast(p.area);
         const B inv = pf::pf_rsqrt(pf::dot(c.r, c.r));
         const B inv3 = inv * inv * inv;
-        V g;
+        V g = area * inv3 - c.r * (B(3.0f) * pf::dot(area, c.r) * inv3 * inv * inv);
         Corners k{};
         if (c.exact) {
             k = corners(p, offset(b.t, b.tl, p));
-            g = pf::solid_angle_grad_d(k.d0, k.d1, k.d2);
-        } else {
-            g = area * inv3 - c.r * (B(3.0f) * pf::dot(area, c.r) * inv3 * inv * inv);
+            g = select(c.near, pf::solid_angle_grad_d(k.d0, k.d1, k.d2), g);
         }
         g = g * B(-mu);
         if (sigma != 0) {
@@ -422,9 +422,13 @@ void source_panel(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, I
             dk = corners(p, offset(b.t, b.tl, p));
         }
         if (mu != 0) {
-            const pf::VertexGrad<B> v =
-                c.exact ? pf::solid_angle_vertex_grad(dk.d0, dk.d1, dk.d2)
-                        : pf::point_doublet_vertex_grad(c.r, broadcast(p.area), o[0], o[1], o[2]);
+            pf::VertexGrad<B> v =
+                pf::point_doublet_vertex_grad(c.r, broadcast(p.area), o[0], o[1], o[2]);
+            if (c.exact) {
+                const pf::VertexGrad<B> x = pf::solid_angle_vertex_grad(dk.d0, dk.d1, dk.d2);
+                v = {select(c.near, x.v0, v.v0), select(c.near, x.v1, v.v1),
+                     select(c.near, x.v2, v.v2)};
+            }
             h[0] = v.v0 * B(-mu), h[1] = v.v1 * B(-mu), h[2] = v.v2 * B(-mu);
         }
         if (sigma != 0) {
@@ -451,9 +455,8 @@ void source_panel(const Data& d, const ShapeSeeds& s, const Targets& b, B lam, I
         }
     }
     if constexpr (R != Rows::Dirichlet) {
-        const M all = B(0.0f) <= B(0.0f);
         const pf::VertexGrad<D1> v =
-            moving_vertex_grad(b, p, d.area[j], c.r, c.exact ? all : !all, c.near, b.q, mu, sigma);
+            moving_vertex_grad(b, p, d.area[j], c.r, c.near, c.near, b.q, mu, sigma);
         const M lanes = other & nonzero(lam) & b.neumann;
         g[0] = g[0] + select(lanes, tangent(v.v0) * lam, zero());
         g[1] = g[1] + select(lanes, tangent(v.v1) * lam, zero());
