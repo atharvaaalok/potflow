@@ -66,6 +66,11 @@ panels. Lift settles to four digits: 0.5459, 0.5503, 0.5538, 0.5555, 0.5561, 0.5
 panels the L40S takes 21 s from mesh to forces and 21 s more for the gradient of lift with
 respect to every vertex, in 18 GB; the c7i 141 s and 297 s, in 23 GB.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="scaling/convergence-aircraft-dark.svg">
+  <img alt="The aircraft's lift against panels, settling at 0.5563" src="scaling/convergence-aircraft-light.svg">
+</picture>
+
 ### NASA Common Research Model: real CAD
 
 ![The CRM at 8.7 million panels, Mach 0.5 and 2°, with its wakes](scaling/crm.webp)
