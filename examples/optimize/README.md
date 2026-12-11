@@ -8,10 +8,10 @@ one solve shares it. Where theory knows the answer, the optimizer finds it.
 | Script | Design | Variables | Objective, through | Panels | Solves | Time |
 |---|---|---:|---|---:|---:|---:|
 | `optimize_scipy.py`, `optimize_torch.py` | wing twist for elliptic loading | 4 | CL, CDi | 3,164 | 9 | 0.7 s |
-| `inverse_design.py` | airfoil from its pressures (JAX) | 16 | Cp of every face | 4,796 | 75 | 19 s |
-| `bending_moment.py` | span and twist at a given root bending moment (PyTorch) | 6 | CDi, lift, a bending moment written in PyTorch | 6,236 | 54 | 12 s |
-| `tower.py` | a tower's plan for calmer streets, over a wind rose | 50 | the wind at 72 points, 8 directions | 6,560 | 115 | 35 s |
-| `aircraft.py` | a whole aircraft's twist and tailplane, trimmed | 6 | CL, CDi, Cm | 81,558 | 32 | 24 s |
+| `inverse_design.py` | airfoil from its pressures (JAX) | 16 | Cp of every face | 4,796 | 75 | 11 s |
+| `bending_moment.py` | span and twist at a given root bending moment (PyTorch) | 6 | CDi, lift, a bending moment written in PyTorch | 6,236 | 54 | 8.5 s |
+| `tower.py` | a tower's plan for calmer streets, over a wind rose | 50 | the wind at 72 points, 8 directions | 6,560 | 94 | 27 s |
+| `aircraft.py` | a whole aircraft's twist and tailplane, trimmed | 6 | CL, CDi, Cm | 81,558 | 32 | 28 s |
 
 Solves are designs, each with its gradients; times are on an Apple M4 Max, the first and third on
 its CPU backend, the others on its GPU (Metal).
@@ -93,7 +93,7 @@ L-BFGS-B minimizes the area-weighted mean square of the faces' Cp differences, w
 python inverse_design.py
 ```
 
-In 53 iterations (75 solves with gradients, 19 s) the mismatch falls from 1.4e-2 to 1.7e-6, an
+In 53 iterations (75 solves with gradients, 11 s) the mismatch falls from 1.4e-2 to 1.7e-6, an
 rms Cp error of 0.0013. The recovered section has a maximum camber of 2.14% of the chord at 42%
 (NACA 2412: 2.00% at 40%); its camber is within 0.0014 of the chord of the 2412's everywhere and
 its thickness within 5e-5. The rest is the lattice's: its best geometric fit to the 2412 (camber
@@ -126,10 +126,10 @@ python bending_moment.py
 
 | Span | Induced drag, of the elliptic wing's | Lifting-line theory | Solves | Time |
 |---:|---:|---:|---:|---:|
-| 1.0 | 1 (the reference) | 1 | 16 | 2.9 s |
-| 1.1 | 0.8827 | 0.8811 | 15 | 3.1 s |
-| 1.2 | 0.8522 | 0.8488 | 15 | 3.5 s |
-| 1.3 | 0.8497 | 0.8438 | 8 | 2.1 s |
+| 1.0 | 1 (the reference) | 1 | 16 | 2.5 s |
+| 1.1 | 0.8827 | 0.8811 | 15 | 2.4 s |
+| 1.2 | 0.8522 | 0.8488 | 15 | 2.3 s |
+| 1.3 | 0.8497 | 0.8438 | 8 | 1.3 s |
 
 Each optimum carries the same lift (to 5e-7) with the same root bending moment as the elliptic
 wing, and its loading has Jones's shape to within 0.02 of the root's at every station, falling
@@ -161,7 +161,7 @@ python tower.py                       # a prevailing rose, then equally likely w
 | Wind rose | Square tower | Optimized | Circle of the same area | Designs | Time |
 |---|---:|---:|---:|---:|---:|
 | Equally likely winds | 1.4173 | 1.3218 (-6.7%) | 1.3201 (-6.9%) | 12 | 3.7 s |
-| Prevailing from W and SW | 1.4162 | 1.3187 (-6.9%) | 1.3201 (-6.8%) | 103 | 31 s |
+| Prevailing from W and SW | 1.4162 | 1.3187 (-6.9%) | 1.3201 (-6.8%) | 82 | 23 s |
 
 With every direction alike, the optimizer rounds the square into a circle: the optimized plan's
 radius is 16.83 to 16.99 m, the circle's 16.93 m. Far from a body in plane potential flow its
@@ -195,11 +195,11 @@ python aircraft.py
 | CL, Cm | 0.5000, 0 | 0.5000, 0 |
 | CDi | 0.009170 | 0.008793 (-4.1%) |
 | Span efficiency (Trefftz plane) | 0.935 | 0.975 |
-| Solves with gradients | 6 (4.6 s) | 26 (19.4 s) |
+| Solves with gradients | 6 (5.0 s) | 26 (22.9 s) |
 
 The optimizer raises the wing's incidence on the fuselage by about 2° (a plateau of added twist
 from 1.6 m out), flies the aircraft 1.6° flatter, and moves the wing's lift outboard, nearer the
 ellipse. Trim follows: flying the fuselage flatter lowers its nose-up moment, and the lift moved
 outboard sits aft on the swept wing, so the tailplane's small upload (1.1% of the lift) becomes a
-small download (0.6%). At 0.75 s a design on the M4 Max's GPU, an aircraft of 81,558 panels is
-designed in 24 s.
+small download (0.6%). At under 0.9 s a design on the M4 Max's GPU, an aircraft of 81,558 panels
+is designed in 28 s.
