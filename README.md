@@ -251,10 +251,10 @@ morphing the mesh), and `potflow sensitivity` (the MCP tool `shape_sensitivity`)
 coefficients' derivatives and writes their surface sensitivities for ParaView.
 [`examples/optimize`](examples/optimize) twists a wing for least induced drag at fixed lift with
 SciPy or PyTorch, in 6-9 solves, and its loading becomes elliptic. A gradient costs 1.3-2.1 times
-a first solve on the M4 Max CPU at 10,000-40,000 panels, and on lifting cases 0.9-1.2 times after
-a design step (`Solver.moved`, whose adjoint solve starts from the last design's); on its GPU
-wings' and plates' cost 1.2-1.4 times (spheres', whose solves take 3 or 4 iterations, 1.8), and
-0.9-1.1 after a step; on an L40S 0.6-1.0 times, and 0.6-1.1 after a step. The method, what it
+a first solve on the M4 Max CPU at 10,000-40,000 panels; on its GPU wings' and plates' cost
+1.2-1.4 times (spheres', whose solves take 3 or 4 iterations, 1.8); on an L40S 0.6-1.0 times. A
+design step (`Solver.moved`) solves and differentiates as a new solver for the moved mesh would,
+bit for bit, so a design's gradient does not depend on the designs before it. The method, what it
 holds fixed, its accuracy and costs are in [`docs/gradients.md`](docs/gradients.md).
 
 ## C++

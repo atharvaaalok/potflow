@@ -103,12 +103,12 @@ grads = potflow.coefficient_gradients(solver, result, 6.0, which=("CL", "CDi"))
 ```
 
 The new solver keeps the first one's repair of the mesh, so that the welds and dropped faces that
-gradients hold fixed stay fixed, and its adjoint solves start from the last design's: on a
-37,244-panel wing a gradient after a small step takes 11 adjoint iterations instead of 20, 1.15
-times a first solve instead of 1.6. Its solves start from zero, so that results stay functions of
-the design: from another design's solution GMRES stops at the same residual with several times
-the error, an error that depends on where it started, which a line search would see as noise.
-`potflow.torch.Flow` and `potflow.jax.Flow` step this way after their first solve.
+gradients hold fixed stay fixed, and otherwise solves and differentiates as a new solver for the
+moved mesh would, bit for bit. Its solves and adjoint solves start from zero: from another design's
+solution GMRES stops at the same residual with a different error, one that depends on where it
+started, so a design's gradient would depend on the designs before it, hysteresis that a line
+search sees as noise. `potflow.torch.Flow` and `potflow.jax.Flow` step this way after their first
+solve.
 
 ### PyTorch and JAX
 
@@ -232,21 +232,19 @@ variables (free-form deformation, twist and camber modes) integrate it.
 ## Cost
 
 Gradients of one objective (a force and a moment) on the M4 Max CPU backend, against the first
-solve (setup included) and a repeated one, and after a design step (`Solver.moved`, the mesh
-stretched by 0.1% along x): NACA 0012 wings of aspect ratio 6 at 4 degrees, spheres and flat
+solve (setup included) and a repeated one: NACA 0012 wings of aspect ratio 6 at 4 degrees, spheres and flat
 plates, default options ([`bench/gradient_times.cpp`](../bench/gradient_times.cpp)):
 
-| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 8 | 7 | 29 | 3.40 | 29 | 3.49 |
-| Sphere | 20,480 | 26 | 21 | 56 | 2.14 | 56 | 2.12 |
-| Wing | 12,476 | 59 | 50 | 98 | 1.65 | 71 | 1.20 |
-| Wing | 37,244 | 302 | 278 | 484 | 1.60 | 329 | 1.09 |
-| Plate | 9,216 | 75 | 72 | 107 | 1.43 | 81 | 1.08 |
-| Plate | 36,864 | 559 | 531 | 725 | 1.30 | 478 | 0.86 |
+| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve |
+|---|---:|---:|---:|---:|---:|
+| Sphere | 5,120 | 8 | 7 | 29 | 3.40 |
+| Sphere | 20,480 | 26 | 21 | 56 | 2.14 |
+| Wing | 12,476 | 59 | 50 | 98 | 1.65 |
+| Wing | 37,244 | 302 | 278 | 484 | 1.60 |
+| Plate | 9,216 | 75 | 72 | 107 | 1.43 |
+| Plate | 36,864 | 559 | 531 | 725 | 1.30 |
 
-The adjoint solve takes about as many iterations as the solve, and after a design step, starting
-from the last one's solution, about half as many (spheres converge in 3 either way, so the shape
+The adjoint solve takes about as many iterations as the solve (spheres converge in 3, so the shape
 pass's fixed cost shows there). Further objectives of the same solve add a shape pass each, not a
 solve. Memory beyond the solver's own: the inverted interaction lists (about the forward's again),
 created on the first gradient, and a few vectors per objective.
@@ -260,25 +258,25 @@ no lists to gather over, those sums are added atomically, so unlike the rest the
 between runs by their rounding. (With `field_theta` 0, dense flow fields, a CPU backend takes the
 flow field's terms.) On the M4 Max's GPU:
 
-| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 6 | 4 | 10 | 1.75 | 10 | 1.72 |
-| Sphere | 20,480 | 9 | 4 | 17 | 1.83 | 17 | 1.83 |
-| Wing | 12,476 | 24 | 15 | 34 | 1.41 | 26 | 1.08 |
-| Wing | 37,244 | 56 | 34 | 66 | 1.17 | 52 | 0.92 |
-| Plate | 9,216 | 25 | 19 | 35 | 1.37 | 27 | 1.06 |
-| Plate | 36,864 | 83 | 66 | 105 | 1.26 | 74 | 0.89 |
+| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve |
+|---|---:|---:|---:|---:|---:|
+| Sphere | 5,120 | 6 | 4 | 10 | 1.75 |
+| Sphere | 20,480 | 9 | 4 | 17 | 1.83 |
+| Wing | 12,476 | 24 | 15 | 34 | 1.41 |
+| Wing | 37,244 | 56 | 34 | 66 | 1.17 |
+| Plate | 9,216 | 25 | 19 | 35 | 1.37 |
+| Plate | 36,864 | 83 | 66 | 105 | 1.26 |
 
 On NVIDIA GPUs (CUDA) all of it runs on the GPU as well, the flow field's terms by the same walk, a
 warp per 32 points. On an L40S:
 
-| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve | After a step, ms | / first solve |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 6 | 1 | 3 | 0.57 | 3 | 0.56 |
-| Sphere | 20,480 | 19 | 4 | 18 | 0.99 | 20 | 1.06 |
-| Wing | 12,476 | 22 | 10 | 18 | 0.84 | 14 | 0.64 |
-| Wing | 37,244 | 51 | 14 | 44 | 0.87 | 35 | 0.69 |
-| Plate | 9,216 | 22 | 12 | 21 | 0.98 | 17 | 0.80 |
-| Plate | 36,864 | 59 | 25 | 52 | 0.89 | 48 | 0.81 |
+| Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve |
+|---|---:|---:|---:|---:|---:|
+| Sphere | 5,120 | 6 | 1 | 3 | 0.57 |
+| Sphere | 20,480 | 19 | 4 | 18 | 0.99 |
+| Wing | 12,476 | 22 | 10 | 18 | 0.84 |
+| Wing | 37,244 | 51 | 14 | 44 | 0.87 |
+| Plate | 9,216 | 22 | 12 | 21 | 0.98 |
+| Plate | 36,864 | 59 | 25 | 52 | 0.89 |
 
 A first solve there is mostly setup, which a gradient reuses.

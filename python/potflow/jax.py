@@ -112,8 +112,7 @@ class Flow:
     # The host's side.
 
     def _solve(self, vertices, velocity, rotation, reference_point, density, mach, points):
-        # A design step from the last solve (Solver.moved): its adjoint solves start from the
-        # last gradient's solutions.
+        # A design step from the last solve (Solver.moved), which keeps the first mesh's repair.
         solver = None
         if self.solver is not None:
             try:

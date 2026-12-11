@@ -367,15 +367,13 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         std::copy(st.mub.begin(), st.mub.end(), rhs.begin() + static_cast<std::ptrdiff_t>(q * n));
     }
 
-    // The adjoint: A^T lambda = mubar, all conditions together.
+    // The adjoint: A^T lambda = mubar, all conditions together. It starts from zero, as solves
+    // do, so that gradients are functions of the design alone: from another design's solution
+    // GMRES stops at the same residual with a different error, which depends on where it started
+    // (hysteresis an optimizer sees as noise).
     std::vector<double> lambda(kk * n, 0.0);
-    const bool warm = inherited.k == kk && inherited.lambda.size() == lambda.size();
-    if (warm) {
-        lambda = inherited.lambda;
-    }
-    std::unique_ptr<detail::Krylov> kr =
-        operators.krylov_transposed(rhs.data(), warm ? lambda.data() : nullptr,
-                                    static_cast<int>(kk), detail::GmresOptions{}.restart, radius);
+    std::unique_ptr<detail::Krylov> kr = operators.krylov_transposed(
+        rhs.data(), nullptr, static_cast<int>(kk), detail::GmresOptions{}.restart, radius);
     std::function<detail::BlockOperator()> make;
     if (!kr && radius > 0) {
         make = [this, &operators] {
@@ -400,8 +398,6 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
     }
     const detail::GmresStats stats = run(*kr, static_cast<int>(kk));
     kr->solution(lambda.data());
-    last.lambda = lambda;
-    last.k = kk;
     std::vector<double> st_lambda(kk * n);
     operators.source_transposed(lambda.data(), st_lambda.data(), static_cast<int>(kk));
 

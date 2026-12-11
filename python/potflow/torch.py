@@ -137,8 +137,7 @@ class Flow:
         self.result = None
 
     def _solver(self, vertices):
-        # A design step from the last solve (Solver.moved): its adjoint solves start from the
-        # last gradient's solutions.
+        # A design step from the last solve (Solver.moved), which keeps the first mesh's repair.
         if self.solver is not None:
             try:
                 return self.solver.moved(vertices)

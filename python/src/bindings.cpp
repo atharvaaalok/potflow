@@ -535,10 +535,10 @@ NB_MODULE(_core, m) {
             "vertices"_a,
             "A solver for this one's mesh with its vertices moved, as a design step moves them: "
             "(n, 3) positions for the vertices of the mesh given to this solver, in its order. It "
-            "keeps this one's repair of the mesh, and its adjoint solves (gradient) start from "
-            "this one's last solutions, which saves iterations for small moves; its solves start "
-            "from zero, so that results are functions of the vertices and conditions alone. This "
-            "solver and its results are left as they were.")
+            "keeps this one's repair of the mesh, and otherwise solves and differentiates as a new "
+            "solver for the moved mesh would, bit for bit: results and gradients are functions of "
+            "the vertices and conditions alone, whatever designs came before. This solver and its "
+            "results are left as they were.")
         .def_prop_ro("mesh", &Solver::mesh, nb::rv_policy::reference_internal,
                      "The mesh as solved (after repair); results are per face of it.")
         .def_prop_ro("stats", &Solver::stats);

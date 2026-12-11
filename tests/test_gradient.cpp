@@ -1335,8 +1335,8 @@ TEST_CASE("gradients on CUDA match the CPU backend's") {
 }
 #endif
 
-TEST_CASE("Solver::moved: a design step solves as a new solver would, its adjoint from fewer "
-          "iterations") {
+TEST_CASE("Solver::moved: a design step solves and differentiates as a new solver would, bit for "
+          "bit, whatever designs came before") {
     // The given vertices twisted about the quarter chord, by `deg` at y = 2.
     const auto twisted = [](std::vector<Vec3d> v, double deg) {
         for (Vec3d& p : v) {
@@ -1351,6 +1351,16 @@ TEST_CASE("Solver::moved: a design step solves as a new solver would, its adjoin
     Cotangents ct;
     ct.force = {0, 0, 1};
     ct.moment = {0, 0.2, 0};
+    const auto same_bits = [](const std::vector<Vec3d>& a, const std::vector<Vec3d>& b) {
+        return a.size() == b.size() &&
+               std::equal(a.begin(), a.end(), b.begin(), [](const Vec3d& p, const Vec3d& q) {
+                   return p.x == q.x && p.y == q.y && p.z == q.z;
+               });
+    };
+    const auto same_force = [](const Result& a, const Result& b) {
+        return a.iterations == b.iterations && a.force.x == b.force.x && a.force.y == b.force.y &&
+               a.force.z == b.force.z && a.cp == b.cp;
+    };
     const auto check = [&](const TriMesh& given, const SolverOptions& opt) {
         Solver s(given, opt);
         const Result r = s.solve(c);
@@ -1360,36 +1370,39 @@ TEST_CASE("Solver::moved: a design step solves as a new solver would, its adjoin
         CHECK_THROWS_AS((void)s.moved({given.vertices.data(), given.vertices.size() - 1}),
                         std::invalid_argument);
 
-        // Not moved: the same solve, and an adjoint solve starting at its solution (whose true
-        // residual, not GMRES's estimate of it, may want one more step).
+        // Not moved: the same solve and gradient.
         Solver same = s.moved(given.vertices);
         const Result r0 = same.solve(c);
-        CHECK(r0.iterations == r.iterations);
-        CHECK(norm(r0.force - r.force) <= 1e-12 * norm(r.force));
+        CHECK(same_force(r0, r));
         const Gradient g0 = same.gradient({&r0, 1}, {&ct, 1}).front();
-        CHECK(g0.iterations <= 1);
-        CHECK(relative(g0.vertices, g.vertices) < 1e-5);
+        CHECK(g0.iterations == g.iterations);
+        CHECK(same_bits(g0.vertices, g.vertices));
         CHECK(same.stats().repair.welded_vertices == s.stats().repair.welded_vertices);
 
-        // Twisted: the solve a new solver for the twisted mesh makes, and the same gradient to
-        // the tolerance from fewer adjoint iterations.
+        // Twisted: what a new solver for the twisted mesh makes.
         TriMesh t = given;
         t.vertices = twisted(given.vertices, 0.5);
         Solver fresh(t, opt);
         Solver step = s.moved(t.vertices);
         const Result rf = fresh.solve(c), rs = step.solve(c);
-        CHECK(rs.iterations == rf.iterations);
-        CHECK(norm(rs.force - rf.force) <= 1e-12 * norm(rf.force));
+        CHECK(same_force(rs, rf));
         const Gradient gf = fresh.gradient({&rf, 1}, {&ct, 1}).front();
         const Gradient gs = step.gradient({&rs, 1}, {&ct, 1}).front();
-        CHECK(gs.iterations < gf.iterations);
+        CHECK(gs.iterations == gf.iterations);
         REQUIRE(gs.vertices.size() == given.vertices.size());
-        CHECK(relative(gs.vertices, gf.vertices) < 1e-4);
-        CHECK(norm(gs.velocity - gf.velocity) < 1e-4 * norm(gf.velocity));
-        // A step from a step starts from its adjoint solutions.
-        Solver next = step.moved(twisted(given.vertices, 0.6));
-        const Result rn = next.solve(c);
-        CHECK(next.gradient({&rn, 1}, {&ct, 1}).front().iterations < gf.iterations);
+        CHECK(same_bits(gs.vertices, gf.vertices));
+        CHECK(gs.velocity.x == gf.velocity.x);
+        CHECK(gs.velocity.z == gf.velocity.z);
+        // Reached from another design, after other gradients: the same again.
+        TriMesh u = given;
+        u.vertices = twisted(given.vertices, -1.5);
+        Solver other(u, opt);
+        const Result ro = other.solve(c);
+        (void)other.gradient({&ro, 1}, {&ct, 1});
+        Solver via = other.moved(t.vertices);
+        const Result rv = via.solve(c);
+        CHECK(same_force(rv, rf));
+        CHECK(same_bits(via.gradient({&rv, 1}, {&ct, 1}).front().vertices, gf.vertices));
     };
     SUBCASE("a wing whose vertices are each given twice, welded by the repair") {
         TriMesh given = shapes::naca_wing("2412", 1, 4, 16, 12);

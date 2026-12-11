@@ -58,7 +58,6 @@ Solver Solver::moved(std::span<const Vec3d> vertices) const {
     q.repair = p.repair;
     q.given = p.given;
     q.given_vertices = p.given_vertices;
-    q.inherited = p.last.k > 0 ? p.last : p.inherited;
     return s;
 }
 
