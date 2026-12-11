@@ -144,13 +144,13 @@ blocks of nearby panels; iterations differ where the treecode's approximations d
 
 | Case | Panels | Iterations, M4 Max CPU / c7i CPU / M4 Max GPU / L40S | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 3 / 3 / 4 / 3 | 9 / 8 | 4 / 2 | 10 / 4 | 5 / 1 |
-| Sphere | 20,480 | 3 / 3 / 3 / 3 | 27 / 22 | 9 / 3 | 24 / 14 | 16 / 4 |
-| Sphere | 81,920 | 3 / 3 / 3 / 3 | 113 / 97 | 34 / 10 | 114 / 74 | 70 / 8 |
-| Wing | 12,476 | 12 / 14 / 12 / 14 | 54 / 46 | 20 / 13 | 54 / 42 | 23 / 10 |
-| Wing | 37,244 | 17 / 16 / 17 / 16 | 292 / 260 | 57 / 38 | 170 / 135 | 53 / 14 |
-| Wing | 128,636 | 20 / 20 / 20 / 20 | 1,286 / 1,206 | 182 / 121 | 747 / 620 | 187 / 50 |
-| Wing | 328,700 | 26 / 25 / 26 / 25 | 4,365 / 4,122 | 552 / 383 | 2,388 / 2,483 | 513 / 146 |
+| Sphere | 5,120 | 3 / 3 / 4 / 3 | 9 / 8 | 4 / 2 | 9 / 5 | 6 / 1 |
+| Sphere | 20,480 | 3 / 3 / 3 / 3 | 27 / 22 | 9 / 3 | 26 / 14 | 16 / 2 |
+| Sphere | 81,920 | 3 / 3 / 3 / 3 | 113 / 97 | 34 / 10 | 138 / 78 | 57 / 7 |
+| Wing | 12,476 | 12 / 14 / 12 / 14 | 54 / 46 | 20 / 13 | 62 / 45 | 20 / 7 |
+| Wing | 37,244 | 17 / 16 / 17 / 16 | 292 / 260 | 57 / 38 | 192 / 153 | 51 / 13 |
+| Wing | 128,636 | 20 / 21 / 20 / 21 | 1,286 / 1,206 | 182 / 121 | 848 / 720 | 175 / 50 |
+| Wing | 328,700 | 26 / 27 / 26 / 27 | 4,365 / 4,122 | 552 / 383 | 2,718 / 2,810 | 501 / 142 |
 
 The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
 c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs only do the setup
@@ -158,11 +158,13 @@ c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs 
 GMRES and its preconditioner run on the GPU. Most of a first solve there is that setup. On Linux,
 glibc's huge pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1` in the environment) cut the TLB misses
 of the CPU treecode's scattered reads, which tell at the largest sizes: the 328,700-panel wing's
-repeat solve on the c7i then takes 2,078 ms instead of 2,483.
+repeat solve on the c7i then takes 2,389 ms instead of 2,810.
 
 Panels near a target are integrated exactly, and from 10 panel radii on act as points. Distant
 clusters act through a treecode (Cartesian Taylor expansions of order 4, opening angle 0.4) from
-6,000 panels on every backend, so that they all solve the same discrete problem, and an operator
+6,000 panels on every backend, so that they all solve the same discrete problem (which costs no
+speed even on an L40S, whose direct sums are the fastest: with them a 20,480-panel sphere's repeat
+solve takes 3.7 ms against 2.0, a 12,476-panel wing's 9.5 against 6.7), and an operator
 application grows as n log n instead of n². At 128,636 panels one takes 4.4 ms on the M4 Max GPU (59 ms with
 direct sums), 1.8 ms on the L40S (16.9 ms) and 22 ms on the c7i; at 801,596 panels, 12 ms on the
 L40S (481 ms). A preconditioner keeps GMRES short: the 128,636-panel wing takes 116 iterations
@@ -184,12 +186,12 @@ wings and at most 1.4e-4 about the spheres. NVIDIA GPUs sort the points themselv
 
 | Case | Panels | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|
-| Sphere | 20,480 | 30 | 9 | 62 | 18 |
-| Sphere | 81,920 | 36 | 8 | 71 | 18 |
-| Sphere | 327,680 | 56 | 16 | 88 | 24 |
-| Wing | 37,244 | 34 | 10 | 53 | 12 |
-| Wing | 128,636 | 43 | 15 | 72 | 15 |
-| Wing | 328,700 | 60 | 28 | 118 | 29 |
+| Sphere | 20,480 | 30 | 9 | 57 | 18 |
+| Sphere | 81,920 | 36 | 8 | 66 | 19 |
+| Sphere | 327,680 | 56 | 16 | 92 | 24 |
+| Wing | 37,244 | 34 | 10 | 56 | 12 |
+| Wing | 128,636 | 43 | 15 | 66 | 23 |
+| Wing | 328,700 | 60 | 28 | 83 | 29 |
 
 ## Accuracy
 
@@ -252,7 +254,7 @@ coefficients' derivatives and writes their surface sensitivities for ParaView.
 [`examples/optimize`](examples/optimize) twists a wing for least induced drag at fixed lift with
 SciPy or PyTorch, in 6-9 solves, and its loading becomes elliptic. A gradient costs 1.3-2.1 times
 a first solve on the M4 Max CPU at 10,000-40,000 panels; on its GPU wings' and plates' cost
-1.2-1.4 times (spheres', whose solves take 3 or 4 iterations, 1.8); on an L40S 0.6-1.0 times. A
+1.2-1.4 times (spheres', whose solves take 3 or 4 iterations, 1.8); on an L40S 0.7-1.0 times. A
 design step (`Solver.moved`) solves and differentiates as a new solver for the moved mesh would,
 bit for bit, so a design's gradient does not depend on the designs before it. The method, what it
 holds fixed, its accuracy and costs are in [`docs/gradients.md`](docs/gradients.md).
