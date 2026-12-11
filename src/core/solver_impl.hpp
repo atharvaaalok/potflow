@@ -52,7 +52,7 @@ struct Solver::Impl {
     std::unique_ptr<detail::Preconditioner> preconditioner;  // the host's, built when needed
     double radius = 0;  // preconditioner radius for this backend
     // Wakes couple the surfaces strongly enough that lifting cases always need preconditioning;
-    // other bodies get it once they turn out to need it (see solve_mu).
+    // other bodies get it in each solve that turns out to need it (run).
     bool needs_preconditioner = false;
 
     // Compressibility. The linearized flow at Mach number M about an axis e (the wake direction),
@@ -353,7 +353,9 @@ struct Solver::Impl {
         return mu;
     }
 
-    // GMRES for k systems, preconditioned if they need it (once they turn out to).
+    // GMRES for k systems, preconditioned if they need it: from the start with wakes or sheets,
+    // else once these turn out to. Each run decides afresh, so that a solve's result is the same
+    // whatever the solver solved before.
     detail::GmresStats run(detail::Krylov& kr, int k) {
         detail::GmresOptions go;
         go.tolerance = options.tolerance;
@@ -369,7 +371,6 @@ struct Solver::Impl {
         if (!stats.converged && can_precondition && stats.iterations < options.max_iterations &&
             kr.precondition()) {
             // Continue from the current iterate, preconditioned from now on.
-            needs_preconditioner = true;
             go.max_iterations = options.max_iterations - stats.iterations;
             const detail::GmresStats more = detail::gmres(kr, k, go);
             stats.iterations += more.iterations;

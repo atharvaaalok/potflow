@@ -17,6 +17,7 @@ add_executable(potflow_tests
     test_compressible.cpp
     test_symmetry.cpp
     test_gradient.cpp
+    test_reproducibility.cpp
 )
 target_link_libraries(potflow_tests PRIVATE potflow::core doctest::doctest potflow_warnings)
 target_include_directories(potflow_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
