@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,6 +40,9 @@ alignas(8) const unsigned char kImage[] = {
 constexpr int kMaxK = 6;
 constexpr std::size_t kGroup = 256;        // threads per block, as in kernels.cu
 constexpr std::size_t kMaxNeumannSplits = 256;  // see CudaBackend::launch
+// The threads the dense kernels' splits aim at: about twice what the largest GPUs hold resident.
+// A constant, not this GPU's count, so that every GPU splits the sums alike and rounds alike.
+constexpr std::size_t kSplitThreads = std::size_t{1} << 19;
 constexpr std::size_t kChunk = 8 * kGroup;  // elements per block in kernels.cu's reductions
 constexpr int kMaxBasis = 64;              // GMRES's restart + 1, at most, as in kernels.cu
 constexpr std::size_t kPanelWidth = 16;    // columns the block LU factors at a time, as there
@@ -58,6 +62,7 @@ struct Params {
     float dir[3];
     std::uint32_t first;  // the launch's first target (operators)
     std::uint64_t tlo;    // device pointer: the targets' rounding errors (float4)
+    std::uint32_t rows;   // the launch's targets (operators: their splits' slots' stride)
 };
 
 // The few driver API types and constants used here, as declared in cuda.h.
@@ -146,7 +151,7 @@ struct Device {
     CUfunction sort_count = nullptr, sort_scan = nullptr, sort_scatter = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
     CUfunction to_float = nullptr, strip_strengths = nullptr, pair_omega = nullptr,
-               correct = nullptr;
+               finish = nullptr;
     CUfunction gm_residual = nullptr, gm_dots = nullptr, gm_subtract = nullptr, gm_sum = nullptr;
     CUfunction gm_scale = nullptr, gm_update = nullptr;
     // The gradients' (adjoint.cu, shape.cu): the gathers in each version, then the others.
@@ -268,7 +273,7 @@ struct Device {
             {&to_float, "pf_to_float"},
             {&strip_strengths, "pf_strip_strengths"},
             {&pair_omega, "pf_pair_omega"},
-            {&correct, "pf_correct"},
+            {&finish, "pf_finish"},
             {&gm_residual, "pf_gm_residual"},
             {&gm_dots, "pf_gm_dots"},
             {&gm_subtract, "pf_gm_subtract"},
@@ -466,18 +471,18 @@ public:
     CudaBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)), panels_(dev),
           tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev),
-          sigma_(dev), points_(dev), out_(dev), unknown_(dev), fix_row_(dev), fix_offset_(dev),
-          fix_col_(dev), fix_val_(dev), centre_(dev), far_offset_(dev), far_(dev),
-          near_offset_(dev), near_(dev), area_(dev), moments_(dev), leaves_(dev),
-          leaf_range_(dev), left_(dev), right_(dev), level_(dev), range_(dev), field_points_(dev),
-          field_order_(dev), field_part_(dev), field_raw_(dev),
-          field_box_(dev), field_key_(dev), field_key2_(dev), field_count_(dev), strip_upper_(dev),
+          sigma_(dev), points_(dev), out_(dev), slots_(dev), unknown_(dev), fix_row_(dev),
+          fix_offset_(dev), fix_target_(dev), fix_col_(dev), fix_val_(dev), centre_(dev),
+          far_offset_(dev), far_(dev), near_offset_(dev), near_(dev), area_(dev), moments_(dev),
+          leaves_(dev), leaf_range_(dev), left_(dev), right_(dev), level_(dev), range_(dev),
+          field_points_(dev), field_order_(dev), field_part_(dev), field_raw_(dev), field_box_(dev),
+          field_key_(dev), field_key2_(dev), field_count_(dev), strip_upper_(dev),
           strip_lower_(dev), strip_centre_(dev), strip_lists_(dev), strip_child_(dev),
           strip_range_(dev), strip_table_offset_(dev), strip_table_(dev), strip_moments_(dev),
           hs_(dev), hsw_(dev), hout_(dev) {
         // Small problems split each target's panel sum over several blocks, so that the GPU has
-        // about twice the threads it can hold resident.
-        splits_ = std::clamp<std::size_t>(2 * dev.threads / d_.npad, 1,
+        // about twice the threads it can hold resident (kSplitThreads).
+        splits_ = std::clamp<std::size_t>(kSplitThreads / d_.npad, 1,
                                           std::max<std::size_t>(1, d_.n / kGroup));
         set_current();
         panels_.upload(d_.panels.data(), d_.panels.size() * sizeof(PanelRecord));
@@ -575,15 +580,16 @@ public:
             gather_sorted(d_, sigma + off, kk, s);
             CUdeviceptr ds = s_.upload(s, count * sizeof(float));
             CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
-            CUdeviceptr dout = out_.ensure(out_count(kk) * sizeof(double));
+            const std::size_t splits = tree_ ? tree_splits_ : splits_;
+            CUdeviceptr dslots = split_slots(kk, splits);
             if (tree_) {
                 compute_moments(ds, kk, false);
                 CUdeviceptr da = area_.get();
-                void* args[] = {&dp, &dx, &dy, &dz, &ds, &da, &dout, &params_, &tree_args_, &dq_};
-                launch(&Operators::source_tree, kk, args, tree_splits_);
+                void* args[] = {&dp, &dx, &dy, &dz, &ds, &da, &dslots, &params_, &tree_args_, &dq_};
+                launch(&Operators::source_tree, kk, args, splits);
             } else {
-                void* args[] = {&dp, &dx, &dy, &dz, &ds, &dout, &params_, &dq_};
-                launch(&Operators::source, kk, args, splits_);
+                void* args[] = {&dp, &dx, &dy, &dz, &ds, &dslots, &params_, &dq_};
+                launch(&Operators::source, kk, args, splits);
             }
             scatter(kk, b + off);
         }
@@ -1445,6 +1451,12 @@ private:
         fix_rows_ = row.size();
         fix_row_.upload(row);
         fix_offset_.upload(offset);
+        std::vector<std::uint32_t> target(d_.npad + 1, 0);  // the same, by target
+        for (const auto& [i, j] : pairs) {
+            ++target[i + 1];
+        }
+        std::partial_sum(target.begin(), target.end(), target.begin());
+        fix_target_.upload(target);
         fix_col_.upload(col);
         fix_val_.upload(val);
     }
@@ -1455,23 +1467,17 @@ private:
         CUdeviceptr ds = s_.get(), dsw = sw_.get();
         CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
         CUdeviceptr dst = strips_.get();
-        CUdeviceptr dout = out_.ensure(out_count(k) * sizeof(double));
+        const std::size_t splits = tree_ ? tree_splits_ : splits_;
+        CUdeviceptr dslots = split_slots(k, splits);
         if (tree_) {
             compute_moments(ds, k, true);
             compute_strip_moments(*tree_, dsw, k);
-            void* args[] = {&dp,  &dx,   &dy,      &dz,         &ds, &dst,
-                            &dsw, &dout, &params_, &tree_args_, &dq_};
-            launch(&Operators::apply_tree, k, args, tree_splits_);
+            void* args[] = {&dp,  &dx,     &dy,      &dz,         &ds, &dst,
+                            &dsw, &dslots, &params_, &tree_args_, &dq_};
+            launch(&Operators::apply_tree, k, args, splits, ds);
         } else {
-            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dout, &params_, &dq_};
-            launch(&Operators::apply, k, args, splits_);
-        }
-        if (fix_rows_ > 0) {
-            CUdeviceptr row = fix_row_.get(), off = fix_offset_.get(), col = fix_col_.get();
-            CUdeviceptr val = fix_val_.get();
-            auto rows = static_cast<std::uint32_t>(fix_rows_), n = params_.n, npad = params_.npad;
-            void* args[] = {&row, &off, &col, &val, &ds, &dout, &rows, &n, &npad};
-            run(dev_.correct, groups(fix_rows_), static_cast<std::size_t>(k), args);
+            void* args[] = {&dp, &dx, &dy, &dz, &ds, &dst, &dsw, &dslots, &params_, &dq_};
+            launch(&Operators::apply, k, args, splits, ds);
         }
     }
 
@@ -1547,30 +1553,51 @@ private:
         return static_cast<std::size_t>(k) * d_.npad;
     }
 
-    // Runs a kernel over npad targets x splits, adding into the zeroed output; the download that
-    // follows waits for it.
+    // The slots of the operators' kernels' splits for k vectors (launch's), with out_ for their
+    // sums.
+    CUdeviceptr split_slots(int k, std::size_t splits) {
+        out_.ensure(out_count(k) * sizeof(double));
+        const std::size_t rows =
+            std::max(splits * neumann_from_, neumann_splits(splits) * (d_.npad - neumann_from_));
+        return slots_.ensure(static_cast<std::size_t>(k) * rows * sizeof(double));
+    }
+
     // Launches operator kernel `which` of the plain operators over the targets before
-    // neumann_from_ and of the sheets' over the rest, into out_ (zeroed first). The latter are few,
-    // so they take more splits, up to kMaxNeumannSplits, for their launch to fill the GPU too (a
-    // 12k-panel wing's direct sums: 0.59 ms with at most 64, 0.47 with 256). args holds &params_,
-    // whose `first` is set for each launch.
-    void launch(Kernels which, int k, void** args, std::size_t splits) {
-        dev_.check(dev_.api.cuMemsetD8(out_.get(), 0, out_.size()), "memset");
+    // neumann_from_ and of the sheets' over the rest, into out_. The latter are few, so they take
+    // more splits, up to kMaxNeumannSplits, for their launch to fill the GPU too (a 12k-panel
+    // wing's direct sums: 0.59 ms with at most 64, 0.47 with 256). Each split stores its sums in
+    // its own slots (args holds slots_, from split_slots), which pf_finish adds in order, so that
+    // the results repeat bit for bit, with the precise path's corrections of the strengths
+    // `corrected` (the doublets', on the GPU; 0: none). args holds &params_, whose `first` and
+    // `rows` are set for each launch.
+    void launch(Kernels which, int k, void** args, std::size_t splits, CUdeviceptr corrected = 0) {
         const auto go = [&](const Operators& ops, std::size_t first, std::size_t end,
                             std::size_t sp) {
             if (first == end) {
                 return;
             }
             params_.first = static_cast<std::uint32_t>(first);
+            params_.rows = static_cast<std::uint32_t>(end - first);
             dev_.check(dev_.api.cuLaunchKernel((ops.*which)[k],
                                                static_cast<unsigned>((end - first) / kGroup),
                                                static_cast<unsigned>(sp), 1, kGroup, 1, 1, 0,
                                                nullptr, args, nullptr),
                        "launch");
+            CUdeviceptr slots = slots_.get(), out = out_.get(), s = corrected;
+            CUdeviceptr off = corrected != 0 && fix_rows_ > 0 ? fix_target_.get() : 0;
+            CUdeviceptr col = fix_col_.get(), val = fix_val_.get();
+            auto P = static_cast<std::uint32_t>(sp), rows = params_.rows, f = params_.first;
+            std::uint32_t n = params_.n, npad = params_.npad, lanes = 1;
+            while (lanes < 32 && lanes * 8 < P) {  // about 8 slots a lane
+                lanes *= 2;
+            }
+            void* fin[] = {&slots, &P, &lanes, &rows, &f, &off, &col, &val, &s, &n, &npad, &out};
+            run(dev_.finish, groups(std::size_t{rows} * lanes), static_cast<std::size_t>(k), fin);
         };
         go(dev_.plain, 0, neumann_from_, splits);
         go(dev_.sheets, neumann_from_, d_.npad, neumann_splits(splits));
         params_.first = 0;
+        params_.rows = 0;
     }
     [[nodiscard]] std::size_t neumann_splits(std::size_t splits) const {
         return std::clamp<std::size_t>(splits * d_.npad /
@@ -1754,9 +1781,10 @@ private:
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
     DeviceBuffer panels_, tx_, ty_, tz_, tlo_, q_, strips_, s_, sw_, sigma_, points_, out_;
+    DeviceBuffer slots_;    // the operators' kernels' splits' sums (launch)
     DeviceBuffer unknown_;  // PanelData::unknown, unallocated (null) without mirror images
     // The precise path's corrections (correct_precise), by target.
-    DeviceBuffer fix_row_, fix_offset_, fix_col_, fix_val_;
+    DeviceBuffer fix_row_, fix_offset_, fix_target_, fix_col_, fix_val_;
     std::size_t fix_rows_ = 0;
     CUdeviceptr dq_ = 0;  // the targets' Neumann vectors (float4), or null without thin sheets
     std::size_t neumann_from_ = 0;  // the first target of the Neumann kernels' launch

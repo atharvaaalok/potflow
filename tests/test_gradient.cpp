@@ -5,8 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <numbers>
+#include <cstring>
 #include <functional>
+#include <numbers>
 #include <random>
 #include <string>
 #include <vector>
@@ -1321,41 +1322,74 @@ namespace {
         CHECK(norm(g[0].velocity - g[1].velocity) <= 1e-3 * norm(g[0].velocity));
     }
 }
+
+// Two fresh solvers on a GPU backend give the same solve, flow field and gradient, bit for bit: on
+// dense and treecode problems, with wakes, thin sheets and mirror images, field points included.
+[[maybe_unused]] void gpu_repeats(Backend backend) {
+    struct Case {
+        std::string name;
+        TriMesh mesh;
+        Vec3d velocity;
+        std::vector<Plane> planes;
+    };
+    TriMesh ground = shapes::box(4, 1, 0.2, 16);  // above a ground plane: mirror images
+    for (Vec3d& v : ground.vertices) {
+        v.z += 0.3;
+    }
+    const std::vector<Case> cases = {
+        {"dense wing", shapes::naca_wing("2412", 1, 4, 16, 12), {1, 0, 0.08}, {}},
+        {"wing", shapes::naca_wing("2412", 1, 6, 32, 50), {1, 0, 0.08}, {}},
+        {"dense plate", shapes::plate(1, 3, 24, 40), {1, 0, 0.08}, {}},
+        {"plate", shapes::plate(1, 3, 60, 110), {1, 0, 0.08}, {}},
+        {"box over the ground", ground, {1, 0, 0}, {Plane{{0, 0, 0}, {0, 0, 1}}}},
+    };
+    const std::vector<double> r = random_vector(6 * 500, 3);
+    std::vector<Vec3d> points, weights;
+    for (std::size_t p = 0; p < 500; ++p) {
+        points.push_back({1.5 * r[6 * p], 2 * r[6 * p + 1], 0.5 * r[6 * p + 2] + 0.6});
+        weights.push_back({r[6 * p + 3], r[6 * p + 4], r[6 * p + 5]});
+    }
+    const auto same = [](const auto& a, const auto& b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        return std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+    for (const Case& k : cases) {
+        INFO(k.name);
+        SolverOptions opt;
+        opt.backend = backend;
+        opt.symmetry_planes = k.planes;
+        Conditions c;
+        c.velocity = k.velocity;
+        Cotangents ct;
+        ct.force = {0, 0, 1};
+        ct.points = points;
+        ct.field = weights;
+        std::vector<Result> res;
+        std::vector<std::vector<Vec3d>> field;
+        std::vector<Gradient> g;
+        for (int run = 0; run < 2; ++run) {
+            Solver solver(k.mesh, opt);
+            res.push_back(solver.solve(c));
+            field.push_back(solver.velocity_at(points, res.back()));
+            g.push_back(solver.gradient({&res.back(), 1}, {&ct, 1})[0]);
+        }
+        CHECK(same(res[0].cp, res[1].cp));
+        CHECK(same(res[0].potential, res[1].potential));
+        CHECK(same(field[0], field[1]));
+        CHECK(same(g[0].vertices, g[1].vertices));
+        CHECK(g[0].velocity.x == g[1].velocity.x);
+        CHECK(g[0].velocity.z == g[1].velocity.z);
+    }
+}
 }  // namespace
 
 #if defined(POTFLOW_HAVE_METAL)
 TEST_CASE("gradients on Metal match the CPU backend's") { gpu_gradients(Backend::Metal); }
 
-TEST_CASE("gradients on Metal repeat bit for bit, the flow field's terms included") {
-    // A thin plate past the treecode's threshold (its sheets' mean velocity a flow field's) and
-    // points about it: the terms the GPU once added with atomics.
-    const TriMesh mesh = shapes::plate(1, 3, 60, 110);
-    SolverOptions opt;
-    opt.backend = Backend::Metal;
-    Conditions c;
-    c.velocity = {1, 0, 0.08};
-    Cotangents ct;
-    ct.force = {0, 0, 1};
-    const std::vector<double> r = random_vector(6 * 500, 3);
-    for (std::size_t p = 0; p < 500; ++p) {
-        ct.points.push_back({1.5 * r[6 * p], 2 * r[6 * p + 1], 0.5 * r[6 * p + 2]});
-        ct.field.push_back({r[6 * p + 3], r[6 * p + 4], r[6 * p + 5]});
-    }
-    std::vector<Gradient> g;
-    for (int run = 0; run < 2; ++run) {
-        Solver solver(mesh, opt);
-        const Result res = solver.solve(c);
-        g.push_back(solver.gradient({&res, 1}, {&ct, 1})[0]);
-    }
-    REQUIRE(g[0].vertices.size() == g[1].vertices.size());
-    std::size_t differ = 0;
-    for (std::size_t v = 0; v < g[0].vertices.size(); ++v) {
-        const Vec3d &x = g[0].vertices[v], &y = g[1].vertices[v];
-        differ += x.x != y.x || x.y != y.y || x.z != y.z ? 1 : 0;
-    }
-    CHECK(differ == 0);
-    CHECK(g[0].velocity.x == g[1].velocity.x);
-    CHECK(g[0].velocity.z == g[1].velocity.z);
+TEST_CASE("Metal repeats solves, flow fields and gradients bit for bit") {
+    gpu_repeats(Backend::Metal);
 }
 #endif
 #if defined(POTFLOW_HAVE_CUDA)

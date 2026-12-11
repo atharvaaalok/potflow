@@ -37,6 +37,7 @@ struct Params {
     float dir[3];          // wake direction
     unsigned first;        // the launch's first target (operators)
     const float4* tlo;     // the targets' rounding errors (npad)
+    unsigned rows;         // the launch's targets (operators: their splits' slots' stride)
 };
 
 // The treecode's clusters and interaction lists (src/backends/treecode.hpp).
@@ -71,6 +72,17 @@ __device__ __forceinline__ void split_range(unsigned n, unsigned p, unsigned P, 
     const unsigned chunk = (n + P - 1) / P;
     jb = min(n, p * chunk);
     je = min(n, jb + chunk);
+}
+
+// Target i's sums acc (K vectors) from this block's split (grid y), into the split's slots:
+// pf_finish adds a target's splits' sums in split order, so that results repeat bit for bit.
+template <unsigned K>
+__device__ __forceinline__ void store_split(double* __restrict__ slots, const double (&acc)[K],
+                                            const Params& prm, unsigned i) {
+#pragma unroll
+    for (unsigned c = 0; c < K; ++c) {
+        slots[(static_cast<size_t>(blockIdx.y) * K + c) * prm.rows + (i - prm.first)] = acc[c];
+    }
 }
 
 // 1 / sqrt(x) for the point forms, whose own error is O((size / distance)^2): the hardware
@@ -131,7 +143,7 @@ __device__ __forceinline__ Corners corners(const PanelRecord& p, const Target& t
 //
 // The doublet's has no precise path (pf::solid_angle_r): in place, its doubles took registers
 // from every thread of the operator's kernels and made them 20% slower, for fewer than 0.1 pairs
-// per target on a wing. The host corrects those pairs instead (pf_correct). near_doublet is one
+// per target on a wing. The host corrects those pairs instead (pf_finish). near_doublet is one
 // function for every kernel, so pf_pair_omega gives each pair the float value the operator uses,
 // and the correction cancels it exactly.
 __device__ __noinline__ float near_doublet(const PanelRecord* __restrict__ panels, unsigned j,
@@ -434,7 +446,8 @@ __device__ __forceinline__ void strip_tree_sums(const Target& t,
     }
 }
 
-// y (K x npad, double, zeroed) += A mu for K vectors s (K x n, float); the splits add atomically.
+// Split p's (grid y) share of A mu for K vectors s (K x n, float), into its slots of y (store_split),
+// which pf_finish adds.
 template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
 apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
@@ -460,13 +473,10 @@ apply(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
     if (p == 0 && prm.strips > 0) {
         strip_sums<K, Sheets>(t, strips, sw, prm, acc);
     }
-#pragma unroll
-    for (unsigned c = 0; c < K; ++c) {
-        atomicAdd(&y[c * prm.npad + i], acc[c]);
-    }
+    store_split<K>(y, acc, prm, i);
 }
 
-// b (K x npad, double, zeroed) += S sigma for K vectors (K x n, float); the splits add atomically.
+// Split p's share of S sigma for K vectors (K x n, float), into its slots of b, as apply's.
 template <unsigned K, bool Sheets>
 __device__ __forceinline__ void
 source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
@@ -492,10 +502,7 @@ source(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
             return point_source<Sheets>(t, a.x, rx, ry, rz, rsqrt_far(r2));
         },
         [&](unsigned j) { return near_source_at<Sheets>(panels, j, i, t); });
-#pragma unroll
-    for (unsigned c = 0; c < K; ++c) {
-        atomicAdd(&b[c * prm.npad + i], acc[c]);
-    }
+    store_split<K>(b, acc, prm, i);
 }
 
 // ---- Treecode (see src/backends/treecode.hpp).
@@ -610,10 +617,7 @@ apply_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx,
     if (blockIdx.y == 0 && prm.strips > 0) {
         strip_tree_sums<K, Sheets>(t, strips, sw, prm, ta, i / kTreeGroup, acc);
     }
-#pragma unroll
-    for (unsigned c = 0; c < K; ++c) {
-        atomicAdd(&y[c * prm.npad + i], acc[c]);
-    }
+    store_split<K>(y, acc, prm, i);
 }
 
 template <unsigned K, bool Sheets>
@@ -636,10 +640,7 @@ source_tree(const PanelRecord* __restrict__ panels, const float* __restrict__ tx
             return point_source<Sheets>(t, __ldg(&area[j]), rx, ry, rz, rsqrt_far(r2));
         },
         [&](unsigned j) { return near_source_at<Sheets>(panels, j, i, t); });
-#pragma unroll
-    for (unsigned c = 0; c < K; ++c) {
-        atomicAdd(&b[c * prm.npad + i], acc[c]);
-    }
+    store_split<K>(b, acc, prm, i);
 }
 
 }  // namespace
@@ -679,6 +680,7 @@ PF_BOTH_VERSIONS(3)
 PF_BOTH_VERSIONS(4)
 PF_BOTH_VERSIONS(5)
 PF_BOTH_VERSIONS(6)
+
 
 // The strip clusters' moments (vector, cluster, term) for k strength vectors sw (k x strips): per
 // cluster, one weighted sum of its strips' rows of unit moments (table, from its table_offset).
@@ -1244,10 +1246,12 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     };
     // The exact kernels a warp at a time: the (panel, lane) pairs that need them queue here, and
     // each 32 of them go one to a lane, so that the few lanes near a panel do not hold their warp
-    // panel by panel (aircraft, a million points: 6.0 -> 4.9 ms). Their sums: exact, per lane.
+    // panel by panel (aircraft, a million points: 6.0 -> 4.9 ms). Their sums: exact, per lane,
+    // each lane's pairs added in the order they queued, by the first lane holding one of them.
     const unsigned wq = threadIdx.x / 32, lane = threadIdx.x % 32;
     __shared__ unsigned queue[kGroup / 32][64];
     __shared__ double exact[kGroup / 32][3][32];
+    __shared__ float terms[kGroup / 32][3][32];
     exact[wq][0][lane] = exact[wq][1][lane] = exact[wq][2][lane] = 0.0;
     unsigned queued = 0;
     const auto flush = [&](unsigned n) {  // the first n (at most 32) pairs queued
@@ -1261,9 +1265,17 @@ extern "C" __global__ void __launch_bounds__(kGroup)
         to.far_scale = 1.0f;
         if (lane < n) {
             const V3<float> v = near_velocity(panels, j, __ldg(&mu[j]), __ldg(&sigma[j]), to);
-            atomicAdd(&exact[wq][0][owner], static_cast<double>(v.x));
-            atomicAdd(&exact[wq][1][owner], static_cast<double>(v.y));
-            atomicAdd(&exact[wq][2][owner], static_cast<double>(v.z));
+            terms[wq][0][lane] = v.x, terms[wq][1][lane] = v.y, terms[wq][2][lane] = v.z;
+        }
+        const unsigned alike = __match_any_sync(0xffffffffu, lane < n ? owner : 32u + lane);
+        __syncwarp();
+        if (lane < n && lane == static_cast<unsigned>(__ffs(alike)) - 1) {
+            double sx = 0.0, sy = 0.0, sz = 0.0;
+            for (unsigned q = alike; q != 0; q &= q - 1) {
+                const unsigned l = static_cast<unsigned>(__ffs(q)) - 1;
+                sx += terms[wq][0][l], sy += terms[wq][1][l], sz += terms[wq][2][l];
+            }
+            exact[wq][0][owner] += sx, exact[wq][1][owner] += sy, exact[wq][2][owner] += sz;
         }
         __syncwarp();
     };
@@ -1937,21 +1949,40 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     }
 }
 
-// y (k x npad) += C s for the k strength vectors s (k x n): the precise path's corrections (see
-// near_doublet), by target: target row[r]'s entries are [offset[r], offset[r + 1]).
+// The operators' results for the targets [first, first + rows), K vectors (grid y): out (K x
+// npad) at target i the sum of its splits' slots (store_split), plus the precise path's
+// corrections (pf_pair_omega), val[e] s[col[e]] for e from offset[i] to offset[i + 1] (offset
+// null: none). `lanes` (a power of 2, at most 32) take each target, so that many splits' slots
+// load together: lane l adds splits l, l + lanes, ... in order, and the lanes' sums combine in a
+// fixed pattern, so that results repeat bit for bit.
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_correct(const unsigned* __restrict__ row, const unsigned* __restrict__ offset,
-               const unsigned* __restrict__ col, const double* __restrict__ val,
-               const float* __restrict__ s, double* __restrict__ y, unsigned rows, unsigned n,
-               unsigned npad) {
-    const unsigned r = blockIdx.x * kGroup + threadIdx.x, c = blockIdx.y;
+    pf_finish(const double* __restrict__ slots, unsigned splits, unsigned lanes, unsigned rows,
+              unsigned first, const unsigned* __restrict__ offset,
+              const unsigned* __restrict__ col, const double* __restrict__ val,
+              const float* __restrict__ s, unsigned n, unsigned npad, double* __restrict__ out) {
+    const unsigned t = blockIdx.x * kGroup + threadIdx.x, r = t / lanes, l = t % lanes;
+    const unsigned c = blockIdx.y, k = gridDim.y;
+    double sum = 0.0;
     if (r < rows) {
-        double acc = 0;
-        for (unsigned e = offset[r]; e < offset[r + 1]; ++e) {
+        for (unsigned p = l; p < splits; p += lanes) {
+            sum += slots[(static_cast<size_t>(p) * k + c) * rows + r];
+        }
+    }
+    for (unsigned o = lanes / 2; o > 0; o >>= 1) {  // a target's lanes share a warp
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    if (r >= rows || l != 0) {
+        return;
+    }
+    const unsigned i = first + r;
+    if (offset != nullptr) {
+        double acc = 0.0;
+        for (unsigned e = offset[i]; e < offset[i + 1]; ++e) {
             acc = fma(val[e], static_cast<double>(s[c * n + col[e]]), acc);
         }
-        y[c * npad + row[r]] += acc;
+        sum += acc;
     }
+    out[static_cast<size_t>(c) * npad + i] = sum;
 }
 
 // sw (k x strips) <- s[upper] - s[lower]: the wake strips' strengths.
