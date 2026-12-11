@@ -251,12 +251,12 @@ created on the first gradient, and a few vectors per objective.
 
 On Apple GPUs (Metal) all of it runs on the GPU. The transposes and the shape pass's sources'
 side gather over the inverted lists as on the CPU. The flow field's terms (thin sheets' mean
-velocity, field points) walk its tree as its velocities do, a SIMD-group per 32 sorted points: the
-transpose adds into the panels' sums and the clusters' adjoint expansions, which the leaves then
-take as the operators' transposes' do, and the shape terms use the operators' pair kernels. With
-no lists to gather over, those sums are added atomically, so unlike the rest they may differ
-between runs by their rounding. (With `field_theta` 0, dense flow fields, a CPU backend takes the
-flow field's terms.) On the M4 Max's GPU:
+velocity, field points) have no lists of their own: the walk its velocities take (a SIMD-group per
+32 sorted points) writes each group's, with the same decisions, and the host inverts them. Gathers
+over those then form the panels' sums and the clusters' adjoint expansions, which the leaves take
+as the operators' transposes' do, and the shape terms use the operators' pair kernels. Every sum
+is in a fixed order, without atomics, so a gradient repeats bit for bit. (With `field_theta` 0,
+dense flow fields, a CPU backend takes the flow field's terms.) On the M4 Max's GPU:
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve |
 |---|---:|---:|---:|---:|---:|

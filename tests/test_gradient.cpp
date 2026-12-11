@@ -1325,6 +1325,38 @@ namespace {
 
 #if defined(POTFLOW_HAVE_METAL)
 TEST_CASE("gradients on Metal match the CPU backend's") { gpu_gradients(Backend::Metal); }
+
+TEST_CASE("gradients on Metal repeat bit for bit, the flow field's terms included") {
+    // A thin plate past the treecode's threshold (its sheets' mean velocity a flow field's) and
+    // points about it: the terms the GPU once added with atomics.
+    const TriMesh mesh = shapes::plate(1, 3, 60, 110);
+    SolverOptions opt;
+    opt.backend = Backend::Metal;
+    Conditions c;
+    c.velocity = {1, 0, 0.08};
+    Cotangents ct;
+    ct.force = {0, 0, 1};
+    const std::vector<double> r = random_vector(6 * 500, 3);
+    for (std::size_t p = 0; p < 500; ++p) {
+        ct.points.push_back({1.5 * r[6 * p], 2 * r[6 * p + 1], 0.5 * r[6 * p + 2]});
+        ct.field.push_back({r[6 * p + 3], r[6 * p + 4], r[6 * p + 5]});
+    }
+    std::vector<Gradient> g;
+    for (int run = 0; run < 2; ++run) {
+        Solver solver(mesh, opt);
+        const Result res = solver.solve(c);
+        g.push_back(solver.gradient({&res, 1}, {&ct, 1})[0]);
+    }
+    REQUIRE(g[0].vertices.size() == g[1].vertices.size());
+    std::size_t differ = 0;
+    for (std::size_t v = 0; v < g[0].vertices.size(); ++v) {
+        const Vec3d &x = g[0].vertices[v], &y = g[1].vertices[v];
+        differ += x.x != y.x || x.y != y.y || x.z != y.z ? 1 : 0;
+    }
+    CHECK(differ == 0);
+    CHECK(g[0].velocity.x == g[1].velocity.x);
+    CHECK(g[0].velocity.z == g[1].velocity.z);
+}
 #endif
 #if defined(POTFLOW_HAVE_CUDA)
 TEST_CASE("gradients on CUDA match the CPU backend's") {

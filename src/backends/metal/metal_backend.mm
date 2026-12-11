@@ -406,8 +406,8 @@ public:
         }
         return [this](const double* r, double* z, int k) { precondition_transposed(r, z, k); };
     }
-    // The walk's sums into the panels and strips and the clusters' adjoint expansions, which the
-    // leaves and the strips take as the operators' transposes' do.
+    // The gathers over the walk's lists (field_gather) into the panels and strips and the clusters'
+    // adjoint expansions, which the leaves and the strips take as the operators' transposes' do.
     void velocity_transposed(const Vec3d* points, std::size_t m, const Vec3d* w, double* z_mu,
                              double* z_sigma) override {
         if (m == 0) {
@@ -416,33 +416,61 @@ public:
         const TreeCode& t = gradient_field_tree();
         Adjoint& a = adjoint();
         const std::size_t n = d_.n, ns = d_.strips.size();
-        const FieldWalk walk = field_points(t, points, m, w, nullptr);
-        zeroed(a.fL, t.nodes * kTreeTerms);
-        const float* SL = zeroed(a.fSL, t.strip_nodes * kTreeTerms + 1);
-        const float* zm = zeroed(a.f0, n);
-        const float* zs = zeroed(a.f1, n);
-        const float* zw = zeroed(a.f2, ns + 1);
+        const FieldGather f = field_gather(t, points, m, w, nullptr, nil);
+        const std::uint32_t stride = f.walk.prm.stride;
+        floats(a.ffar, f.far.count * kTreeTerms + 1);
+        const float* near = floats(a.fnear, f.near.count * kLeafSize * 2 + 1);
+        const float* sn = floats(a.fsn, f.strip_near.count + 1);
+        const float* sf = floats(a.fsf, f.strip_far.count * kTreeTerms + 1);
+        ensure(a.fL, t.nodes * kTreeTerms * sizeof(float));
         const float* zd = floats(a.fzd, n);
         const float* zsl = floats(a.fzs, n);
+        id<MTLBuffer> first =
+            buffer(f.far.first.data(), f.far.first.size() * sizeof(std::uint32_t));
+        const MomentParams mp{0, static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(t.nodes),
+                              1, 0};
         submit([&](id<MTLComputeCommandEncoder> enc) {
-            encode_field(enc, @"pf_field_t", walk.prm, nil, {a.fL, a.fSL, a.f0, a.f1, a.f2, nil});
+            bind_field(enc);
+            encode_chunks(enc, @"pf_field_far_t", 1, f.far, centre_, a.ffar, stride);
+            encode_chunks(enc, @"pf_field_near_t", 1, f.near, range_, a.fnear, stride);
+            encode_chunks(enc, @"pf_field_strips_t", 1, f.strip_near, strips_, a.fsn, stride);
+            encode_chunks(enc, @"pf_field_strip_far_t", 1, f.strip_far, strip_centre_, a.fsf,
+                          stride);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:dev_.adjoint(@"pf_far_sum_t", 1)];
+            [enc setBuffer:first offset:0 atIndex:0];
+            [enc setBuffer:a.ffar offset:0 atIndex:1];
+            [enc setBuffer:a.fL offset:0 atIndex:2];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(t.nodes * kTreeTerms, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_push_down(enc, t, a.fL, 1);
             encode_leaves(enc, t, a.fL, a.fzd, 1, true);
             encode_leaves(enc, t, a.fL, a.fzs, 1, false);
         });
+        // The slots' sums, in double, in a fixed order.
         std::vector<double> sm(n), ss(n), sw(ns + 1, 0.0);
         for (std::size_t j = 0; j < n; ++j) {
-            sm[j] = double(zm[j]) + double(zd[j]);
-            ss[j] = double(zs[j]) + double(zsl[j]);
+            sm[j] = zd[j];
+            ss[j] = zsl[j];
         }
-        if (ns > 0) {
-            for (std::size_t k = 0; k < ns; ++k) {
-                sw[k] = zw[k];
+        parallel_for(f.near_panels.size(), [&](std::size_t q) {
+            const auto [b, e] = f.near_panels[q];
+            for (std::uint32_t slot = f.near.first[q]; slot < f.near.first[q + 1]; ++slot) {
+                const float* o = near + std::size_t{slot} * kLeafSize * 2;
+                for (std::uint32_t j = b; j < e; ++j) {
+                    sm[j] += o[2 * (j - b)];
+                    ss[j] += o[2 * (j - b) + 1];
+                }
             }
+        });
+        if (ns > 0) {
+            add_slots(f.strip_near, sn, 1, sw.data());
             if (t.strip_nodes > 0) {
-                const std::vector<double> SLd(SL, SL + t.strip_nodes * kTreeTerms);
-                strip_moments_transposed(d_, t, SLd.data(), 1, sw.data());
+                std::vector<double> SL(t.strip_nodes * kTreeTerms, 0.0);
+                add_slots(f.strip_far, sf, kTreeTerms, SL.data());
+                strip_moments_transposed(d_, t, SL.data(), 1, sw.data());
             }
             strip_strengths_transposed(d_, sw.data(), 1, sm.data());
         }
@@ -635,12 +663,12 @@ private:
     };
 
     // Cuts each item's groups, entries range(a) of list (increasing), into chunks, the plain
-    // targets' groups apart from the Neumann rows' (neumann_from_ on), which their own pipelines
-    // take; id(a) is the item the kernels see.
+    // targets' groups apart from the Neumann rows' (target neumann_from on), which their own
+    // pipelines take; id(a) is the item the kernels see.
     template <class Range, class Id>
     Chunks make_chunks(std::size_t items, const std::vector<std::uint32_t>& list, Range&& range,
-                       Id&& id) {
-        const auto gn = static_cast<std::uint32_t>(neumann_from_ / kTreeGroup);
+                       Id&& id, std::size_t neumann_from) {
+        const auto gn = static_cast<std::uint32_t>(neumann_from / kTreeGroup);
         std::vector<std::array<std::uint32_t, 4>> out;
         Chunks c;
         c.first.resize(items + 1);
@@ -674,10 +702,11 @@ private:
         id<MTLBuffer> lambda = nil, far_out = nil, near_out = nil, strip_near_out = nil;
         id<MTLBuffer> strip_far_out = nil, L = nil, zf = nil;
         id<MTLBuffer> shape_out = nil, shape_strip_out = nil; // shape's
-        // The flow field's walk's (field.metal): per sorted point its weight, own panel and
-        // outputs; the clusters' and strip clusters' expansions, its sums, and the leaves' terms.
-        id<MTLBuffer> fw = nil, fself = nil, fgx = nil, fL = nil, fSL = nil;
-        id<MTLBuffer> f0 = nil, f1 = nil, f2 = nil, fzd = nil, fzs = nil;
+        // The flow field's (field.metal): per sorted point its weight, own panel and terms; per
+        // group its lists' lengths and places, and the lists; the gathers' slots (clusters,
+        // leaves, strips, strip clusters); the clusters' expansions and the leaves' terms.
+        id<MTLBuffer> fw = nil, fself = nil, fgx = nil, fcount = nil, foffset = nil, flists = nil;
+        id<MTLBuffer> ffar = nil, fnear = nil, fsn = nil, fsf = nil, fL = nil, fzd = nil, fzs = nil;
     };
 
     Adjoint& adjoint() {
@@ -694,9 +723,10 @@ private:
         const auto same = [](std::size_t i) { return i; };
         if (tree_) {
             const InverseLists v = invert_lists(d_, *tree_, *tree_, groups);
-            a->far = make_chunks(tree_->nodes, v.far, range(v.far_offset), same);
-            a->near = make_chunks(v.leaf.size(), v.near, range(v.near_offset),
-                                  [&](std::size_t q) { return v.leaf[q]; });
+            a->far = make_chunks(tree_->nodes, v.far, range(v.far_offset), same, neumann_from_);
+            a->near = make_chunks(
+                v.leaf.size(), v.near, range(v.near_offset),
+                [&](std::size_t q) { return v.leaf[q]; }, neumann_from_);
             for (const std::uint32_t node : v.leaf) {
                 a->near_panels.push_back({static_cast<std::uint32_t>(d_.tree[node].begin),
                                           static_cast<std::uint32_t>(d_.tree[node].end)});
@@ -704,9 +734,10 @@ private:
             a->near_range = range_;
             a->far_first = buffer(a->far.first.data(), a->far.first.size() * sizeof(std::uint32_t));
             if (ns > 0) {
-                a->strip_near = make_chunks(ns, v.strip_near, range(v.strip_near_offset), same);
-                a->strip_far =
-                    make_chunks(tree_->strip_nodes, v.strip_far, range(v.strip_far_offset), same);
+                a->strip_near =
+                    make_chunks(ns, v.strip_near, range(v.strip_near_offset), same, neumann_from_);
+                a->strip_far = make_chunks(tree_->strip_nodes, v.strip_far,
+                                           range(v.strip_far_offset), same, neumann_from_);
             }
         } else {
             // Every group lists every run of panels and every strip.
@@ -722,10 +753,10 @@ private:
                     {static_cast<std::uint32_t>(j),
                      static_cast<std::uint32_t>(std::min(d_.n, j + kLeafSize))});
             }
-            a->near = make_chunks(a->near_panels.size(), all, whole, same);
+            a->near = make_chunks(a->near_panels.size(), all, whole, same, neumann_from_);
             a->near_range = buffer(a->near_panels.data(), a->near_panels.size() * 8);
             if (ns > 0) {
-                a->strip_near = make_chunks(ns, all, whole, same);
+                a->strip_near = make_chunks(ns, all, whole, same, neumann_from_);
             }
         }
         adjoint_ = std::move(a);
@@ -734,9 +765,11 @@ private:
 
     // Encodes kernel `name` (for k vectors) over chunks c, with the items at 2, the outputs at 4
     // and the parameters at 8 (the other buffers bound already): by the plain pipeline and, with
-    // Neumann rows, the sheets'.
+    // Neumann rows, the sheets'. The flow field's chunks (field.metal; field_stride, its points'
+    // stride, above 0) are all the sheets' pipeline's.
     void encode_chunks(id<MTLComputeCommandEncoder> enc, NSString* name, std::uint32_t k,
-                       const Chunks& c, id<MTLBuffer> items, id<MTLBuffer> out) {
+                       const Chunks& c, id<MTLBuffer> items, id<MTLBuffer> out,
+                       std::uint32_t field_stride = 0) {
         if (c.count == 0) {
             return;
         }
@@ -744,7 +777,7 @@ private:
             std::uint32_t count, npad, dense, pad;
             float frame[9], dir[3];
         } prm{static_cast<std::uint32_t>(c.count),
-              static_cast<std::uint32_t>(d_.npad),
+              field_stride > 0 ? field_stride : static_cast<std::uint32_t>(d_.npad),
               tree_ ? 0u : 1u,
               0,
               {},
@@ -757,7 +790,7 @@ private:
         [enc setBuffer:out offset:0 atIndex:4];
         [enc setBytes:&prm length:sizeof(prm) atIndex:8];
         for (const bool sheets : {false, true}) {
-            if (sheets && neumann_from_ == d_.npad) {
+            if (sheets ? field_stride == 0 && neumann_from_ == d_.npad : field_stride > 0) {
                 continue;
             }
             [enc setComputePipelineState:dev_.adjoint(name, k, sheets)];
@@ -952,6 +985,10 @@ private:
             bind_targets(enc);
             if (tree_) {
                 encode_moments(enc, *tree_, 1, 2, moments_); // A mu's less S sigma's
+            } else if (field) {
+                // The flow field's own tree's, which its walk reads: doublets less sources.
+                ensure(field_moments_, nodes * kTreeTerms * sizeof(float));
+                encode_moments(enc, *ft, 1, 2, field_moments_);
             }
             NSUInteger index = 0;
             for (id<MTLBuffer> b : std::initializer_list<id<MTLBuffer>>{
@@ -996,38 +1033,59 @@ private:
             }
         }
 
-        // The flow field's terms: into its expansions and sums (fL, fSL, f0, f1), and per point
-        // (in their own order) d/dx and the strips' terms' moments.
-        std::vector<double> at_sheets, at_points;
+        // The flow field's terms over its lists (field_gather): into its expansions to order p + 1
+        // (fe, fse) and its sums (fgv, fgs), and per point (in their own order) d/dx and the
+        // strips' terms' moments.
+        std::vector<double> at_sheets, at_points, fe, fse, fgv, fgs;
         if (field) {
-            zeroed(a.fL, nodes * kTreeExt + 1);
-            zeroed(a.fSL, strip_nodes * kTreeExt + 1);
-            zeroed(a.f0, 9 * n);
-            zeroed(a.f1, 6 * ns + 1);
-            bool fresh = !tree_; // the flow field's own tree's moments, made first
-            if (fresh) {
-                ensure(field_moments_, nodes * kTreeTerms * sizeof(float));
-            }
-            id<MTLBuffer> moments = tree_ ? moments_ : field_moments_;
+            fe.assign(nodes * kTreeExt, 0.0);
+            fse.assign(strip_nodes * kTreeExt, 0.0);
+            fgv.assign(9 * n, 0.0);
+            fgs.assign(6 * ns + 1, 0.0);
             const auto walk = [&](const Vec3d* points, std::size_t count, const Vec3d* w,
                                   const std::int32_t* self) {
-                const FieldWalk fw = field_points(*ft, points, count, w, self);
-                const float* gx = floats(a.fgx, 12 * std::size_t{fw.prm.stride});
-                submit([&](id<MTLComputeCommandEncoder> enc) {
-                    if (fresh) {
-                        encode_moments(enc, *ft, 1, 2, moments); // doublets less sources
-                        fresh = false;
-                    }
-                    encode_field(enc, @"pf_field_shape", fw.prm, moments,
-                                 {a.fL, a.fSL, a.f0, a.f1, nil, a.fgx});
-                });
+                const FieldGather f =
+                    field_gather(*ft, points, count, w, self, tree_ ? moments_ : field_moments_);
+                const auto* gx = static_cast<const float*>(a.fgx.contents);
                 std::vector<double> at(6 * count);
                 for (std::size_t i = 0; i < count; ++i) {
                     for (std::size_t c = 0; c < 6; ++c) {
                         const float* x = gx + 2 * (6 * i + c);
-                        at[6 * fw.order[i] + c] = double(x[0]) + double(x[1]);
+                        at[6 * f.walk.order[i] + c] = double(x[0]) + double(x[1]);
                     }
                 }
+                const std::uint32_t stride = f.walk.prm.stride;
+                const float* fa = floats(a.ffar, f.far.count * kTreeExt + 1);
+                const float* fn = floats(a.fnear, f.near.count * kLeafSize * 9 + 1);
+                const float* fs = floats(a.fsn, f.strip_near.count * 6 + 1);
+                const float* fsf = floats(a.fsf, f.strip_far.count * kTreeExt + 1);
+                submit([&](id<MTLComputeCommandEncoder> enc) {
+                    bind_field(enc);
+                    [enc setBuffer:s_ offset:0 atIndex:12];
+                    [enc setBuffer:sigma_ offset:0 atIndex:13];
+                    [enc setBuffer:sw_ offset:0 atIndex:14];
+                    [enc setBuffer:a.fself offset:0 atIndex:17];
+                    encode_chunks(enc, @"pf_field_far_shape", 1, f.far, centre_, a.ffar, stride);
+                    encode_chunks(enc, @"pf_field_near_shape", 1, f.near, range_, a.fnear, stride);
+                    encode_chunks(enc, @"pf_field_strips_shape", 1, f.strip_near, strips_, a.fsn,
+                                  stride);
+                    encode_chunks(enc, @"pf_field_strip_far_shape", 1, f.strip_far, strip_centre_,
+                                  a.fsf, stride);
+                });
+                add_slots(f.far, fa, kTreeExt, fe.data());
+                add_slots(f.strip_far, fsf, kTreeExt, fse.data());
+                add_slots(f.strip_near, fs, 6, fgs.data());
+                parallel_for(f.near_panels.size(), [&](std::size_t q) {
+                    const auto [b, e] = f.near_panels[q];
+                    for (std::uint32_t slot = f.near.first[q]; slot < f.near.first[q + 1]; ++slot) {
+                        const float* x = fn + std::size_t{slot} * kLeafSize * 9;
+                        for (std::uint32_t j = b; j < e; ++j) {
+                            for (std::size_t c = 0; c < 9; ++c) {
+                                fgv[9 * j + c] += x[(j - b) * 9 + c];
+                            }
+                        }
+                    }
+                });
                 return at;
             };
             if (!sheet_at.empty()) {
@@ -1090,13 +1148,11 @@ private:
             }
         });
         if (field) {
-            const auto* f0 = static_cast<const float*>(a.f0.contents);
-            const auto* f1 = static_cast<const float*>(a.f1.contents);
             for (std::size_t j = 0; j < 9 * n; ++j) {
-                gv[j] += f0[j];
+                gv[j] += fgv[j];
             }
             for (std::size_t k = 0; k < 6 * ns; ++k) {
-                gs[k] += f1[k];
+                gs[k] += fgs[k];
             }
         }
         for (std::size_t w = 0; w < ns; ++w) {
@@ -1116,9 +1172,9 @@ private:
         // The far field, through the moments and the clusters' centres: the operators' expansions
         // and the flow field's, L to order p and T of order p + 1.
         if (tc != nullptr) {
-            const auto expansions = [&](const Chunks* c, const float* x, id<MTLBuffer> f,
-                                        std::size_t items, std::vector<double>& L,
-                                        std::vector<double>& T) {
+            const auto expansions = [&](const Chunks* c, const float* x,
+                                        const std::vector<double>& f, std::size_t items,
+                                        std::vector<double>& L, std::vector<double>& T) {
                 L.assign(items * kTreeTerms, 0.0);
                 T.assign(items * kTreeTop, 0.0);
                 if (c != nullptr) {
@@ -1134,18 +1190,19 @@ private:
                         }
                     });
                 }
-                if (field) { // the walk's: L's, then T's
-                    const auto* xf = static_cast<const float*>(f.contents);
-                    for (std::size_t t = 0; t < L.size(); ++t) {
-                        L[t] += xf[t];
-                    }
-                    for (std::size_t t = 0; t < T.size(); ++t) {
-                        T[t] += xf[L.size() + t];
+                if (field) { // the flow field's, kTreeExt an item
+                    for (std::size_t q = 0; q < items; ++q) {
+                        for (std::size_t t = 0; t < kTreeTerms; ++t) {
+                            L[q * kTreeTerms + t] += f[q * kTreeExt + t];
+                        }
+                        for (std::size_t t = 0; t < kTreeTop; ++t) {
+                            T[q * kTreeTop + t] += f[q * kTreeExt + kTreeTerms + t];
+                        }
                     }
                 }
             };
             std::vector<double> L, T;
-            expansions(tree_ ? &a.far : nullptr, far, a.fL, nodes, L, T);
+            expansions(tree_ ? &a.far : nullptr, far, fe, nodes, L, T);
             tree_moments_shape(d_, *tc, L.data(), mu, sigma, gv.data());
             // The moments here are A mu's less S sigma's, tree_centres_shape's the reverse.
             for (double& x : T) {
@@ -1156,7 +1213,7 @@ private:
                 static_cast<const float*>((tree_ ? moments_ : field_moments_).contents), gv.data());
             if (strip_nodes > 0) {
                 std::vector<double> SL, ST;
-                expansions(tree_ ? &a.strip_far : nullptr, strip_far, a.fSL, strip_nodes, SL, ST);
+                expansions(tree_ ? &a.strip_far : nullptr, strip_far, fse, strip_nodes, SL, ST);
                 moment += strip_moments_shape(d_, *tc, SL.data(), sw, gs.data());
                 strip_centres_shape(*tc, ST.data(),
                                     static_cast<const float*>(strip_moments_.contents), gs.data());
@@ -1275,8 +1332,118 @@ private:
         return walk;
     }
 
-    // Encodes field.metal's kernel `name` over the points field_points set (parameters prm), with
-    // the tree's moments in `moments`, into out: L, SL, o0, o1, o2, gx (nil: none).
+    // The flow field's lists over count points (field_points'), from its walk and with its
+    // decisions, turned around and cut into chunks as the operators' are (Adjoint), all for the
+    // Neumann rows' pipelines; the leaves' panel ranges. The walk counts each group's lists
+    // (pf_field_count), then writes them (pf_field_lists) or, given the tree's moments, writes
+    // them and the points' own terms into the adjoint's fgx (pf_field_targets).
+    struct FieldGather {
+        FieldWalk walk;
+        Chunks far, near, strip_near, strip_far;
+        std::vector<std::array<std::uint32_t, 2>> near_panels; // per leaf
+    };
+    FieldGather field_gather(const TreeCode& t, const Vec3d* points, std::size_t count,
+                             const Vec3d* w, const std::int32_t* self, id<MTLBuffer> moments) {
+        Adjoint& a = adjoint();
+        FieldGather f;
+        f.walk = field_points(t, points, count, w, self);
+        const std::size_t groups = f.walk.prm.stride / kTreeGroup;
+        ensure(a.fcount, 4 * groups * sizeof(std::uint32_t));
+        auto* counts = static_cast<std::uint32_t*>(a.fcount.contents);
+        std::fill_n(counts, 4 * groups, 0u);
+        submit([&](id<MTLComputeCommandEncoder> enc) {
+            encode_field(enc, @"pf_field_count", f.walk.prm, nil, {a.fcount, nil, nil, nil});
+        });
+        // Each kind's lists in the groups' order, the kinds one after another.
+        const std::vector<std::uint32_t> n(counts, counts + 4 * groups);
+        std::array<std::vector<std::uint32_t>, 4> offset;
+        std::array<std::size_t, 4> start{};
+        std::size_t total = 0;
+        for (std::size_t k = 0; k < 4; ++k) {
+            start[k] = total;
+            offset[k].assign(groups + 1, 0);
+            for (std::size_t g = 0; g < groups; ++g) {
+                offset[k][g + 1] = offset[k][g] + n[4 * g + k];
+            }
+            total += offset[k][groups];
+        }
+        ensure(a.foffset, 4 * groups * sizeof(std::uint32_t));
+        auto* at = static_cast<std::uint32_t*>(a.foffset.contents);
+        for (std::size_t g = 0; g < groups; ++g) {
+            for (std::size_t k = 0; k < 4; ++k) {
+                at[4 * g + k] = static_cast<std::uint32_t>(start[k] + offset[k][g]);
+            }
+        }
+        ensure(a.flists, total * sizeof(std::uint32_t));
+        if (moments != nil) {
+            zeroed(a.fgx, 12 * std::size_t{f.walk.prm.stride});
+        }
+        submit([&](id<MTLComputeCommandEncoder> enc) {
+            encode_field(enc, moments != nil ? @"pf_field_targets" : @"pf_field_lists", f.walk.prm,
+                         moments, {a.fcount, a.foffset, a.flists, moments != nil ? a.fgx : nil});
+        });
+        if (!std::equal(n.begin(), n.end(), counts)) {
+            throw std::logic_error("potflow: the Metal flow field's walk listed differently twice");
+        }
+        const auto* lists = static_cast<const std::uint32_t*>(a.flists.contents);
+        FieldLists l;
+        const auto take = [&](std::size_t k, std::vector<std::uint32_t>& o,
+                              std::vector<std::uint32_t>& list) {
+            o = std::move(offset[k]);
+            list.assign(lists + start[k], lists + start[k] + o.back());
+        };
+        take(0, l.far_offset, l.far);
+        take(1, l.near_offset, l.near);
+        take(2, l.strip_far_offset, l.strip_far);
+        take(3, l.strip_near_offset, l.strip_near);
+        const InverseLists v = invert_lists(d_, t, l, groups);
+        const auto range = [](const std::vector<std::uint32_t>& o) {
+            return [&o](std::size_t i) { return std::array<std::uint32_t, 2>{o[i], o[i + 1]}; };
+        };
+        const auto same = [](std::size_t i) { return i; };
+        f.far = make_chunks(t.nodes, v.far, range(v.far_offset), same, 0);
+        f.near = make_chunks(
+            v.leaf.size(), v.near, range(v.near_offset), [&](std::size_t q) { return v.leaf[q]; },
+            0);
+        for (const std::uint32_t node : v.leaf) {
+            f.near_panels.push_back({static_cast<std::uint32_t>(d_.tree[node].begin),
+                                     static_cast<std::uint32_t>(d_.tree[node].end)});
+        }
+        if (t.strip_nodes > 0) {
+            f.strip_near =
+                make_chunks(d_.strips.size(), v.strip_near, range(v.strip_near_offset), same, 0);
+            f.strip_far =
+                make_chunks(t.strip_nodes, v.strip_far, range(v.strip_far_offset), same, 0);
+        }
+        return f;
+    }
+
+    // Binds the buffers field.metal's gathers read besides their chunks': the points (5), their
+    // weights (6), the panels (9) and their areas (11).
+    void bind_field(id<MTLComputeCommandEncoder> enc) {
+        [enc setBuffer:points_ offset:0 atIndex:5];
+        [enc setBuffer:adjoint().fw offset:0 atIndex:6];
+        [enc setBuffer:panels_ offset:0 atIndex:9];
+        [enc setBuffer:bound(area_) offset:0 atIndex:11];
+    }
+
+    // Adds chunks c's slots (width floats each, x) into their items' sums (width each, out), in
+    // a fixed order.
+    static void add_slots(const Chunks& c, const float* x, std::size_t width, double* out) {
+        if (c.count == 0) {
+            return;
+        }
+        parallel_for(c.first.size() - 1, [&](std::size_t q) {
+            for (std::uint32_t slot = c.first[q]; slot < c.first[q + 1]; ++slot) {
+                for (std::size_t k = 0; k < width; ++k) {
+                    out[q * width + k] += x[slot * width + k];
+                }
+            }
+        });
+    }
+
+    // Encodes field.metal's walk `name` over the points field_points set (parameters prm), with
+    // the tree's moments in `moments`, into out: counts, offsets, lists, gx (nil: none).
     void encode_field(id<MTLComputeCommandEncoder> enc, NSString* name, const Params& prm,
                       id<MTLBuffer> moments, std::initializer_list<id<MTLBuffer>> out) {
         Adjoint& a = adjoint();
