@@ -63,8 +63,8 @@ set, the body is stretched along it for every freestream, so sweeps share one so
 Symmetry planes (`symmetry_planes`, up to three at right angles) take half a model, or a quarter or
 an eighth, as the whole: the solver mirrors the mesh across them, and only the mesh's own panels are
 unknowns, each panel's images taking its strength, so a half model solves in about half the whole's
-time (repeated solves of a 128,636-panel wing: 85 ms for its half against 164 ms on the M4 Max GPU,
-0.78 s against 1.57 s on its CPU). A building or a car on the ground takes the ground as a plane,
+time (repeated solves of a 128,636-panel wing: 60 ms for its half against 117 ms on the M4 Max GPU,
+0.55 s against 1.16 s on its CPU). A building or a car on the ground takes the ground as a plane,
 with or without floor faces on it (faces lying on a plane are dropped), and a wing set at its
 incidence above one is in ground effect. The flow must be symmetric about every
 plane, the freestream along it and any rotation about its normal; the solver refuses anything else.
@@ -140,17 +140,17 @@ Whole solves of one condition, in milliseconds: the first on a new mesh (setup i
 backend, preconditioner) and a repeated one on the same mesh. A NACA 0012 wing of aspect ratio 6 at
 4 degrees and a sphere, default options, the better of two runs
 ([`bench/solve_times.cpp`](bench/solve_times.cpp)). Every backend preconditions with the same dense
-blocks of nearby panels; iterations differ where the treecode's approximations do.
+blocks of nearby panels and solves the same discrete problem, so all four take the same iterations.
 
-| Case | Panels | Iterations, M4 Max CPU / c7i CPU / M4 Max GPU / L40S | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
+| Case | Panels | Iterations | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 3 / 3 / 4 / 3 | 9 / 8 | 4 / 2 | 9 / 5 | 6 / 1 |
-| Sphere | 20,480 | 3 / 3 / 3 / 3 | 27 / 22 | 9 / 3 | 26 / 14 | 16 / 2 |
-| Sphere | 81,920 | 3 / 3 / 3 / 3 | 113 / 97 | 34 / 10 | 138 / 78 | 57 / 7 |
-| Wing | 12,476 | 12 / 14 / 12 / 14 | 54 / 46 | 20 / 13 | 62 / 45 | 20 / 7 |
-| Wing | 37,244 | 17 / 16 / 17 / 16 | 292 / 260 | 57 / 38 | 192 / 153 | 51 / 13 |
-| Wing | 128,636 | 20 / 21 / 20 / 21 | 1,286 / 1,206 | 182 / 121 | 848 / 720 | 175 / 50 |
-| Wing | 328,700 | 26 / 27 / 26 / 27 | 4,365 / 4,122 | 552 / 383 | 2,718 / 2,810 | 501 / 142 |
+| Sphere | 5,120 | 3 | 8 / 7 | 3 / 2 | 9 / 5 | 6 / 1 |
+| Sphere | 20,480 | 3 | 24 / 20 | 8 / 3 | 26 / 14 | 16 / 2 |
+| Sphere | 81,920 | 3 | 106 / 87 | 28 / 9 | 138 / 78 | 57 / 7 |
+| Wing | 12,476 | 14 | 58 / 50 | 19 / 12 | 62 / 45 | 20 / 7 |
+| Wing | 37,244 | 16 | 251 / 226 | 49 / 30 | 192 / 153 | 51 / 13 |
+| Wing | 128,636 | 21 | 1,240 / 1,140 | 176 / 116 | 848 / 720 | 175 / 50 |
+| Wing | 328,700 | 27 | 4,234 / 4,008 | 515 / 366 | 2,718 / 2,810 | 501 / 142 |
 
 The Apple M4 Max has 12 performance cores (the CPU backend's threads) and 40 GPU cores. The
 c7i.8xlarge has 32 vCPUs (AVX-512). The L40S ran in a g6e.xlarge, whose 4 vCPUs only do the setup
@@ -186,12 +186,12 @@ wings and at most 1.4e-4 about the spheres. NVIDIA GPUs sort the points themselv
 
 | Case | Panels | M4 Max, CPU | M4 Max, GPU | c7i.8xlarge, CPU | L40S, GPU |
 |---|---:|---:|---:|---:|---:|
-| Sphere | 20,480 | 30 | 9 | 57 | 18 |
-| Sphere | 81,920 | 36 | 8 | 66 | 19 |
-| Sphere | 327,680 | 56 | 16 | 92 | 24 |
-| Wing | 37,244 | 34 | 10 | 56 | 12 |
-| Wing | 128,636 | 43 | 15 | 66 | 23 |
-| Wing | 328,700 | 60 | 28 | 83 | 29 |
+| Sphere | 20,480 | 29 | 7 | 57 | 18 |
+| Sphere | 81,920 | 35 | 7 | 66 | 19 |
+| Sphere | 327,680 | 55 | 15 | 92 | 24 |
+| Wing | 37,244 | 32 | 10 | 56 | 12 |
+| Wing | 128,636 | 38 | 14 | 66 | 23 |
+| Wing | 328,700 | 56 | 27 | 83 | 29 |
 
 ## Accuracy
 
@@ -252,9 +252,9 @@ converged value than the pressure force along the freestream. `potflow.torch.Flo
 morphing the mesh), and `potflow sensitivity` (the MCP tool `shape_sensitivity`) reports
 coefficients' derivatives and writes their surface sensitivities for ParaView.
 [`examples/optimize`](examples/optimize) twists a wing for least induced drag at fixed lift with
-SciPy or PyTorch, in 6-9 solves, and its loading becomes elliptic. A gradient costs 1.3-2.1 times
+SciPy or PyTorch, in 6-9 solves, and its loading becomes elliptic. A gradient costs 1.3-2.2 times
 a first solve on the M4 Max CPU at 10,000-40,000 panels; on its GPU wings' and plates' cost
-1.2-1.4 times (spheres', whose solves take 3 or 4 iterations, 1.8); on an L40S 0.7-1.0 times. A
+1.2-1.4 times (spheres', whose solves take 3 or 4 iterations, 1.5-1.8); on an L40S 0.7-1.0 times. A
 design step (`Solver.moved`) solves and differentiates as a new solver for the moved mesh would,
 bit for bit, so a design's gradient does not depend on the designs before it. The method, what it
 holds fixed, its accuracy and costs are in [`docs/gradients.md`](docs/gradients.md).

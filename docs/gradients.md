@@ -237,12 +237,12 @@ plates, default options ([`bench/gradient_times.cpp`](../bench/gradient_times.cp
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve |
 |---|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 8 | 7 | 29 | 3.40 |
-| Sphere | 20,480 | 26 | 21 | 56 | 2.14 |
-| Wing | 12,476 | 59 | 50 | 98 | 1.65 |
-| Wing | 37,244 | 302 | 278 | 484 | 1.60 |
-| Plate | 9,216 | 75 | 72 | 107 | 1.43 |
-| Plate | 36,864 | 559 | 531 | 725 | 1.30 |
+| Sphere | 5,120 | 8 | 7 | 25 | 3.33 |
+| Sphere | 20,480 | 24 | 20 | 53 | 2.17 |
+| Wing | 12,476 | 58 | 50 | 81 | 1.41 |
+| Wing | 37,244 | 253 | 225 | 412 | 1.63 |
+| Plate | 9,216 | 71 | 66 | 96 | 1.35 |
+| Plate | 36,864 | 511 | 493 | 655 | 1.28 |
 
 The adjoint solve takes about as many iterations as the solve (spheres converge in 3, so the shape
 pass's fixed cost shows there). Further objectives of the same solve add a shape pass each, not a
@@ -260,12 +260,12 @@ dense flow fields, a CPU backend takes the flow field's terms.) On the M4 Max's 
 
 | Case | Panels | First solve, ms | Repeat solve, ms | Gradient, ms | / first solve |
 |---|---:|---:|---:|---:|---:|
-| Sphere | 5,120 | 6 | 4 | 10 | 1.75 |
-| Sphere | 20,480 | 9 | 4 | 17 | 1.83 |
-| Wing | 12,476 | 24 | 15 | 34 | 1.41 |
-| Wing | 37,244 | 56 | 34 | 66 | 1.17 |
-| Plate | 9,216 | 25 | 19 | 35 | 1.37 |
-| Plate | 36,864 | 83 | 66 | 105 | 1.26 |
+| Sphere | 5,120 | 4 | 2 | 5 | 1.54 |
+| Sphere | 20,480 | 8 | 3 | 14 | 1.78 |
+| Wing | 12,476 | 19 | 12 | 24 | 1.22 |
+| Wing | 37,244 | 48 | 30 | 65 | 1.34 |
+| Plate | 9,216 | 24 | 18 | 32 | 1.37 |
+| Plate | 36,864 | 81 | 66 | 106 | 1.30 |
 
 On NVIDIA GPUs (CUDA) all of it runs on the GPU in the same way, the flow field's walk a warp per
 32 points, and every sum is in a fixed order there too, so a gradient repeats bit for bit. On an
