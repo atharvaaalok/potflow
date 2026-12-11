@@ -538,10 +538,10 @@ def chart_crm(runs, theme, level="4") -> None:
             ax.plot([xi], [lo], marker="v", color=color, markersize=6, clip_on=False)
             ax.annotate(f"{yi:.1f}", (xi, lo), xytext=(0, 7), textcoords="offset points",
                         ha="center", va="bottom", fontsize=8.5, color=color)
-        if tag:  # its in-range points end at alpha 0: label it below its first segment
-            ax.annotate(label + ": off the scale\nfrom 2 degrees on", (x[0], y[0]),
-                        xytext=(4, -12), textcoords="offset points", va="top", fontsize=8.5,
-                        color=color)
+        if tag:  # its in-range points end at alpha 0: label it right of its last marker
+            ax.annotate(label + ":\noff the scale from 2 degrees on", (x[-1], lo),
+                        xytext=(12, 4), textcoords="offset points", va="bottom", ha="left",
+                        fontsize=8.5, color=color)
             continue
         j = int(np.flatnonzero(inside)[-1])
         ax.annotate(label, (x[j], y[j]), xytext=(6, 0), textcoords="offset points",
@@ -565,20 +565,26 @@ def helmbold(mach, aspect=9.0, sweep_half_chord=32.5, kappa=1.0) -> float:
 
 
 def chart_convergence(runs, theme, family="aircraft") -> None:
-    """CL against panels for one case, on both machines: how it settles."""
+    """CL against panels for one case: the L40S's line, the c7i's runs as rings around its dots
+    (their lifts agree to six digits, so a second line would hide under the first)."""
     fig, ax, th = _axes(theme, size=(7.2, 3.2))
     _panels_axis(ax, th)
     ax.set_ylabel("Lift coefficient", color=th["ink2"], fontsize=9)
     for backend in ("cuda", "cpu"):
         pts = sorted((r["panels"], r["CL"]) for r in runs if r["family"] == family
                      and r["backend"] == backend and r["status"] == "ok" and not r["tag"])
-        if pts:
-            x, y = np.array(pts).T
-            ax.plot(x, y, "-o", color=th[backend], linewidth=1.4, markersize=5,
-                    label=MACHINES[backend], zorder=3 if backend == "cuda" else 2)
-            ax.annotate(f"{y[-1]:.4f}", (x[-1], y[-1]), xytext=(8, 0),
+        if not pts:
+            continue
+        x, y = np.array(pts).T
+        if backend == "cuda":
+            ax.plot(x, y, "-o", color=th[backend], linewidth=1.4, markersize=5, zorder=3)
+            ax.annotate(f"{y[-1]:.4f}", (x[-1], y[-1]), xytext=(10, 0),
                         textcoords="offset points", va="center", fontsize=9, color=th["ink"])
-    _legend(ax, th, [_dot(th, b, MACHINES[b]) for b in ("cuda", "cpu")])
+        else:
+            ax.plot(x, y, "o", markerfacecolor="none", markeredgecolor=th[backend],
+                    markeredgewidth=1.4, markersize=10, zorder=4)
+    _legend(ax, th, [_dot(th, "cuda", MACHINES["cuda"]),
+                     _dot(th, "cpu", MACHINES["cpu"] + ", the same lift", hollow=True)])
     _save(fig, f"convergence-{family}", theme)
 
 
