@@ -22,12 +22,13 @@ package was named potflow.
 
 The report is kept as written. Measurements while building changed some choices:
 
-- **No dense LU tier.** Every size is solved matrix-free with GMRES. Below 5,000 panels on Apple
-  GPUs, 6,000 on CPUs and 30,000 on NVIDIA GPUs, every panel is summed directly; above that, a
-  Cartesian Taylor treecode (order 4, opening angle 0.4) is used rather than a barycentric
+- **No dense LU tier.** Every size is solved matrix-free with GMRES. Below 6,000 panels every
+  panel is summed directly, on every backend, so that all solve the same discrete problem; above
+  that, a Cartesian Taylor treecode (order 4, opening angle 0.4) is used rather than a barycentric
   Lagrange treecode or an FMM.
-- **Preconditioning:** a near-field incomplete LU in nested-dissection order (CPUs, Apple GPUs)
-  and restricted additive Schwarz with dense blocks (NVIDIA GPUs), not block-Jacobi.
+- **Preconditioning:** restricted additive Schwarz with dense blocks on every backend, not
+  block-Jacobi; a near-field incomplete LU in nested-dissection order where the blocks would not
+  fit in memory.
 - **CPU code:** our own SIMD kernels for NEON, AVX2 and AVX-512, and our own thread pool, rather
   than Highway and OpenMP (so the Python wheels carry no OpenMP runtime).
 - **Metal:** an Objective-C++ host, with the kernels compiled at run time from embedded source,
