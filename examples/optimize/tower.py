@@ -195,7 +195,7 @@ def main() -> None:
         round_ = circle.evaluate(np.zeros(n), rose)
         first = tower.evaluations
         t0 = time.perf_counter()
-        history = []
+        history, iterates = [], [np.zeros(n)]
 
         def fun(x):
             r = tower.evaluate(x, rose)
@@ -207,12 +207,14 @@ def main() -> None:
             bounds=[(-MOVE, MOVE)] * n, method="SLSQP",
             constraints=[{"type": "eq", "fun": lambda x: tower.evaluate(x, rose)["area"],
                           "jac": lambda x: tower.evaluate(x, rose)["darea"]}],
-            options={"ftol": 1e-7, "maxiter": 200})
+            options={"ftol": 1e-7, "maxiter": 200},
+            callback=lambda xk: iterates.append(np.copy(xk)))
         seconds = time.perf_counter() - t0
         best = tower.evaluate(result.x, rose)
         v = tower.vertices(result.x)
         arrays[f"vertices_{name}"] = v
         arrays[f"x_{name}"] = result.x
+        arrays[f"iterates_{name}"] = np.array(iterates)
         inside = np.max(np.abs(grid[:, :2]), axis=1) > HALF + MOVE + 0.5
         for label, verts in (("square", tower.v0), ("circle", arrays["circle"]),
                              (f"best_{name}", v)):

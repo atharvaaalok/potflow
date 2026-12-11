@@ -207,7 +207,7 @@ def main() -> None:
     for name, bounds in stages:
         first, seconds = plane.evaluations, plane.seconds
         t0 = time.perf_counter()
-        history = []
+        history, iterates = [], [np.copy(x0)]
 
         def objective(x):
             r = plane.evaluate(x)
@@ -216,13 +216,15 @@ def main() -> None:
 
         result = minimize(objective, x0, jac=lambda x: 100 * plane.evaluate(x)["dCDi"],
                           bounds=bounds, constraints=constraints, method="SLSQP",
-                          options={"ftol": 1e-6, "maxiter": 80})
+                          options={"ftol": 1e-6, "maxiter": 80},
+                          callback=lambda xk: iterates.append(np.copy(xk)))
         x0 = result.x
         r = plane.evaluate(result.x)
         loads = spanwise_lift(plane, r, result.x[0], bins)
         arrays[f"wing_{name}"], arrays[f"tail_{name}"] = loads["wing"], loads["tail"]
         arrays[f"cp_{name}"] = np.asarray(r["result"].cp)
         arrays[f"vertices_{name}"] = plane.vertices(result.x)
+        arrays[f"iterates_{name}"] = np.array(iterates)
         cases[name] = {"x": list(result.x), "CL": r["CL"], "CDi": r["CDi"], "CMy": r["CMy"],
                        "e": r["CL"] ** 2 / (math.pi * 13.0**2 / AREA * r["CDi"]),
                        "iterations": int(result.nit), "solves": plane.evaluations - first,

@@ -154,10 +154,13 @@ def optimize(wing: Wing, beta: float, x0, moment_limit):
     scale = 1 / wing.evaluate(x0, beta)["Di"]
     start = wing.evaluations
     t0 = time.perf_counter()
+    iterates = [np.copy(x0)]
     result = minimize(lambda x: scale * wing.evaluate(x, beta)["Di"], x0,
                       jac=lambda x: scale * wing.evaluate(x, beta)["dDi"],
                       constraints=constraints, method="SLSQP",
-                      options={"ftol": 1e-6, "maxiter": 60})
+                      options={"ftol": 1e-6, "maxiter": 60},
+                      callback=lambda xk: iterates.append(np.copy(xk)))
+    result.iterates = np.array(iterates)
     return result, wing.evaluations - start, time.perf_counter() - t0
 
 
@@ -188,6 +191,7 @@ def main() -> None:
         arrays[f"eta_{beta}"], arrays[f"lift_{beta}"] = eta, lift / lift[0]
         arrays[f"eta_theory_{beta}"], arrays[f"gamma_theory_{beta}"] = eta_t, gamma_t
         arrays[f"vertices_{beta}"], arrays[f"cp_{beta}"] = r["vertices"], r["cp"]
+        arrays[f"iterates_{beta}"] = result.iterates
         print(f"span x{beta:.1f}: induced drag {r['Di'] / d_ell:.4f} of the elliptic wing's "
               f"(lifting line {theory:.4f}), root moment {r['Mroot'] / limit:.4f} of its, "
               f"lift off by {r['L'] / wing.lift_target - 1:+.1e}; {result.nit} iterations, "

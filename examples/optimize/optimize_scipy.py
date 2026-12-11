@@ -1,6 +1,7 @@
 """Least induced drag at CL 0.4 by twist, with SciPy's SLSQP and potflow's gradients.
 
     python optimize_scipy.py            # prints the iterations; writes output/loading_scipy.png
+                                        # and the iterates, output/twist/iterates.npz
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     scale = 1e3  # CDi in tenths of a count
+    iterates = [x0.copy()]
     result = minimize(
         lambda x: scale * design.evaluate(x)["CDi"],
         x0,
@@ -34,6 +36,7 @@ def main() -> None:
                       "jac": lambda x: design.evaluate(x)["dCL"]}],
         method="SLSQP",
         options={"ftol": 1e-5, "maxiter": 60},
+        callback=lambda xk: iterates.append(np.copy(xk)),
     )
     seconds = time.perf_counter() - t0
     best = design.evaluate(result.x)
@@ -44,6 +47,9 @@ def main() -> None:
     print(f"{result.nit} iterations, {design.evaluations} solves and gradients, {seconds:.1f} s "
           f"({result.message})")
     plot(design, x0, start, result.x, best, "scipy")
+    out = Path(__file__).parent / "output" / "twist"
+    out.mkdir(parents=True, exist_ok=True)
+    np.savez(out / "iterates.npz", x=np.array(iterates))  # for render.py
 
 
 def plot(design, x0, start, x, best, tag: str) -> None:

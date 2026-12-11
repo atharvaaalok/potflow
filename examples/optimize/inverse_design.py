@@ -65,6 +65,20 @@ def camber_thickness(vertices, x):
     return (zu + zl) / 2, zu - zl
 
 
+def lattice(v0) -> FFD:
+    """The design's lattice: DEGREE + 1 control stations across the chord."""
+    return FFD(v0, lower=(-0.02, -SPAN / 2 - 0.01, -0.1),
+               upper=(CHORD + 0.02, SPAN / 2 + 0.01, 0.1), shape=(DEGREE, 1, 1))
+
+
+def deform(ffd: FFD, x):
+    """The vertices for x: (DEGREE, 2) vertical moves of the lower and upper control rows but the
+    trailing edge's, the same at both span ends (so along the whole span)."""
+    x = jnp.concatenate([x, jnp.zeros((1, 2))])
+    dz = jnp.broadcast_to(x[:, None, :], (DEGREE + 1, 2, 2))
+    return ffd(jnp.zeros(ffd.control_shape).at[..., 2].set(dz))
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     target_mesh = potflow.shapes.naca_wing("2412", CHORD, SPAN, CHORDWISE, SPANWISE)
@@ -77,21 +91,12 @@ def main() -> None:
     cp_target = jnp.asarray(np.asarray(target.cp))
 
     v0 = np.asarray(start_mesh.vertices)
-    ffd = FFD(v0, lower=(-0.02, -SPAN / 2 - 0.01, -0.1), upper=(CHORD + 0.02, SPAN / 2 + 0.01, 0.1),
-              shape=(DEGREE, 1, 1))
+    ffd = lattice(v0)
     flow = Flow(start_mesh)
     fj = jnp.asarray(faces)
 
-    def vertices_of(x):
-        # x: (DEGREE, 2) vertical moves of the lower and upper control rows but the trailing
-        # edge's, the same at both span ends (so along the whole span).
-        x = jnp.concatenate([x, jnp.zeros((1, 2))])
-        dz = jnp.broadcast_to(x[:, None, :], (DEGREE + 1, 2, 2))
-        d = jnp.zeros(ffd.control_shape).at[..., 2].set(dz)
-        return ffd(d)
-
     def loss(x):
-        v = vertices_of(STEP * x.reshape(DEGREE, 2))
+        v = deform(ffd, STEP * x.reshape(DEGREE, 2))
         out = flow(v, velocity=velocity())
         a = face_areas(v, fj)
         return jnp.sum(a * (out.cp - cp_target) ** 2) / jnp.sum(a)
@@ -109,11 +114,13 @@ def main() -> None:
     start_loss = fun(x0)[0]
     history.clear()
     t0 = time.perf_counter()
+    iterates = [x0.copy()]
     result = minimize(fun, x0, jac=True, method="L-BFGS-B",
-                      options={"maxiter": 200, "ftol": 1e-14, "gtol": 1e-12})
+                      options={"maxiter": 200, "ftol": 1e-14, "gtol": 1e-12},
+                      callback=lambda xk: iterates.append(np.copy(xk)))
     seconds = time.perf_counter() - t0
     x = STEP * result.x.reshape(DEGREE, 2)
-    v = np.asarray(vertices_of(jnp.asarray(x)))
+    v = np.asarray(deform(ffd, jnp.asarray(x)))
     final = potflow.Solver(potflow.Mesh(v, faces)).solve(velocity=tuple(np.asarray(velocity())))
 
     stations = np.linspace(0.02, 0.98, 49)
@@ -139,7 +146,7 @@ def main() -> None:
              cp_target=np.asarray(target.cp), cp_start=np.asarray(
                  potflow.Solver(start_mesh).solve(velocity=tuple(np.asarray(velocity()))).cp),
              cp_final=np.asarray(final.cp), target_vertices=np.asarray(target_mesh.vertices),
-             start_vertices=v0)
+             start_vertices=v0, iterates=STEP * np.array(iterates))
     print(f"{len(faces)} panels, {x.size} variables: loss {start_loss:.3e} -> {result.fun:.3e} "
           f"in {result.nit} iterations, {result.nfev} solves with gradients, {seconds:.1f} s "
           f"({result.message})")
