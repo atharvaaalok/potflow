@@ -9,8 +9,9 @@ the answer, the optimizer finds it.
 |---|---|---:|---|---:|---:|---:|
 | `optimize_scipy.py`, `optimize_torch.py` | wing twist for elliptic loading | 4 | CL, CDi | 3,164 | 9 | 0.7 s |
 | `inverse_design.py` | airfoil from its pressures (JAX) | 16 | Cp of every face | 4,796 | 75 | 19 s |
+| `bending_moment.py` | span and twist at a given root bending moment (PyTorch) | 6 | CDi, lift, a bending moment written in PyTorch | 6,236 | 54 | 12 s |
 
-Solves are designs, each with its gradients; times are on an Apple M4 Max, the first on
+Solves are designs, each with its gradients; times are on an Apple M4 Max, the first and third on
 its CPU backend, the second on its GPU (Metal).
 
 ```sh
@@ -97,3 +98,41 @@ its thickness within 5e-5. The rest is the lattice's: its best geometric fit to 
 within 2.4e-4) matches the pressures a hundred times worse (1.9e-4), since the pressures near the
 nose answer strongly to small changes of shape; among the lattice's shapes, the one found is
 where the pressures match best. The target comes from the same solver on the same panels.
+
+## Span for loading, at a given root bending moment (PyTorch)
+
+An elliptically loaded wing has the least induced drag for its lift and span. A longer wing
+carrying the same lift could do better, but its root bending moment, and so its structure's
+weight, would grow. R. T. Jones (NACA TN 2249, 1950) asked what loading gives the least induced
+drag for a given lift and a given root bending moment: one that carries less lift near the tips,
+on a longer span. Lifting-line theory puts the drag 12% below the elliptic wing's at 10% more
+span and 15% below at 20%, with little more to gain beyond (`lifting_line` in the script works
+it out).
+
+A rectangular wing (NACA 0012, aspect ratio 8, 6,236 panels) is first twisted for the least
+induced drag at CL 0.4: its nearly elliptic loading's root bending moment is the limit. Then the
+wing is stretched to 1.1, 1.2 and 1.3 times its span (the chord kept), and at each span SLSQP
+optimizes the angle of attack and the twist at 5 stations again, for the least induced drag at
+the same lift with a root bending moment no larger. The root bending moment is not one of the
+solver's outputs: it is written in PyTorch from the faces' pressures and positions (each face's
+lift times its distance from the root), and autograd takes its gradient through the solve
+(`potflow.torch.Flow`) and the lattice.
+
+```sh
+python bending_moment.py
+```
+
+| Span | Induced drag, of the elliptic wing's | Lifting-line theory | Solves | Time |
+|---:|---:|---:|---:|---:|
+| 1.0 | 1 (the reference) | 1 | 16 | 2.9 s |
+| 1.1 | 0.8827 | 0.8811 | 15 | 3.1 s |
+| 1.2 | 0.8522 | 0.8488 | 15 | 3.5 s |
+| 1.3 | 0.8497 | 0.8438 | 8 | 2.1 s |
+
+Each optimum carries the same lift (to 5e-7) with the same root bending moment as the elliptic
+wing, and its loading has Jones's shape to within 0.02 of the root's at every station, falling
+more steeply toward the tips as the span grows. The panel method's wing is not lifting-line
+theory's: its aspect ratio of 8 to 10.4, its thickness and its Trefftz-plane drag on a 64-panel
+span keep the two drags within 0.7%. The drag is nearly flat along some combinations of the
+stations' twist: at the elliptic wing's span, designs whose stations differ by a degree have the
+same drag to a few parts in a million.
