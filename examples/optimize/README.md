@@ -1,4 +1,28 @@
-# Optimize: a wing's twist for least induced drag
+# Optimize: design with potflow's gradients
+
+Design problems, from simple to complex, each solved by an off-the-shelf optimizer driven by
+potflow's gradients. A design's gradient costs one adjoint solve (about one more solve), whatever
+the number of design variables, and every objective of one solve shares it. Where theory knows
+the answer, the optimizer finds it.
+
+| Script | Design | Variables | Objective, through | Panels | Solves | Time |
+|---|---|---:|---|---:|---:|---:|
+| `optimize_scipy.py`, `optimize_torch.py` | wing twist for elliptic loading | 4 | CL, CDi | 3,164 | 9 | 0.7 s |
+| `inverse_design.py` | airfoil from its pressures (JAX) | 16 | Cp of every face | 4,796 | 75 | 19 s |
+
+Solves are designs, each with its gradients; times are on an Apple M4 Max, the first on
+its CPU backend, the second on its GPU (Metal).
+
+```sh
+pip install -r requirements.txt       # besides potflow: scipy, torch, jax, matplotlib
+python optimize_scipy.py              # each writes its results under output/
+```
+
+The solves run in single precision on the fast backends, which makes objectives smooth to about
+1e-6 of their size: optimizer tolerances much below that only add iterations, spent wandering in
+the rounding.
+
+## A wing's twist for least induced drag
 
 A rectangular wing of aspect ratio 8 (NACA 0012, 3,164 panels) must lift at CL 0.4 with the least
 induced drag. Lifting-line theory says how: twist it so that its spanwise loading is elliptic.
@@ -13,7 +37,6 @@ Each design's solver is a step from the last one's (`Solver.moved`), whose adjoi
 from the last design's solution.
 
 ```sh
-pip install scipy torch matplotlib    # besides potflow; or: pip install -r requirements.txt
 python optimize_scipy.py              # SLSQP with CL = 0.4 as a constraint
 python optimize_torch.py              # PyTorch: potflow.torch.Flow, L-BFGS (below)
 ```
@@ -50,6 +73,27 @@ other angles of attack, L-BFGS ends anywhere along it, with the same drag to 1e-
 differing by up to 0.3°.
 
 `wing.py` holds the problem both optimizers share: the mesh, the lattice and its twist modes, and
-`Design.evaluate`, which returns CL, CDi and their gradients for a design. The solves run in float
-on the CPU backend, which makes the objective smooth to about 1e-6: optimizer tolerances much
-below that only add iterations.
+`Design.evaluate`, which returns CL, CDi and their gradients for a design.
+
+## An airfoil from its pressures (JAX)
+
+Inverse design: a designer specifies the pressures, the optimizer finds the shape. The target is
+the pressure coefficient on each face of a NACA 2412 wing (aspect ratio 8, 4,796 panels) at 3°;
+the design starts from a symmetric NACA 0012 wing with the same panels. A lattice of 9 control
+points above the section and 9 below moves them up and down, alike along the span (16 variables:
+the two at the trailing edge stay put, since moving the whole wing up changes no pressure).
+L-BFGS-B minimizes the area-weighted mean square of the faces' Cp differences, whose gradient
+`jax.value_and_grad` takes through the lattice and the solve (`potflow.jax.Flow`), under
+`jax.jit`.
+
+```sh
+python inverse_design.py
+```
+
+In 53 iterations (75 solves with gradients, 19 s) the mismatch falls from 1.4e-2 to 1.7e-6, an
+rms Cp error of 0.0013. The recovered section has a maximum camber of 2.14% of the chord at 42%
+(NACA 2412: 2.00% at 40%); its camber is within 0.0014 of the chord of the 2412's everywhere and
+its thickness within 5e-5. The rest is the lattice's: its best geometric fit to the 2412 (camber
+within 2.4e-4) matches the pressures a hundred times worse (1.9e-4), since the pressures near the
+nose answer strongly to small changes of shape; among the lattice's shapes, the one found is
+where the pressures match best. The target comes from the same solver on the same panels.
