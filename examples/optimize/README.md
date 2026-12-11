@@ -1,9 +1,9 @@
 # Optimize: design with potflow's gradients
 
-Design problems, from simple to complex, each solved by an off-the-shelf optimizer driven by
-potflow's gradients. A design's gradient costs one adjoint solve (about one more solve), whatever
-the number of design variables, and every objective of one solve shares it. Where theory knows
-the answer, the optimizer finds it.
+Five design problems, from a wing's twist to a whole trimmed aircraft, each solved by an
+off-the-shelf optimizer driven by potflow's gradients. A design's gradient costs one adjoint
+solve (about one more solve), whatever the number of design variables, and every objective of
+one solve shares it. Where theory knows the answer, the optimizer finds it.
 
 | Script | Design | Variables | Objective, through | Panels | Solves | Time |
 |---|---|---:|---|---:|---:|---:|
@@ -11,12 +11,13 @@ the answer, the optimizer finds it.
 | `inverse_design.py` | airfoil from its pressures (JAX) | 16 | Cp of every face | 4,796 | 75 | 19 s |
 | `bending_moment.py` | span and twist at a given root bending moment (PyTorch) | 6 | CDi, lift, a bending moment written in PyTorch | 6,236 | 54 | 12 s |
 | `tower.py` | a tower's plan for calmer streets, over a wind rose | 50 | the wind at 72 points, 8 directions | 6,560 | 115 | 35 s |
+| `aircraft.py` | a whole aircraft's twist and tailplane, trimmed | 6 | CL, CDi, Cm | 81,558 | 32 | 24 s |
 
 Solves are designs, each with its gradients; times are on an Apple M4 Max, the first and third on
 its CPU backend, the others on its GPU (Metal).
 
 ```sh
-pip install -r requirements.txt       # besides potflow: scipy, torch, jax, matplotlib
+pip install -r requirements.txt       # besides potflow: scipy, torch, jax, matplotlib, gmsh
 python optimize_scipy.py              # each writes its results under output/
 ```
 
@@ -169,3 +170,36 @@ its area, for the circle. The lattice's circle is not exact, hence its 0.13% gap
 rose the plan stretches 8% along the prevailing wind (35.1 m by 32.6 m), which beats the circle
 slightly. Potential flow has no separation: this is the speed-up of the flow around the tower,
 not the wake behind it or the downwash down its windward face.
+
+## A whole aircraft, trimmed (GPU)
+
+The gallery's light transport (`examples/gallery`: a 12 m fuselage, a 13 m swept, tapered wing
+with dihedral and washout and a conventional tail; 81,558 panels) cruises at CL 0.5 with its
+centre of gravity 10% of the reference chord ahead of its neutral point. SLSQP minimizes the
+induced drag with CL = 0.5 and Cm = 0 about the centre of gravity as constraints, over the angle
+of attack, the wing's twist at four stations on each side (left and right alike; the root's, at
+the fuselage, fixed) and the tailplane's setting (each half rotated outboard of the fuselage,
+blended into its root): four lattices. One adjoint solve gives the gradients of CL, CDi and Cm
+(`potflow.coefficient_gradients`). The script meshes the aircraft with the gallery's gmsh code
+on its first run.
+
+```sh
+python aircraft.py
+```
+
+| | Trimmed | Optimized |
+|---|---:|---:|
+| Angle of attack | 3.648° | 2.029° |
+| Wing twist added, root to tip | 0 | about +2° from 1.6 m to 5.9 m out, -0.9° at the tip |
+| Tailplane setting | -1.655° | -0.739° |
+| CL, Cm | 0.5000, 0 | 0.5000, 0 |
+| CDi | 0.009170 | 0.008793 (-4.1%) |
+| Span efficiency (Trefftz plane) | 0.935 | 0.975 |
+| Solves with gradients | 6 (4.6 s) | 26 (19.4 s) |
+
+The optimizer raises the wing's incidence on the fuselage by about 2° (a plateau of added twist
+from 1.6 m out), flies the aircraft 1.6° flatter, and moves the wing's lift outboard, nearer the
+ellipse. Trim follows: flying the fuselage flatter lowers its nose-up moment, and the lift moved
+outboard sits aft on the swept wing, so the tailplane's small upload (1.1% of the lift) becomes a
+small download (0.6%). At 0.75 s a design on the M4 Max's GPU, an aircraft of 81,558 panels is
+designed in 24 s.
