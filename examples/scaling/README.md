@@ -11,6 +11,9 @@ python ladder.py cuda all           # every ladder on the GPU (cpu, metal, refer
 python crm_lift.py 4 cuda           # the CRM's lift by region
 python report.py                    # output/results.json, tables.md, docs/scaling/*.svg
 python render.py                    # pictures, from runs made with run.py --save
+python pipeline.py run aircraft 11.3     # the gallery's steps on one case, timed, on the CPU
+python pipeline.py render aircraft 11.3  # its pictures, in a process of their own
+python pipeline.py table                 # the table of every case timed so far
 ```
 
 | File | What it does |
@@ -24,6 +27,7 @@ python render.py                    # pictures, from runs made with run.py --sav
 | `crm_lift.py` | The CRM's lift by region against angle of attack |
 | `report.py` | The tables and charts, from the runs' records only |
 | `render.py` | The pictures |
+| `pipeline.py` | Every step of the gallery's pipeline, timed: meshing, solving, files, pictures |
 
 Meshes of millions of panels take minutes and tens of GB to build. Every output goes to
 `output/`, which git ignores.
