@@ -55,6 +55,44 @@ mesh to forces. At millions of panels a quarter to two thirds of the GPU's time 
 work before the GPU starts: repairing the mesh and building its wakes. On the 21-million-panel
 sphere those take 18 of its 28 s. On the c7i the solve itself dominates.
 
+**From CAD to pictures.** potflow is one step of a run. Below, every step the
+[gallery](../examples/gallery) takes, timed on the c7i with potflow on its CPU
+([`pipeline.py`](../examples/scaling/pipeline.py)): build the mesh, solve, write the files,
+render the pictures. The 82k-panel aircraft is the gallery's own. Seconds, one run each.
+
+| Step | Program | Aircraft, 82k | Aircraft, 6.4M | CRM, 8.7M | Wing, 21.0M |
+|---|---|--:|--:|--:|--:|
+| Build or import the shapes, fuse them | gmsh (OpenCASCADE) | 2.3 | 2.3 | 53 | — |
+| Triangulate | gmsh | 5.9 | 700 | 193 | — |
+| Collect the triangles | gmsh, NumPy | <0.1 | 3.5 | 174 | — |
+| Build the wing mesh | potflow | — | — | — | 8.4 |
+| Write the mesh file (STL) | NumPy | <0.1 | 1.7 | 2.4 | 4.7 |
+| Repair, build wakes | potflow | <0.1 | 6.8 | 17 | 15 |
+| Solve | potflow | 0.6 | 132 | 211 | 417 |
+| Write the surface file | potflow | <0.1 | 1.0 | 1.3 | 3.2 |
+| Flow field: find the points inside the body | NumPy | 1.0 | 2.9 | 3.6 | 6.5 |
+| Flow field: velocities | potflow | 0.6 | 1.2 | 2.2 | 2.5 |
+| Write the flow-field file | PyVista (VTK) | 4.0 | 4.0 | 4.1 | 4.0 |
+| Read the files back | PyVista (VTK) | 1.5 | 2.9 | 3.7 | 3.6 |
+| Render the 3D views | PyVista (VTK) | 1.1 | 30 | 45 | 32 |
+| Lay out the figures | Matplotlib | 2.4 | 26 | 2.4 | 3.4 |
+| **Total** | | **20** | **915** | **712** | **500** |
+| Meshing | | 42% | 77% | 59% | 2% |
+| potflow | | 6% | 15% | 32% | 87% |
+| Files and pictures | | 51% | 7% | 9% | 11% |
+
+- **Meshing from CAD takes longest.** gmsh triangulates the 6.4-million-panel aircraft in 700 s,
+  119 times its time at 82k panels for 78 times the panels, on one core: the gallery does not
+  turn on gmsh's threads. `crm.py` does, and triangulates the larger CRM in 193 s; its own
+  clean-up (closing the trailing edges, collapsing folds) takes 174 s more.
+- **With potflow on the L40S** (21, 40 and 48 s to forces, in [every run](#every-run)), meshing is about 89% of the
+  aircraft's time and 80% of the CRM's, and the 21-million-panel wing's files and pictures take
+  about as long as potflow (55 s and 53).
+- **Files and pictures stay under about a minute.** The flow-field file takes 4 s at every size:
+  it holds the grid's 5.6 million points, not the panels. potflow writes the wing's 1.7 GB
+  surface in 3 s. The pictures are drawn in software here, without a GPU; the aircraft's 26 s of
+  figure layout is one picture that draws its 6.4 million panels as polygons in Matplotlib.
+
 ## The cases
 
 ### Aircraft: settles as it refines
@@ -293,7 +331,11 @@ records. ✗ marks a solve that stopped at its 500-iteration limit.
   alone), `velocity_at` on a million points, and the gradient. Time to forces is repair, geometry
   and the first solve. Peak memory: the process's RSS, and NVML's used memory sampled every
   10 ms.
+- **Outside potflow** ([`pipeline.py`](../examples/scaling/pipeline.py)): another c7i.8xlarge,
+  potflow's CPU backend (the same solver as `d49f720`), the gallery's own steps and drawing code,
+  one run per case. gmsh's triangulation is timed inside the mesh builders; pictures are drawn
+  off screen, in software.
 - **Defaults throughout**: tolerance 1e-6, at most 500 iterations, treecode θ = 0.4. A run is
   converged when it took fewer than 500 iterations and reached the tolerance.
 - **Reproduce**: [`examples/scaling`](../examples/scaling) (`fetch.py`, `mesh.py`, `run.py`,
-  `ladder.py`, `crm_lift.py`, `report.py`, `render.py`).
+  `ladder.py`, `crm_lift.py`, `report.py`, `render.py`, `pipeline.py`).
