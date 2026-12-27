@@ -155,8 +155,8 @@ Incidence vertex_faces(const TriMesh& mesh) {
 // The curve follows mesh edges, whose vertices are moved along the surface onto the plane (by less
 // than half an edge). Further strips of the same strength, one from each of the curve's edges,
 // carry the wake's inner edge along it: they sum to the wake between the curve and the strip's
-// straight inner edge, all in its plane. Gradient stencils do not cross the curve. Where the mesh
-// is too thin across the curve to take the move, the strips leave from just off the surface.
+// straight inner edge, all in its plane. Gradient stencils do not cross the curve. A vertex whose
+// move would spoil a face stays, and its strips leave from just off the surface.
 void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours& nb,
                   Geometry& g, Barriers& barrier) {
     const std::size_t nverts = pos.size(), nf = mesh.num_faces();
@@ -282,8 +282,8 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
         return t / den;
     };
     // Moves the vertices to their targets and relaxes the smooth, free vertices within two rings
-    // of them along their tangent planes (a few Laplacian sweeps). Undoes it all and returns false
-    // if a face would shrink to a fifth or turn by more than 25 degrees.
+    // of them along their tangent planes (a few Laplacian sweeps). Undoes it all if faces would
+    // shrink to a fifth or turn by more than 25 degrees, and returns those.
     auto relax = [&](const std::vector<std::pair<std::uint32_t, Vec3d>>& targets) {
         std::vector<std::uint32_t> ring;
         std::unordered_set<std::uint32_t> in_ring;
@@ -305,6 +305,7 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
             begin = end;
         }
         std::unordered_map<std::uint32_t, Vec3d> before_face;
+        std::vector<std::uint32_t> spoiled;
         for (std::uint32_t v : ring) {
             for (std::uint32_t f : inc.of(v)) {
                 before_face.emplace(f, area_vector(f));
@@ -343,16 +344,18 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
         for (const auto& [f, a0] : before_face) {
             const Vec3d a1 = area_vector(f);
             if (!(norm(a1) > 0.2 * norm(a0) && dot(normalized(a0), normalized(a1)) > cos_smooth)) {
-                for (std::size_t i = 0; i < ring.size(); ++i) {
-                    pos[ring[i]] = before[i];
-                }
-                return false;
+                spoiled.push_back(f);
             }
         }
-        for (const auto& [f, a0] : before_face) {
-            touched.insert(f);
+        for (std::size_t i = 0; !spoiled.empty() && i < ring.size(); ++i) {
+            pos[ring[i]] = before[i];
         }
-        return true;
+        for (const auto& [f, a0] : before_face) {
+            if (spoiled.empty()) {
+                touched.insert(f);
+            }
+        }
+        return spoiled;
     };
 
     for (std::size_t s = 0; s < strips; ++s) {
@@ -479,12 +482,12 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
                     ++q;
                 }
             }
-            // Where the surface runs with the flow, strips from the cut's edges would lie on it:
-            // there its vertices move onto the plane along the surface, within the tangent plane
-            // at smooth vertices, along the crease at a sharp edge's, and the smooth vertices
-            // around them relax along the surface to keep the faces' shapes. Where it faces aft
-            // (a tail cone), the strips leave it at once and the vertices stay. A vertex that
-            // should move but cannot (a corner, a trailing edge's, another cut's) ends the cut.
+            // Strips from the cut's edges would lie on a surface that runs with the flow, or meet
+            // it again behind a facet that faces aft: the vertices move onto the plane along the
+            // surface, within the tangent plane at smooth vertices, along the crease at a sharp
+            // edge's, and the smooth vertices around them relax along the surface to keep the
+            // faces' shapes. One that cannot move (a corner, a trailing edge's, another cut's)
+            // stays where the surface faces aft (the strips leave it at once), else ends the cut.
             std::vector<std::pair<std::uint32_t, Vec3d>> targets;
             std::size_t keep = 1;
             for (; keep < chain.size(); ++keep) {
@@ -494,31 +497,34 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
                     continue;
                 }
                 const Vec3d nu = vertex_normal(u);
-                if (dot(nu, d) > kAft) {
-                    continue;
-                }
-                if (te_uses[u] > 0 || fixed[u]) {
+                const auto step =
+                    te_uses[u] > 0 || fixed[u] ? std::nullopt : surface_step(u, nu, np);
+                if (step) {
+                    targets.emplace_back(u, pos[u] - *step * su);
+                } else if (dot(nu, d) <= kAft) {
                     break;
                 }
-                const auto step = surface_step(u, nu, np);
-                if (!step) {
-                    break;
-                }
-                targets.emplace_back(u, pos[u] - *step * su);
             }
             chain.resize(keep);
             for (std::uint32_t u : chain) {
                 fixed[u] = true;
             }
-            // Where the mesh cannot take the move (a face would shrink or turn over: cells thin
-            // across the cut), the wake's edge runs just off the surface instead, from those
-            // vertices lifted along their normals.
+            // Where a face would shrink or turn over (cells thin across the cut), the vertex
+            // nearest to it stays, until the others can move: one bad face must not undo the join.
+            for (auto spoiled = relax(targets); !spoiled.empty(); spoiled = relax(targets)) {
+                for (std::uint32_t f : spoiled) {
+                    const auto nearest = std::ranges::min_element(targets, {}, [&](const auto& t) {
+                        return norm(pos[t.first] - g.body.centroid[f]);
+                    });
+                    if (nearest != targets.end()) {
+                        targets.erase(nearest);
+                    }
+                }
+            }
             std::vector<Vec3d> at(chain.size());
-            const bool lift = !targets.empty() && !relax(targets);
             for (std::size_t q = 0; q < chain.size(); ++q) {
-                const bool target = std::ranges::any_of(
-                    targets, [&](const auto& t) { return t.first == chain[q]; });
-                at[q] = lift && target ? lifted(chain[q]) : pos[chain[q]];
+                const std::uint32_t u = chain[q];
+                at[q] = std::abs(side(u)) <= 1e-9 * g.length ? pos[u] : off(u);
             }
 
             // The wake's inner edge along the cut: strips of the same strength from its edges,

@@ -165,6 +165,39 @@ std::size_t nearest(const TriMesh& mesh, const Vec3d& p) {
     return best;
 }
 
+// The strips that join the wake of wing_between_walls() to its walls and have width, and how many
+// of them start off the wake's plane (through the trailing edge, x = 1 and z = 0, along the wake).
+// On flat walls the joined wake's edge runs with the flow, and there are none.
+struct Joins {
+    std::size_t strips = 0, off_plane = 0;
+};
+Joins joins(const detail::Geometry& g) {
+    const Vec3d d = g.wake.direction;
+    const auto side = [&](const Vec3d& p) {
+        return std::abs((p.x + g.origin.x - 1) * d.z - (p.z + g.origin.z) * d.x);
+    };
+    Joins j;
+    for (std::size_t s = g.wake.edges.size(); s < g.wake.count(); ++s) {
+        ++j.strips;
+        j.off_plane += std::max(side(g.wake.a[s]), side(g.wake.b[s])) > 1e-9 ? 1 : 0;
+    }
+    return j;
+}
+
+// The walls' panel corners behind the trailing edge that lie on the wake's plane.
+std::size_t on_plane(const detail::Geometry& g) {
+    const Vec3d d = g.wake.direction;
+    std::size_t n = 0;
+    for (std::size_t f = 0; f < g.body.count(); ++f) {
+        for (const Vec3d& v : {g.body.v0[f], g.body.v1[f], g.body.v2[f]}) {
+            const Vec3d p = v + g.origin;
+            n +=
+                std::abs(p.y) > 0.999 && p.x > 1.01 && std::abs((p.x - 1) * d.z - p.z * d.x) < 1e-9;
+        }
+    }
+    return n;
+}
+
 }  // namespace
 
 TEST_CASE("an isolated wing's tips shed free wake edges: nothing to join") {
@@ -191,7 +224,9 @@ TEST_CASE("wakes join the walls a wing spans between: the walls' Cp stays smooth
     wo.attach = false;
     const detail::Geometry loose = detail::build_geometry(repaired, true, wo);
     CHECK(loose.wake.count() == loose.wake.edges.size());
-    CHECK(joined.wake.count() > joined.wake.edges.size());
+    CHECK(on_plane(loose) == 0);
+    CHECK(on_plane(joined) > 40);  // the walls' vertices along the cut, on both walls
+    CHECK(joins(joined).strips == 0);
     CHECK(joined.wake.edges.size() == loose.wake.edges.size());
 
     SolverOptions o;
@@ -248,4 +283,54 @@ TEST_CASE("wakes join walls whose first cells about the root are thin") {
     const double cl = r.force.z / (r.dynamic_pressure * 2);
     CHECK(cl > 0.35);
     CHECK(cl < 0.45);
+}
+
+TEST_CASE("one bad cell on a wall leaves the rest of the wake joined") {
+    // A wall vertex beside the cut is moved nearly onto the edge across from it: that cell would
+    // collapse when the vertices beside it move onto the wake's plane. The whole join used to give
+    // way for it and the wake's edge ran zigzag just off the wall: a light aircraft lost 2% of its
+    // lift to one face in 85,000.
+    TriMesh mesh = wing_between_walls();
+    repair(mesh);
+    const Vec3d where{2, 1, 0.07};
+    const auto u = static_cast<std::uint32_t>(
+        std::ranges::min_element(mesh.vertices, {},
+                                 [&](const Vec3d& v) { return norm(v - where); }) -
+        mesh.vertices.begin());
+    for (const auto& f : mesh.faces) {
+        const auto k = static_cast<std::size_t>(std::ranges::find(f, u) - f.begin());
+        if (k == 3) {
+            continue;
+        }
+        const Vec3d mid = (mesh.vertices[f[(k + 1) % 3]] + mesh.vertices[f[(k + 2) % 3]]) * 0.5;
+        if (mid.x > mesh.vertices[u].x) {
+            mesh.vertices[u] = mesh.vertices[u] + (mid - mesh.vertices[u]) * 0.93;
+            break;
+        }
+    }
+    const double a = 4 * std::numbers::pi / 180;
+    detail::WakeOptions wo;
+    wo.direction = {std::cos(a), 0, std::sin(a)};
+    const Joins j = joins(detail::build_geometry(mesh, true, wo));
+    CHECK(j.off_plane > 0);  // the cell does spoil a move
+    CHECK(j.off_plane <= 4);
+}
+
+TEST_CASE("a dent in a wall leaves the wake joined") {
+    // Each wall falls away by 14 degrees behind the root, then comes back. The vertices that face
+    // aft used to stay off the wake's plane, their strips to leave the wall at once: these met it
+    // again where it comes back (Cp -910 on an aircraft from a coarse STL, and 5% of its lift).
+    TriMesh mesh = wing_between_walls();
+    for (Vec3d& v : mesh.vertices) {
+        if (std::abs(std::abs(v.y) - 1) < 1e-9 && v.x > 1.01) {
+            v.y *= 1 + 0.25 * std::max(0.0, 0.6 - std::abs(v.x - 2.06));
+        }
+    }
+    repair(mesh);
+    const double a = 4 * std::numbers::pi / 180;
+    detail::WakeOptions wo;
+    wo.direction = {std::cos(a), 0, std::sin(a)};
+    const Joins j = joins(detail::build_geometry(mesh, true, wo));
+    CHECK(j.strips > 4);
+    CHECK(j.off_plane == 0);
 }
