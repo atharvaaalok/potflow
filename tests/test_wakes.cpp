@@ -334,3 +334,22 @@ TEST_CASE("a dent in a wall leaves the wake joined") {
     CHECK(j.strips > 4);
     CHECK(j.off_plane == 0);
 }
+
+TEST_CASE("the wake stays joined where its plane grazes a wall") {
+    // The walls lean over, to 65 degrees at the wake's plane, as a fuselage's rounded underside
+    // does. Where the plane met the wall at less than 30 degrees the join used to end, and the
+    // wake's edge ran free along the wall: on NASA's CRM a line of suction behind the wing's root,
+    // Cp -189, that took nearly a fifth of the lift.
+    TriMesh mesh = wing_between_walls(48, 16, 14);
+    const double a = 4 * std::numbers::pi / 180;
+    for (Vec3d& v : mesh.vertices) {
+        const double above = v.z - (v.x - 1) * std::tan(a);  // the wake's plane
+        v.y *= 1 + 0.9 * std::tanh(2.2 / 0.9 * above);
+    }
+    repair(mesh);
+    detail::WakeOptions wo;
+    wo.direction = {std::cos(a), 0, std::sin(a)};
+    const detail::Geometry g = detail::build_geometry(mesh, true, wo);
+    CHECK(joins(g).off_plane == 0);
+    CHECK(on_plane(g) > 40);
+}

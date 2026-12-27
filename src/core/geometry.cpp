@@ -192,6 +192,9 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     };
     const double cos_smooth = std::cos(25 * std::numbers::pi / 180);
     const double kAft = std::sin(10 * std::numbers::pi / 180);
+    // A cut follows the surface where the wake's plane meets it at 8 degrees or more: on a rounded
+    // underside that sweeps up it grazes for a long way before it leaves the body.
+    const double kGrazing = std::cos(8 * std::numbers::pi / 180);
     std::vector<bool> fixed(nverts, false);  // on a cut: stays where it is from then on
     std::unordered_set<std::uint32_t> touched;
     // Adds a strip carrying strip s's wake edge from vertex p to vertex q, for a cut that leaves
@@ -255,11 +258,11 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
     auto surface_step = [&](std::uint32_t v, const Vec3d& nv,
                             const Vec3d& np) -> std::optional<Vec3d> {
         if (smooth_at(v, nv)) {
-            const double c = dot(np, nv), den = 1 - c * c;
-            if (den < 0.25) {
+            const double c = dot(np, nv);
+            if (std::abs(c) > kGrazing) {
                 return std::nullopt;
             }
-            return (np - nv * c) / den;
+            return (np - nv * c) / (1 - c * c);
         }
         const Vec3d na = unit_normal(inc.of(v)[0]);
         Vec3d nb2 = na;
@@ -392,7 +395,7 @@ void attach_wakes(const TriMesh& mesh, std::vector<Vec3d>& pos, const Neighbours
                 return (side(p) >= 0) != (side(q) >= 0);
             };
             auto steep = [&](std::uint32_t f) {  // the plane cuts the face cleanly
-                return std::abs(dot(normalized(area_vector(f)), np)) < 0.95;
+                return std::abs(dot(unit_normal(f), np)) < kGrazing;
             };
             std::uint32_t face = kNone;
             Crossing first{};
