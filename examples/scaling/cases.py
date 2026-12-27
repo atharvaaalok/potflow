@@ -451,11 +451,11 @@ def crm(level: str) -> Case:
     import crm as crm_mesh
 
     v, f, b, ref = crm_mesh.mesh(float(level))
-    # The closed trailing edge's faces meet at 132 to 136 degrees along the outer wing, so the
-    # default 135 misses a few of its edges on the finest meshes: gaps in the wake.
+    # The closed trailing edge's faces meet at as little as 127 degrees along the outer wing, so
+    # the default 135 misses a few of its edges on the finest meshes: gaps in the wake.
     return Case("crm", level, v, f, b, dict(wake_direction=[1.0, 0.0, 0.0],
                                             symmetry_planes=[[[0, 0, 0], [0, 1, 0]]],
-                                            trailing_edge_angle=130.0),
+                                            trailing_edge_angle=120.0),
                 [dict(velocity=_wind(a), mach=m) for m in (0.0, 0.5)
                  for a in (2.0, -2.0, 0.0, 4.0, 6.0)],
                 ref, _plane(*crm_mesh.field_plane()), dict(refine=float(level)))
