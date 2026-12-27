@@ -182,7 +182,7 @@ singular, and real flow separates there.
 |---|---|---|
 | Slat ahead of the main element, 4° and 8° | The slat's wake hits the main element: CL 7.6 (500 iterations), 116 | A residual; no flag that GMRES stopped short |
 | Follower in the leader's wake plane | CL 42 and 429 | Nothing: converged in 20 iterations |
-| The CRM at 8.8 million panels, default trailing-edge angle | Along the closed wing trailing edge the faces meet at as little as 127°, under the 135° test: 25 edges without a wake, CL 0.382 instead of 0.389 (Mach 0.5, 2°). The study uses 120° | Fewer trailing edges in `Stats`, no warning |
+| The CRM at 8.8 million panels, default trailing-edge angle | Along the closed wing trailing edge the faces meet at as little as 127°, under the 135° test: some of its edges shed no wake, CL 0.382 instead of 0.389 (Mach 0.5, 2°). The study uses 120° | Fewer trailing edges in `Stats`, no warning |
 | An earlier closure in `crm.py` folded the horizontal tail's tip (3.9 million panels) | CL 142 at Mach 0 and 2°; at Mach 0.5 the limit on Cp hides it (CL 0.354) | Nothing: converged in 66 iterations |
 | A 10.5-million-panel wing from `shapes.naca_wing` | Its own repair welds the upper and lower surfaces at the trailing edge (gap 3.4e-7 under the weld tolerance 6.1e-7): CL 0.485 instead of 0.310 | `repair` counts 1,804 non-manifold edges, without a warning |
 | 26 million panels on the L40S | Out of GPU memory | An exception: the run is lost |
