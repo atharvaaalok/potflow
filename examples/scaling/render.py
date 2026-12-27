@@ -377,19 +377,6 @@ def crm_3d(level="4"):
                  zoom=1.3), "crm-3d")
 
 
-def crm_afterbody(level="4"):
-    """The afterbody from below and behind, where the wing root's wake runs along the fuselage:
-    the streak of spurious suction beside it."""
-    z = _saved(f"crm-{level}")
-    if z is None:
-        return
-    s = _surface(z)
-    pl = _plotter((2400, 1400))
-    _add_cp(pl, s, 3.0)
-    _wakes(pl, s, (1, 0, 0), 40.0, opacity=0.3)
-    _save(_shoot(pl, (54.0, 14.0, -2.0), (47.0, 1.0, 3.8), zoom=1.0), "crm-afterbody")
-
-
 def formation_maps(levels=("25-2", "49-2")):
     """Plan views: each wing coloured by its lift against the same wing alone (gold more, plum
     less), flow from left to right."""
@@ -428,8 +415,7 @@ def formation_maps(levels=("25-2", "49-2")):
 
 PICTURES = dict(hero=aircraft_hero, filmstrip=aircraft_filmstrip, crossflow=aircraft_crossflow,
                 highlift=highlift_3d, slices=highlift_slices, pair=pair_slices,
-                formation=formation_plan, maps=formation_maps, city=city_pictures, crm=crm_3d,
-                afterbody=crm_afterbody)
+                formation=formation_plan, maps=formation_maps, city=city_pictures, crm=crm_3d)
 
 
 def main(names):

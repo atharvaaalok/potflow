@@ -235,7 +235,7 @@ def tables(runs: list[dict]) -> str:
             i.values()))]) is None]
         if not size:
             continue
-        # The CRM's lift at Mach 0.5, where the Cp floor keeps its afterbody's suction bounded.
+        # The text quotes the CRM's lift at Mach 0.5.
         mach = 0.5 if fam == "crm" else None
         lines += [f"### {FAMILIES[fam]}", "",
                   "| Case | Panels | L40S s | GPU GB | c7i s | RAM GB | Iterations | CL"
@@ -509,49 +509,33 @@ def chart_pair(runs, theme) -> None:
     _save(fig, "pair", theme)
 
 
-def chart_crm(runs, theme, level="4") -> None:
-    """The CRM's lift against angle of attack, by wake model and Mach number."""
+def chart_crm(theme, level="6", mach=0.5) -> None:
+    """The CRM's lift against angle of attack, whole and the wing's share, from crm_lift.py."""
+    path = OUT / "regions" / f"crm-{level}.json"
+    if not path.exists():
+        return
+    rows = [r for r in json.loads(path.read_text())["rows"] if r["mach"] == mach]
+    x = np.array(sorted({r["alpha"] for r in rows}))
+    wing = np.array([sum(r["CL"] for r in rows if r["alpha"] == a and r["region"] == "wing")
+                     for a in x])
+    whole = np.array([sum(r["CL"] for r in rows if r["alpha"] == a) for a in x])
     fig, ax, th = _axes(theme, size=(7.2, 3.8))
     ax.set_xlabel("Angle of attack, degrees", color=th["ink2"], fontsize=9)
-    ax.set_ylabel("Lift coefficient", color=th["ink2"], fontsize=9)
-    lo, hi = -0.2, 0.9
-    series = [("", 0.5, "Body-axis wakes, Mach 0.5", "-", th["ink"]),
-              ("", 0.0, "Body-axis wakes, Mach 0", "--", th["ink"]),
-              ("freestream", 0.0, "Freestream wakes, Mach 0", ":", th["ink2"])]
-    y0 = {}
-    for tag, mach, label, style, color in series:
-        r = next((r for r in runs if r["case"] == f"crm-{level}" and r["backend"] == "cuda"
-                  and r["tag"] == tag and r["status"] == "ok"), None)
-        if r is None:
-            continue
-        pts = sorted((c["alpha"], c["CL"]) for c in r["conditions"] if c["mach"] == mach)
-        x, y = np.array(pts).T
-        if not tag:  # the wing alone's slope, through this curve's point at alpha 0
-            g = np.array([-2.0, 7.0])
-            y0[mach] = float(np.interp(0.0, x, y))
-            ax.plot(g, y0[mach] + helmbold(mach) * np.radians(g), color=th["grid"], linewidth=5,
-                    solid_capstyle="round", zorder=1)
-        inside = (y >= lo) & (y <= hi)
-        ax.plot(x[inside], y[inside], style, color=color, linewidth=1.5, marker="o",
-                markersize=4.5)
-        for xi, yi in zip(x[~inside], y[~inside]):
-            ax.plot([xi], [lo], marker="v", color=color, markersize=6, clip_on=False)
-            ax.annotate(f"{yi:.1f}", (xi, lo), xytext=(0, 7), textcoords="offset points",
-                        ha="center", va="bottom", fontsize=8.5, color=color)
-        if tag:  # its in-range points end at alpha 0: label it right of its last marker
-            ax.annotate(label + ":\noff the scale from 2 degrees on", (x[-1], lo),
-                        xytext=(12, 4), textcoords="offset points", va="bottom", ha="left",
-                        fontsize=8.5, color=color)
-            continue
-        j = int(np.flatnonzero(inside)[-1])
-        ax.annotate(label, (x[j], y[j]), xytext=(6, 0), textcoords="offset points",
-                    va="center", fontsize=8.5, color=color)
-    if 0.5 in y0:
-        ax.annotate("Helmbold–Diederich slope,\nwing alone (wide grey)", (7.0, y0[0.5] +
-                    helmbold(0.5) * math.radians(7.0)), xytext=(4, 2), textcoords="offset points",
-                    ha="left", va="bottom", fontsize=8.5, color=th["ink2"])
-    ax.set_xlim(-2.6, 10.2)
-    ax.set_ylim(lo, hi)
+    ax.set_ylabel(f"Lift coefficient, Mach {mach:g}", color=th["ink2"], fontsize=9)
+    # The slope for the wing alone, through its share at alpha 0.
+    ends = np.array([-2.5, 6.5])
+    ax.plot(ends, np.interp(0.0, x, wing) + helmbold(mach) * np.radians(ends), color=th["grid"],
+            linewidth=7, solid_capstyle="round", zorder=1)
+    for y, style, label, dy in ((whole, "-", "Whole aircraft", 0),
+                                (wing, "--", "The wing's share", -7)):
+        ax.plot(x, y, style, color=th["ink"], linewidth=1.5, marker="o", markersize=4.5)
+        ax.annotate(label, (x[-1], y[-1]), xytext=(16, dy), textcoords="offset points",
+                    va="center", fontsize=8.5, color=th["ink"])
+    ax.annotate("Wide grey: Helmbold–Diederich's\nslope for the wing", (x[-1], wing[-1]),
+                xytext=(16, -28), textcoords="offset points", va="center", fontsize=8.5,
+                color=th["ink2"])
+    ax.set_xlim(-2.8, 9.4)
+    ax.set_ylim(-0.1, 0.9)
     _save(fig, "crm", theme)
 
 
@@ -663,7 +647,7 @@ def main() -> None:
         chart_memory(runs, theme)
         chart_stages(runs, theme, STAGE_CASE)
         chart_pair(runs, theme)
-        chart_crm(runs, theme)
+        chart_crm(theme)
         chart_convergence(runs, theme)
     s = data["summary"]
     for b in ("cuda", "cpu"):
