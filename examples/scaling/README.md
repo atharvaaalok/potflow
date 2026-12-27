@@ -5,6 +5,7 @@ hold. The results are in [`docs/scaling.md`](../../docs/scaling.md).
 
 ```sh
 pip install gmsh pyvista scipy nvidia-ml-py   # beside potflow; nvidia-ml-py on NVIDIA GPUs only
+pip install gmsh==4.15.2            # for the CRM: gmsh 5.0.0 stops at one of its surfaces
 python fetch.py                     # NASA's CRM as STEP, into output/cad
 python mesh.py all                  # every mesh, into output/meshes
 python ladder.py cuda all           # every ladder on the GPU (cpu, metal, reference likewise)

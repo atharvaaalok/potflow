@@ -1,7 +1,8 @@
 """NASA's Common Research Model (wing, body and horizontal tail), meshed with gmsh from the STEP
 file fetch.py downloads.
 
-    python crm.py 1        # meshes it at level 1 and prints what the mesh holds
+    pip install gmsh==4.15.2    # 5.0.0 stops: "Impossible to mesh periodic surface 10"
+    python crm.py 1             # meshes it at level 1 and prints what the mesh holds
 
 The STEP is the full-scale half model (y >= 0) in millimetres, with the nacelle and pylon of the
 wind-tunnel model; meshes are in metres. Making it a closed surface takes four steps here:
