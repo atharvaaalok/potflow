@@ -21,6 +21,7 @@ def _start(name: str) -> None:
         gmsh.finalize()
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.option.setNumber("General.NumThreads", 0)  # every core: gmsh's default is one
     gmsh.model.add(name)
     occ = gmsh.model.occ
 
