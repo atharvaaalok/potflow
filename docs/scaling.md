@@ -10,7 +10,7 @@ L40S and on a 32-vCPU c7i ([method](#method)).
 **Size is not the limit; wakes are.** One L40S solves a 21-million-panel wing in 48 s from mesh to
 forces, a 6.4-million-panel aircraft with its gradient in 42 s, and NASA's Common Research Model
 at 8.7 million panels in 40 s. Time grows a little faster than the panels: 2.6 s per million on
-the L40S, 18 on the c7i. Memory sets the ceiling, about 2.9 GB per million panels on the GPU, so
+the L40S, 19 on the c7i. Memory sets the ceiling, about 2.9 GB per million panels on the GPU, so
 the L40S stops between 21 and 26 million panels with an error: CUDA has no smaller preconditioner
 to fall back on. The c7i falls back to an incomplete LU and solves 26 million panels in 9 minutes, in 55 GB of its 62. Every case whose
 wakes leave the geometry cleanly converged at every size, and the last refinement changed its
