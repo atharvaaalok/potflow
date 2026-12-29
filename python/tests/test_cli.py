@@ -1,6 +1,7 @@
 """The command line and the MCP tools, on a small wing written to STL."""
 
 import asyncio
+import functools
 import json
 import math
 import struct
@@ -69,6 +70,17 @@ def test_compressible(tmp_path, capsys):
     assert "mach" not in run(capsys, "solve", path)
     assert cli.main(["solve", str(path), "--mach", "1.2"]) == 1
     assert "Mach" in json.loads(capsys.readouterr().err)["error"]
+
+
+@pytest.mark.filterwarnings("ignore:potflow")
+def test_unconverged(wing, capsys, monkeypatch):
+    assert run(capsys, "solve", wing, "--alpha", 5)["converged"]
+    monkeypatch.setattr(potflow.tasks, "Solver",
+                        functools.partial(potflow.Solver, max_iterations=2))
+    out = run(capsys, "solve", wing, "--alpha", 5)
+    assert not out["converged"] and "did not converge" in out["warnings"][0]
+    out = run(capsys, "sensitivity", wing, "--alpha", 5, "--area", 5)
+    assert not out["adjoint"]["converged"] and len(out["warnings"]) == 2
 
 
 def test_building_on_the_ground(tmp_path, capsys):

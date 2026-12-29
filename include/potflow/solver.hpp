@@ -76,8 +76,8 @@ struct SolverOptions {
     // Unset: 1, or 2 for the reference backend.
     std::optional<double> preconditioner_radius;
 
-    double tolerance = 1e-6;  // relative residual of the linear solve
-    int max_iterations = 500;
+    double tolerance = 1e-6;   // relative residual of the linear solve
+    int max_iterations = 500;  // a solve that reaches it stops, with Result::converged false
 
     bool repair_mesh = true;  // weld, clean and orient the input before solving
 };
@@ -121,6 +121,11 @@ struct Result {
     double supersonic_fraction = 0;
     int iterations = 0;             // linear-solver iterations
     double residual = 0;            // final relative residual
+    // Whether the linear solve reached SolverOptions::tolerance within max_iterations. If not, the
+    // rest of the result is of an unfinished solution and can be far off: a fault in the mesh (a
+    // trailing edge closed to a knife's, folded faces) or a wake running into a surface is the
+    // usual cause, and more iterations seldom help.
+    bool converged = false;
     Conditions conditions;          // what was solved for
 };
 
@@ -145,6 +150,7 @@ struct Gradient {
     std::vector<Vec3d> points;  // per point of Cotangents::points
     int iterations = 0;         // the adjoint solve's
     double residual = 0;
+    bool converged = false;
 };
 
 // Facts about a solver's problem: all but panels and repair once it has solved or prepare()d. With

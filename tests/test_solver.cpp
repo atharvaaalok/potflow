@@ -236,6 +236,27 @@ TEST_CASE("near-field preconditioning: same lifting solution in far fewer iterat
     CHECK(norm(a.force - b.force) < 1e-5 * norm(a.force));
 }
 
+TEST_CASE("a solve that runs out of iterations says so") {
+    const TriMesh wing = shapes::naca_wing("0012", 1.0, 6.0, 12, 6);
+    SolverOptions o = reference();
+    Conditions c;
+    c.velocity = {1, 0, 0.1};
+    CHECK(Solver(wing, o).solve(c).converged);
+    o.max_iterations = 2;
+    Solver s(wing, o);
+    const std::vector<Conditions> conditions(5, c);  // more than the three unit solves they share
+    const Result r = s.solve(c);
+    CHECK(!r.converged);
+    CHECK(r.iterations == 2);
+    CHECK(r.residual > o.tolerance);
+    for (const Result& q : s.solve_all(conditions)) {
+        CHECK(!q.converged);
+    }
+    Cotangents lift;
+    lift.force = {0, 0, 1};
+    CHECK(!s.gradient({&r, 1}, {&lift, 1})[0].converged);
+}
+
 TEST_CASE("a mesher's wing: Neumann rows at its thin trailing edge keep the preconditioner sound") {
     // Its trailing edge's panels, a mesher's triangles on either surface, nearly cancel in each
     // other's normal-velocity rows: at radius 1 (the GPUs' and CPUs' when their blocks would not

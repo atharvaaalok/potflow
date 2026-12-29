@@ -7,6 +7,8 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstdio>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -138,6 +140,31 @@ std::vector<Field> fields(const nb::dict& d, std::size_t count, const char* what
         out.push_back({name, static_cast<int>(comps), storage.back()});
     }
     return out;
+}
+
+// A RuntimeWarning, at the caller's line, if any of the linear solves behind these results or
+// gradients stopped short of its tolerance.
+template <class T>
+void warn_unconverged(std::span<const T> solved, const char* what) {
+    const T* worst = nullptr;
+    for (const T& s : solved) {
+        if (!s.converged && (!worst || !(s.residual <= worst->residual))) {
+            worst = &s;
+        }
+    }
+    if (!worst) {
+        return;
+    }
+    char text[320];
+    std::snprintf(text, sizeof text,
+                  "potflow: the %s did not converge (relative residual %.1e after %d iterations), "
+                  "so its results can be far off. The usual cause is a fault in the mesh, such as "
+                  "folded faces or a trailing edge closed too thin, or a wake running into a "
+                  "surface.",
+                  what, worst->residual, worst->iterations);
+    if (PyErr_WarnEx(PyExc_RuntimeWarning, text, 1) != 0) {
+        throw nb::python_error();
+    }
 }
 
 }  // namespace
@@ -340,6 +367,9 @@ NB_MODULE(_core, m) {
                 "for; 0 for incompressible flow.")
         .def_ro("iterations", &Result::iterations, "Linear-solver iterations.")
         .def_ro("residual", &Result::residual, "Final relative residual.")
+        .def_ro("converged", &Result::converged,
+                "Whether the linear solve reached its tolerance within max_iterations. If not (a "
+                "RuntimeWarning says so too), the result can be far off.")
         .def_ro("conditions", &Result::conditions, "The condition solved for.");
 
     nb::class_<Cotangents>(
@@ -404,7 +434,9 @@ NB_MODULE(_core, m) {
         .def_rw("density", &Gradient::density, "d(objective)/d(density).")
         .def_rw("mach", &Gradient::mach, "d(objective)/d(Mach number).")
         .def_ro("iterations", &Gradient::iterations, "The adjoint solve's iterations.")
-        .def_ro("residual", &Gradient::residual, "The adjoint solve's relative residual.");
+        .def_ro("residual", &Gradient::residual, "The adjoint solve's relative residual.")
+        .def_ro("converged", &Gradient::converged,
+                "Whether the adjoint solve reached its tolerance within max_iterations.");
 
     nb::class_<Stats>(m, "Stats",
                       "Facts about a solver's problem: all but panels, repair and oversized_area "
@@ -482,8 +514,13 @@ NB_MODULE(_core, m) {
             [](Solver& s, Vec3d velocity, Vec3d rotation, Vec3d reference_point, double density,
                double mach) {
                 const Conditions c{velocity, rotation, reference_point, density, mach};
-                nb::gil_scoped_release release;
-                return s.solve(c);
+                Result r;
+                {
+                    nb::gil_scoped_release release;
+                    r = s.solve(c);
+                }
+                warn_unconverged(std::span<const Result>(&r, 1), "solve");
+                return r;
             },
             "velocity"_a = Vec3d{1, 0, 0}, "rotation"_a = Vec3d{0, 0, 0},
             "reference_point"_a = Vec3d{0, 0, 0}, "density"_a = 1.225, "mach"_a = 0.0,
@@ -491,8 +528,13 @@ NB_MODULE(_core, m) {
         .def(
             "solve_all",
             [](Solver& s, const std::vector<Conditions>& conditions) {
-                nb::gil_scoped_release release;
-                return s.solve_all(conditions);
+                std::vector<Result> r;
+                {
+                    nb::gil_scoped_release release;
+                    r = s.solve_all(conditions);
+                }
+                warn_unconverged(std::span<const Result>(r), "solve");
+                return r;
             },
             "conditions"_a,
             "Solves for many Conditions, sharing work: with fixed wakes (or none) all of them "
@@ -512,8 +554,13 @@ NB_MODULE(_core, m) {
         .def(
             "gradient",
             [](Solver& s, const Result& result, const Cotangents& cotangents) {
-                nb::gil_scoped_release release;
-                return std::move(s.gradient({&result, 1}, {&cotangents, 1})[0]);
+                std::vector<Gradient> g;
+                {
+                    nb::gil_scoped_release release;
+                    g = s.gradient({&result, 1}, {&cotangents, 1});
+                }
+                warn_unconverged(std::span<const Gradient>(g), "adjoint solve");
+                return std::move(g[0]);
             },
             "result"_a, "cotangents"_a,
             "The gradient of an objective of a result of this solver, with cotangents its "
@@ -525,8 +572,13 @@ NB_MODULE(_core, m) {
             "gradient_all",
             [](Solver& s, const std::vector<Result>& results,
                const std::vector<Cotangents>& cotangents) {
-                nb::gil_scoped_release release;
-                return s.gradient(results, cotangents);
+                std::vector<Gradient> g;
+                {
+                    nb::gil_scoped_release release;
+                    g = s.gradient(results, cotangents);
+                }
+                warn_unconverged(std::span<const Gradient>(g), "adjoint solve");
+                return g;
             },
             "results"_a, "cotangents"_a,
             "Gradients of several objectives, one Cotangents per result (the same result may come "

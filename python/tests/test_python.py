@@ -1,6 +1,7 @@
 """The Python API end to end: meshes, solves, results as NumPy arrays, files."""
 
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -45,6 +46,27 @@ def test_solve_all_matches_single_solves():
     for c, r in zip(conds, together):
         alone = solver.solve(velocity=c.velocity)
         assert np.max(np.abs(alone.cp - r.cp)) < 1e-4
+
+
+def test_unconverged_solves_warn():
+    wing = potflow.shapes.naca_wing("0012", 1.0, 6.0, 12, 6)
+    short = potflow.Solver(wing, backend="cpu", max_iterations=2)
+    with pytest.warns(RuntimeWarning, match="solve did not converge") as caught:
+        r = short.solve(velocity=(1.0, 0.0, 0.1))
+    assert caught[0].filename == __file__  # the caller's line
+    assert not r.converged and r.iterations == 2 and r.residual > 1e-6
+    with pytest.warns(RuntimeWarning, match="solve did not converge"):
+        assert not any(q.converged for q in short.solve_all([r.conditions] * 2))
+    with pytest.warns(RuntimeWarning, match="adjoint solve did not converge"):
+        assert not short.gradient(r, potflow.Cotangents(force=(0, 0, 1))).converged
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        solver = potflow.Solver(wing, backend="cpu")
+        r = solver.solve(velocity=(1.0, 0.0, 0.1))
+        assert r.converged
+        assert solver.gradient(r, potflow.Cotangents(force=(0, 0, 1))).converged
+        with pytest.raises(RuntimeWarning):
+            short.solve(velocity=(1.0, 0.0, 0.1))
 
 
 def test_velocity_in_the_flow():

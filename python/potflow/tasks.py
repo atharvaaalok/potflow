@@ -103,13 +103,27 @@ def _warnings(solver: Solver, lifting_expected: bool) -> list:
 _SUPERSONIC_WARNING = 1e-3
 
 
+def _convergence_warnings(solved, what: str = "solve") -> list:
+    """For results, or gradients (whose solve is the adjoint)."""
+    short = [s for s in solved if not s.converged]
+    if not short:
+        return []
+    worst = max(short, key=lambda s: s.residual)
+    return [f"The {what} did not converge (relative residual {worst.residual:.1e} after "
+            f"{worst.iterations} iterations): do not use its results, which can be far off. The "
+            "usual cause is a fault in the mesh, such as folded faces or a trailing edge closed "
+            "too thin, or a wake running into a surface."]
+
+
 def _flow_warnings(results) -> list:
+    w = _convergence_warnings(results)
     worst = max(results, key=lambda r: r.supersonic_fraction)
     if worst.supersonic_fraction <= _SUPERSONIC_WARNING:
-        return []
-    return [f"The flow is locally supersonic over {100 * worst.supersonic_fraction:.1f}% of the "
-            f"surface at Mach {worst.conditions.mach:g}: the compressibility correction (linear, "
-            "subsonic) does not hold there, so pressures and forces are unreliable."]
+        return w
+    w.append(f"The flow is locally supersonic over {100 * worst.supersonic_fraction:.1f}% of the "
+             f"surface at Mach {worst.conditions.mach:g}: the compressibility correction (linear, "
+             "subsonic) does not hold there, so pressures and forces are unreliable.")
+    return w
 
 
 def _vec(v) -> list:
@@ -154,6 +168,7 @@ def _summary(solver: Solver, result, reference_area, reference_length) -> dict:
         "cp": {"min": float(cp.min()), "max": float(cp.max())},
         "iterations": result.iterations,
         "residual": result.residual,
+        "converged": result.converged,
     }
     if reference_area:
         out["coefficients"] = coefficients(result, reference_area, reference_length)
@@ -357,9 +372,11 @@ def sensitivity(mesh: MeshLike, of: Sequence[str] = ("CL",), speed: float = 1.0,
                              values["CF" if n[1] == "F" else "CM"]["xyz".index(n[-1])])
                          for n in names},
         "derivatives": derivatives,
-        "adjoint": {"iterations": first.iterations, "residual": first.residual},
+        "adjoint": {"iterations": first.iterations, "residual": first.residual,
+                    "converged": first.converged},
         "seconds": {"read": t1 - t0, "solve": t2 - t1, "gradient": t3 - t2},
-        "warnings": _warnings(solver, lifting_expected=False) + _flow_warnings([result]),
+        "warnings": (_warnings(solver, lifting_expected=False) + _flow_warnings([result])
+                     + _convergence_warnings([first], "adjoint solve")),
     }
     if output is not None:
         path = Path(output).expanduser()

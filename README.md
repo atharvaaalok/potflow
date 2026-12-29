@@ -81,6 +81,11 @@ touch is `Stats.oversized_area`; the command line and MCP tools warn above 5%. C
 gallery's shapes measure 11-100%, meshers' meshes of them 0%. An evenly coarse mesh counts too, with
 smaller errors: a wing of aspect ratio 6 with 6 panels across its span lifts 5% high.
 
+A solve that stops at `max_iterations` (500) short of its tolerance leaves `Result.converged` false.
+Python raises a `RuntimeWarning`, and the command line and MCP tools list it among their warnings:
+its forces can be far off. A sound mesh takes tens of iterations; hundreds mean a fault in it, such
+as a trailing edge closed to a knife's, or a wake running into a surface.
+
 [`examples/gallery`](examples/gallery) solves seven cases, from a sphere to an aircraft and a city
 block, draws them with PyVista and Matplotlib, and shows how to open the results in ParaView.
 

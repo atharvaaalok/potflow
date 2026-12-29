@@ -528,6 +528,7 @@ void Solver::Impl::gradients(std::span<const Result* const> results,
         gr.mach = compressible ? -st.beta_b * mach / beta + st.m2_b * 2 * mach : 0.0;
         gr.iterations = stats.iterations;
         gr.residual = stats.residual;
+        gr.converged = stats.converged;
     }
 }
 

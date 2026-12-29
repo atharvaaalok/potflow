@@ -399,6 +399,7 @@ struct Solver::Impl {
         r.conditions = c;
         r.iterations = stats.iterations;
         r.residual = stats.residual;
+        r.converged = stats.converged;
         r.cp.resize(n);
         r.velocity.resize(n);
         const bool sheets = geo.sheet_panels > 0;
