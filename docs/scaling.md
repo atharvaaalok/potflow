@@ -9,14 +9,14 @@ L40S and on a 32-vCPU c7i ([method](#method)).
 
 **Size is not the limit; wakes are.** One L40S solves a 21-million-panel wing in 48 s from mesh to
 forces, a 6.4-million-panel aircraft with its gradient in 42 s, and NASA's Common Research Model
-at 8.8 million panels in 40 s. Time grows a little faster than the panels: 2.6 s per million on
-the L40S, 20 on the c7i. Memory sets the ceiling, about 2.9 GB per million panels on the GPU, so
+at 8.7 million panels in 40 s. Time grows a little faster than the panels: 2.6 s per million on
+the L40S, 18 on the c7i. Memory sets the ceiling, about 2.9 GB per million panels on the GPU, so
 the L40S stops between 21 and 26 million panels with an error: CUDA has no smaller preconditioner
 to fall back on. The c7i falls back to an incomplete LU and solves 26 million panels in 9 minutes, in 55 GB of its 62. Every case whose
 wakes leave the geometry cleanly converged at every size, and the last refinement changed its
-lift by 0.04% to 1.1%. Every wrong answer came from the wakes or the mesh: a wake that runs into,
-through or along a surface, a trailing edge the solver did not find, or a folded face. The solve
-returns finite forces and a small residual, and nothing says the answer is wrong.
+lift by 0.04% to 1.5%. The wrong answers left come from the wakes or the mesh: a wake that runs
+into, through or along a surface, a trailing edge the solver did not find, or a folded face. The
+solve returns finite forces and usually a small residual, and nothing says the answer is wrong.
 
 ## Time and memory
 
@@ -60,37 +60,37 @@ sphere those take 18 of its 28 s. On the c7i the solve itself dominates.
 ([`pipeline.py`](../examples/scaling/pipeline.py)): build the mesh, solve, write the files,
 render the pictures. The 82k-panel aircraft is the gallery's own. Seconds, one run each.
 
-| Step | Program | Aircraft, 82k | Aircraft, 6.4M | CRM, 8.7M | Wing, 21.0M |
+| Step | Program | Aircraft, 82k | Aircraft, 6.4M | CRM, 8.8M | Wing, 21.0M |
 |---|---|--:|--:|--:|--:|
-| Build or import the shapes, fuse them | gmsh (OpenCASCADE) | 2.2 | 2.2 | 53 | — |
-| Triangulate | gmsh | 1.0 | 73 | 193 | — |
-| Collect the triangles | gmsh, NumPy | <0.1 | 2.1 | 174 | — |
+| Build or import the shapes, fuse them | gmsh (OpenCASCADE) | 2.2 | 2.2 | 49 | — |
+| Triangulate | gmsh | 1.0 | 73 | 179 | — |
+| Collect the triangles | gmsh, NumPy | <0.1 | 2.1 | 74 | — |
 | Build the wing mesh | potflow | — | — | — | 8.4 |
 | Write the mesh file (STL) | NumPy | <0.1 | 1.7 | 2.4 | 4.7 |
 | Repair, build wakes | potflow | <0.1 | 7.3 | 17 | 15 |
-| Solve | potflow | 0.6 | 135 | 211 | 417 |
-| Write the surface file | potflow | <0.1 | 1.0 | 1.3 | 3.2 |
-| Flow field: find the points inside the body | NumPy | 1.0 | 2.9 | 3.6 | 6.5 |
+| Solve | potflow | 0.6 | 135 | 199 | 417 |
+| Write the surface file | potflow | <0.1 | 1.0 | 1.4 | 3.2 |
+| Flow field: find the points inside the body | NumPy | 1.0 | 2.9 | 3.8 | 6.5 |
 | Flow field: velocities | potflow | 0.6 | 1.3 | 2.2 | 2.5 |
-| Write the flow-field file | PyVista (VTK) | 4.0 | 3.9 | 4.1 | 4.0 |
-| Read the files back | PyVista (VTK) | 1.4 | 2.9 | 3.7 | 3.6 |
-| Render the 3D views | PyVista (VTK) | 0.9 | 32 | 45 | 32 |
-| Lay out the figures | Matplotlib | 2.3 | 26 | 2.4 | 3.4 |
-| **Total** | | **14** | **291** | **712** | **500** |
-| Meshing | | 23% | 27% | 59% | 2% |
-| potflow | | 9% | 49% | 32% | 87% |
-| Files and pictures | | 68% | 24% | 9% | 11% |
+| Write the flow-field file | PyVista (VTK) | 4.0 | 3.9 | 3.8 | 4.0 |
+| Read the files back | PyVista (VTK) | 1.4 | 2.9 | 3.8 | 3.6 |
+| Render the 3D views | PyVista (VTK) | 0.9 | 32 | 43 | 32 |
+| Lay out the figures | Matplotlib | 2.3 | 26 | 2.1 | 3.4 |
+| **Total** | | **14** | **291** | **580** | **500** |
+| Meshing | | 23% | 27% | 52% | 2% |
+| potflow | | 9% | 49% | 38% | 87% |
+| Files and pictures | | 68% | 24% | 10% | 11% |
 
 - **gmsh needs its threads.** It runs on one core unless told otherwise. gmsh 5.0.0 triangulates
   the 6.4-million-panel aircraft in 374 s on one core and in 73 s on all 32 vCPUs, into as many
   panels; 4.15.2 took 700 s and 136 s. The gallery and `crm.py` turn them on.
-- **The CRM's CAD takes longer to mesh than to solve:** 53 s to import and fuse the STEP file,
-  193 s to triangulate, and 174 s for `crm.py`'s clean-up (closing the trailing edges, collapsing
-  folds), against 228 s for repair, wakes and solve. It needs gmsh 4.15.2: 5.0.0 stops at one of
+- **The CRM's CAD takes longer to mesh than to solve:** 49 s to import and fuse the STEP file,
+  179 s to triangulate, and 74 s for `crm.py`'s clean-up (closing the trailing edges, collapsing
+  folds), against 216 s for repair, wakes and solve. It needs gmsh 4.15.2: 5.0.0 stops at one of
   its surfaces.
 - **On the L40S machine meshing takes most of the time.** With potflow on the GPU and gmsh on the
   8 vCPUs, the 6.4-million-panel aircraft takes 177 s, 51% of it meshing and 12% potflow, and the
-  CRM 454 s, 79% and 9%.
+  CRM 421 s, 75% and 10%.
 - **Files and pictures take about 70 s at most.** The flow-field file takes 4 s at every size:
   it holds the grid's 5.6 million points, not the panels. potflow writes the wing's 1.7 GB
   surface in 3 s. The pictures are drawn in software here, without a GPU; the aircraft's 26 s of
@@ -117,25 +117,28 @@ respect to every vertex, in 18 GB; the c7i 141 s and 297 s, in 23 GB.
 ![The CRM at 3.9 million panels, Mach 0 and 2°, with its wakes](scaling/crm.webp)
 
 NASA's wing, body and horizontal tail from the DPW-4 STEP file, meshed with gmsh at 0.26, 0.99,
-3.9 and 8.8 million panels. The CAD's trailing edges are blunt, bases 13 to 36 mm thick, and a
-panel method needs them sharp: [`crm.py`](../examples/scaling/crm.py) closes them, and that
-closure is where the work was. At 8.8 million panels the L40S takes 40 s from mesh to forces,
-in 38 GB, and 30 s more for the gradient; every size and condition converges, in 26 to 54
-iterations.
+3.9 and 8.7 million panels. The CAD's trailing edges are blunt, bases 13 to 36 mm thick, and a
+panel method needs them sharp: [`crm.py`](../examples/scaling/crm.py) closes them, both surfaces
+moving alike so that the wing keeps its camber, and that closure is where the work was. At 8.7
+million panels the L40S takes 40 s from mesh to forces, in 38 GB, and 32 s more for the gradient;
+every size and condition converges, in 23 to 56 iterations.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="scaling/crm-dark.svg">
   <img alt="The CRM's lift against angle of attack at Mach 0.5, whole and the wing's share, with Helmbold's slope" src="scaling/crm-light.svg">
 </picture>
 
-- **The lift settles.** At 2° and Mach 0.5 it is 0.353, 0.379, 0.388 and 0.389 from the coarsest
-  mesh to the finest.
-- **The wing's share is right.** At Mach 0.5 the wing alone has a lift slope of 4.54 per radian,
+- **The lift is still rising.** At 2° and Mach 0.5 it is 0.368, 0.386, 0.399 and 0.405 from the
+  coarsest mesh to the finest, 1.5% at the last step. A line through the last two against panel
+  size points to 0.418. The two machines ran the finest level on meshes built apart (8.73 and 8.79
+  million panels); their lifts agree within 0.0003 at every condition.
+- **The wing's share is right.** At Mach 0.5 the wing alone has a lift slope of 4.53 per radian,
   against Helmbold–Diederich's 4.76 for its planform; at Mach 0, 4.38 against 4.40.
 - **The fuselage under the wing's wake carries smooth pressures,** because the wake stays joined
-  to it until it leaves the body. Its Cp there stays above −0.7 at every condition.
+  to it until it leaves the body. At Mach 0 its Cp there goes no lower than −0.51; at Mach 0.5
+  and 6° one panel of 18 cm², on the finest mesh, reaches −1.24.
 - **Wakes along the freestream** instead of the body axis change the lift little: at Mach 0 by
-  0.5% at 2° and 1.4% at 6°.
+  0.4% at 2° and 1.2% at 6°.
 
 ### High-lift wing: tight slots solve; a slat's wake does not
 
@@ -180,28 +183,32 @@ singular, and real flow separates there.
 
 | Case | What happens | What potflow reports |
 |---|---|---|
-| Slat ahead of the main element, 4° and 8° | The slat's wake hits the main element: CL 7.6 (500 iterations), 116 | A residual; no flag that GMRES stopped short |
+| Slat ahead of the main element, 4° and 8° | The slat's wake hits the main element: CL 7.6 (500 iterations), 116 | At 4°, a warning that GMRES stopped short (`Result.converged`); at 8° nothing: converged in 51 iterations |
 | Follower in the leader's wake plane | CL 42 and 429 | Nothing: converged in 20 iterations |
-| The CRM at 8.8 million panels, default trailing-edge angle | Along the closed wing trailing edge the faces meet at as little as 127°, under the 135° test: some of its edges shed no wake, CL 0.382 instead of 0.389 (Mach 0.5, 2°). The study uses 120° | Fewer trailing edges in `Stats`, no warning |
-| An earlier closure in `crm.py` folded the horizontal tail's tip (3.9 million panels) | CL 142 at Mach 0 and 2°; at Mach 0.5 the limit on Cp hides it (CL 0.354) | Nothing: converged in 66 iterations |
+| An earlier closure in `crm.py`, at 8.8 million panels | Along the closed wing trailing edge the faces met at as little as 127°, under the default 135° test: some of its edges shed no wake, CL 0.382 instead of 0.389 (Mach 0.5, 2°). Today's closure passes the test | Fewer trailing edges in `Stats`, no warning |
+| Another earlier closure folded the horizontal tail's tip (3.9 million panels) | CL 142 at Mach 0 and 2°; at Mach 0.5 the limit on Cp hides it (CL 0.354) | Nothing: converged in 66 iterations |
 | A 10.5-million-panel wing from `shapes.naca_wing` | Its own repair welds the upper and lower surfaces at the trailing edge (gap 3.4e-7 under the weld tolerance 6.1e-7): CL 0.485 instead of 0.310 | `repair` counts 1,804 non-manifold edges, without a warning |
 | 26 million panels on the L40S | Out of GPU memory | An exception: the run is lost |
 
+The two CRM rows were measured with the solver of their day and not since. One more silent failure
+was the solver's own, and is fixed: where a trailing edge is thin against its panels, its equations
+were nearly singular, and a sound mesh of the CRM (0.26 million panels, Mach 0, 2°) converged to a
+lift of −437. It is 0.345 now ([the rows](kernels.md)).
+
 ## Proposals
 
-1. **Flag unconverged solves.** `Result.converged`, from GMRES's own flag, and a warning.
-2. **Check wakes against surfaces.** After building wakes, the distance from each strip to every
+1. **Check wakes against surfaces.** After building wakes, the distance from each strip to every
    panel downstream: one tree query per strip (seconds at millions of panels in
    [`diagnostics.py`](../examples/scaling/diagnostics.py)). Warn when a wake passes within a panel
    of a surface it does not leave from.
-3. **Warn about gaps in a trailing edge, and about folds.** A single edge missing from a chain of
+2. **Warn about gaps in a trailing edge, and about folds.** A single edge missing from a chain of
    trailing edges, or a face that faces against its neighbours, is almost always a mesh fault: the
    first costs lift, the second makes it arbitrary.
-4. **A smaller preconditioner on CUDA.** Fall back to the incomplete LU when the blocks would not
+3. **A smaller preconditioner on CUDA.** Fall back to the incomplete LU when the blocks would not
    fit, as the CPU does, instead of failing.
-5. **Warn when repair changes topology.** Non-manifold edges after a weld mean the tolerance
+4. **Warn when repair changes topology.** Non-manifold edges after a weld mean the tolerance
    merged what should stay apart; `naca_wing` at fine sizes needs a tighter weld.
-6. **Parallel host stages, and their timings in `Stats`.** Repair and wakes are serial and, at 21
+5. **Parallel host stages, and their timings in `Stats`.** Repair and wakes are serial and, at 21
    million panels, up to two thirds of the GPU's time to forces.
 
 ## Every run
@@ -250,10 +257,12 @@ records. ✗ marks a solve that stopped at its 500-iteration limit.
 
 | Case | Panels | L40S s | GPU GB | c7i s | RAM GB | Iterations | CL, Mach 0.5 |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| crm-1 | 255,505 | 0.88 | 2.2 | 3.16 | 1.7 | 26 | 0.3526 |
-| crm-2 | 986,593 | 3.32 | 5.5 | 14.8 | 6.2 | 27 | 0.3785 |
-| crm-4 | 3,935,631 | 15.4 | 18.8 | 78.5 | 24.3 | 34 | 0.3883 |
-| crm-6 | 8,788,988 | 39.2 | 37.9 | 225 | 50.1 | 40 | 0.3887 |
+| crm-1 | 255,727 | 0.89 | 2.2 | 2.77 | 1.7 | 23 | 0.3678 |
+| crm-2 | 986,997 | 3.39 | 5.5 | 13.5 | 6.3 | 27 | 0.3860 |
+| crm-4 | 3,938,721 | 15.4 | 18.9 | 73.3 | 24.5 | 34 | 0.3992 |
+| crm-6 | 8,731,788 | 39.6 | 37.5 | 207 | 57.5 | 45 | 0.4052 |
+
+Of crm-6's 57.5 GB of RAM, 7.3 are left from meshing, which ran in the same process.
 
 #### High-lift wing
 
@@ -323,8 +332,11 @@ records. ✗ marks a solve that stopped at its 500-iteration limit.
 
 - **Machines** (AWS): a g6e.2xlarge (NVIDIA L40S, 46,068 MiB; 8 vCPUs, 64 GB) and a
   c7i.8xlarge (32 vCPUs, AVX-512, 64 GB), both Ubuntu, potflow at `d49f720`, Release builds.
-  The CRM's L40S runs are from `8af3b8e`, which joins its wing's wake to the fuselage all the
-  way back, on meshes rebuilt with gmsh 4.15.2's threads; its c7i times are the earlier ones.
+  The CRM's runs, and its steps from CAD to pictures, are from `5f6fe04`, which cures the rows at
+  thin trailing edges and closes the CRM's without losing its camber; `crm.py`'s test for folds
+  has changed since, and was rerun at 1 million panels only. Rerun on the L40S with `5f6fe04`, the
+  other families with trailing edges keep their speed and memory, and their lift within 0.17%
+  where the wakes are clean.
 - **Timed through the Python API**, one run per process: `Solver(mesh)` (repair), `prepare`
   (geometry and wakes), a first `solve` (setup and GMRES), a repeat at twice the speed (GMRES
   alone), `velocity_at` on a million points, and the gradient. Time to forces is repair, geometry

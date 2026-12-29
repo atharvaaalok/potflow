@@ -203,10 +203,11 @@ wings and at most 1.4e-4 about the spheres. NVIDIA GPUs sort the points themselv
 One L40S solves a 21-million-panel wing in 48 s from mesh to forces, and a 6.4-million-panel
 aircraft and the gradient of its lift in 42 s; memory, about 3 GB per million panels, is the
 limit. Cases with many bodies (1,600 buildings, 49 wings), tight slots and NASA's Common Research
-Model from its CAD solve too, and their forces settle as the mesh refines. What does not hold is
-a wake that runs into, through or along a surface, or a mesh fault such as a trailing edge the
-solver does not find: the answer is wrong, and nothing says so. Times, memory and every case are
-in [`docs/scaling.md`](docs/scaling.md).
+Model from its CAD solve too. The aircraft's lift settles to four digits as the mesh refines; the
+Common Research Model's still rises by 1.5% at the last step, to 8.7 million panels. What does not
+hold is a wake that runs into, through or along a surface, or a mesh fault such as a trailing edge
+the solver does not find: the answer is wrong, and often nothing says so. Times, memory and every
+case are in [`docs/scaling.md`](docs/scaling.md).
 
 ## Accuracy
 

@@ -168,16 +168,16 @@ L 443.349297 31.8672
     </g>
    </g>
    <g id="line2d_23">
-    <path d="M 51.468641 202.626929 
-L 347.848969 45.114846 
+    <path d="M 51.468641 199.381925 
+L 347.848969 41.869842 
 " clip-path="url(#pec3db02100)" style="fill: none; stroke: #e4e8ec; stroke-width: 7; stroke-linecap: round"/>
    </g>
    <g id="line2d_24">
-    <path d="M 67.934215 205.223263 
-L 133.79651 161.781031 
-L 199.658805 118.514509 
-L 265.5211 76.090428 
-L 331.383395 35.147969 
+    <path d="M 67.934215 201.724574 
+L 133.79651 158.276225 
+L 199.658805 115.032272 
+L 265.5211 72.658173 
+L 331.383395 31.794092 
 " clip-path="url(#pec3db02100)" style="fill: none; stroke: #1f2328; stroke-width: 1.5; stroke-linecap: square"/>
     <defs>
      <path id="m18f649e366" d="M 0 2.25 
@@ -193,26 +193,26 @@ z
 " style="stroke: #1f2328"/>
     </defs>
     <g clip-path="url(#pec3db02100)">
-     <use xlink:href="#m18f649e366" x="67.934215" y="205.223263" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="133.79651" y="161.781031" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="199.658805" y="118.514509" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="265.5211" y="76.090428" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="331.383395" y="35.147969" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="67.934215" y="201.724574" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="133.79651" y="158.276225" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="199.658805" y="115.032272" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="265.5211" y="72.658173" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="331.383395" y="31.794092" style="fill: #1f2328; stroke: #1f2328"/>
     </g>
    </g>
    <g id="line2d_25">
-    <path d="M 67.934215 193.144214 
-L 133.79651 158.873572 
-L 199.658805 124.853651 
-L 265.5211 91.678327 
-L 331.383395 59.918328 
+    <path d="M 67.934215 189.919184 
+L 133.79651 155.628569 
+L 199.658805 121.61627 
+L 265.5211 88.476747 
+L 331.383395 56.781114 
 " clip-path="url(#pec3db02100)" style="fill: none; stroke-dasharray: 5.55,2.4; stroke-dashoffset: 0; stroke: #1f2328; stroke-width: 1.5"/>
     <g clip-path="url(#pec3db02100)">
-     <use xlink:href="#m18f649e366" x="67.934215" y="193.144214" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="133.79651" y="158.873572" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="199.658805" y="124.853651" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="265.5211" y="91.678327" style="fill: #1f2328; stroke: #1f2328"/>
-     <use xlink:href="#m18f649e366" x="331.383395" y="59.918328" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="67.934215" y="189.919184" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="133.79651" y="155.628569" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="199.658805" y="121.61627" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="265.5211" y="88.476747" style="fill: #1f2328; stroke: #1f2328"/>
+     <use xlink:href="#m18f649e366" x="331.383395" y="56.781114" style="fill: #1f2328; stroke: #1f2328"/>
     </g>
    </g>
    <g id="patch_3">
@@ -226,14 +226,14 @@ L 443.349297 221.472
 " style="fill: none; stroke: #e4e8ec; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
    </g>
    <g id="text_14">
-    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #1f2328" x="347.383395" y="37.613301" transform="rotate(-0 347.383395 37.613301)">Whole aircraft</text>
+    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #1f2328" x="347.383395" y="34.259424" transform="rotate(-0 347.383395 34.259424)">Whole aircraft</text>
    </g>
    <g id="text_15">
-    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #1f2328" x="347.383395" y="69.165516" transform="rotate(-0 347.383395 69.165516)">The wing's share</text>
+    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #1f2328" x="347.383395" y="66.028301" transform="rotate(-0 347.383395 66.028301)">The wing's share</text>
    </g>
    <g id="text_16">
-    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #59636e" transform="translate(347.383395 85.911116)">Wide grey: Helmbold–Diederich's</text>
-    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #59636e" transform="translate(347.383395 94.419915)">slope for the wing</text>
+    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #59636e" transform="translate(347.383395 82.773902)">Wide grey: Helmbold–Diederich's</text>
+    <text style="font-size: 8.5px; font-family: 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #59636e" transform="translate(347.383395 91.282701)">slope for the wing</text>
    </g>
   </g>
  </g>
