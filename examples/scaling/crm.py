@@ -78,10 +78,22 @@ def _merge(f, to):
     return f[kept], kept
 
 
+def _on_corner(f, n, faces):
+    """Which of these faces lie at a sharp corner: the most their normals turn to a neighbour's
+    across an edge is 45 to 135 degrees. A fold turns back, by 155 or more, or lies level with
+    neighbours that are folded too."""
+    n = n / np.maximum(np.linalg.norm(n, axis=1), 1e-300)[:, None]
+    near = np.flatnonzero(np.isin(f, f[faces]).sum(1) >= 2)
+    turn = [(n[near[np.isin(f[near], f[i]).sum(1) == 2]] @ n[i]).min() for i in faces]
+    return np.abs(turn) < 0.7
+
+
 def _unfold(v, f, was=None):
     """Collapses the shortest edge of each folded face to its midpoint, until none is folded: one
     that faces against the faces around its corners or, given the faces' normals before a move,
-    one that the move turned over. (At a sharp edge the first test takes sound faces for folded.)
+    one that the move turned over. (The first test must spare sharp corners, such as a blunt
+    tip's, where a sound face can fail it: collapsing one makes the next fail, and the tail's tip
+    was eaten away. Once the edges are sharp, it takes sound faces for folded.)
     Changes v; returns the faces and how many were folded."""
     count = 0
     for _ in range(20):
@@ -90,6 +102,7 @@ def _unfold(v, f, was=None):
             around = np.stack([np.bincount(f.reshape(-1), np.repeat(x, 3), len(v))
                                for x in n.T], axis=1)
             bad = np.flatnonzero(np.einsum("ij,ij->i", n, around[f].sum(1)) < 0)
+            bad = bad[~_on_corner(f, n, bad)] if len(bad) else bad
         else:
             bad = np.flatnonzero(np.einsum("ij,ij->i", n, was) < 0)
         if not len(bad):
