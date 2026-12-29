@@ -352,50 +352,57 @@ void target_strip_cluster(const TreeCode& tc, const V f[3], const float* mc, con
 void targets(const Data& d, const TreeCode* tc, const ShapeSeeds& s, double* gt, double* gq,
              double* tq) {
     for_batches(d.npad, [&](std::size_t i0) {
-        const B lam = B::load(s.lambda + i0);
-        if (!any_nonzero(lam)) {
-            return;
-        }
-        const Targets b = load_targets(d, i0);
-        const IB self = lane_index(i0);
         VSums st, sq, sm;
-        with_rows(b.rows, [&]<Rows R>() {
-            if (tc == nullptr) {
-                for (std::size_t j = 0; j < d.n; ++j) {
-                    target_panel<R>(d, s, b, lam, self, j, st, sq);
-                }
-                for (std::size_t w = 0; w < d.strips.size(); ++w) {
-                    target_strip<R>(d, s, b, lam, w, st, sq, sm);
-                }
+        const auto add = [&](std::size_t row) {
+            const B lam = B::load(s.lambda + row);
+            if (!any_nonzero(lam)) {
                 return;
             }
-            const std::size_t g = i0 / kTreeGroup;
-            for (std::uint32_t q = tc->near_offset[g]; q < tc->near_offset[g + 1]; q += 2) {
-                for (std::size_t j = tc->near[q]; j < tc->near[q + 1]; ++j) {
-                    target_panel<R>(d, s, b, lam, self, j, st, sq);
+            const Targets b = load_targets(d, row);
+            const IB self = lane_index(i0);
+            with_rows(b.rows, [&]<Rows R>() {
+                if (tc == nullptr) {
+                    for (std::size_t j = 0; j < d.n; ++j) {
+                        target_panel<R>(d, s, b, lam, self, j, st, sq);
+                    }
+                    for (std::size_t w = 0; w < d.strips.size(); ++w) {
+                        target_strip<R>(d, s, b, lam, w, st, sq, sm);
+                    }
+                    return;
                 }
-            }
-            for (std::uint32_t f = tc->far_offset[g]; f < tc->far_offset[g + 1]; ++f) {
-                const std::size_t a = tc->far[f];
-                target_cluster<R>(*tc, s.moments + a * kTreeTerms, b, lam, a, st, sq);
-            }
-            if (tc->strip_nodes == 0) {
-                return;
-            }
-            const V fr[3] = {broadcast(&tc->frame[0]), broadcast(&tc->frame[3]),
-                             broadcast(&tc->frame[6])};
-            for (std::uint32_t k = tc->strip_far_offset[g]; k < tc->strip_far_offset[g + 1]; ++k) {
-                const std::size_t a = tc->strip_far[k];
-                target_strip_cluster<R>(*tc, fr, s.strip_moments + a * kTreeTerms, b, lam, a, st,
-                                        sq, sm);
-            }
-            for (std::uint32_t k = tc->strip_near_offset[g]; k < tc->strip_near_offset[g + 1];
-                 k += 2) {
-                for (std::size_t w = tc->strip_near[k]; w < tc->strip_near[k + 1]; ++w) {
-                    target_strip<R>(d, s, b, lam, w, st, sq, sm);
+                const std::size_t g = i0 / kTreeGroup;
+                for (std::uint32_t q = tc->near_offset[g]; q < tc->near_offset[g + 1]; q += 2) {
+                    for (std::size_t j = tc->near[q]; j < tc->near[q + 1]; ++j) {
+                        target_panel<R>(d, s, b, lam, self, j, st, sq);
+                    }
                 }
-            }
-        });
+                for (std::uint32_t f = tc->far_offset[g]; f < tc->far_offset[g + 1]; ++f) {
+                    const std::size_t a = tc->far[f];
+                    target_cluster<R>(*tc, s.moments + a * kTreeTerms, b, lam, a, st, sq);
+                }
+                if (tc->strip_nodes == 0) {
+                    return;
+                }
+                const V fr[3] = {broadcast(&tc->frame[0]), broadcast(&tc->frame[3]),
+                                 broadcast(&tc->frame[6])};
+                for (std::uint32_t k = tc->strip_far_offset[g]; k < tc->strip_far_offset[g + 1];
+                     ++k) {
+                    const std::size_t a = tc->strip_far[k];
+                    target_strip_cluster<R>(*tc, fr, s.strip_moments + a * kTreeTerms, b, lam, a,
+                                            st, sq, sm);
+                }
+                for (std::uint32_t k = tc->strip_near_offset[g]; k < tc->strip_near_offset[g + 1];
+                     k += 2) {
+                    for (std::size_t w = tc->strip_near[k]; w < tc->strip_near[k + 1]; ++w) {
+                        target_strip<R>(d, s, b, lam, w, st, sq, sm);
+                    }
+                }
+            });
+        };
+        add(i0);
+        if (const std::size_t row = d.potential_row(i0); row >= d.npad && d.rows > d.npad) {
+            add(row);
+        }
         st.store(gt, i0, d.m);
         if (gq != nullptr) {
             sq.store(gq, i0, d.m);
@@ -479,7 +486,7 @@ void source_panels(const Data& d, const ShapeSeeds& s, std::size_t j0, std::size
                 continue;
             }
             const Targets b = load_targets(d, i0);
-            const IB self = lane_index(i0);
+            const IB self = lane_index(b.first);
             with_rows(b.rows, [&]<Rows R>() {
                 for (std::size_t j = j0; j < j1; ++j) {
                     if (s.mu[j] != 0 || s.sigma[j] != 0) {
@@ -553,7 +560,7 @@ void source_strip(const Data& d, const ShapeSeeds& s, std::size_t w, const Batch
 void sources(const Data& d, const TreeCode* tc, const InverseLists* v, const ShapeSeeds& s,
              double* gv, double* gs, double* L, double* SL, double* T, double* ST) {
     if (tc == nullptr) {
-        const Batches all{nullptr, nullptr, 0, d.npad / W};
+        const Batches all{nullptr, nullptr, 0, d.rows / W};
         parallel_for((d.n + kLeafSize - 1) / kLeafSize, [&](std::size_t q) {
             const std::size_t j0 = q * kLeafSize, j1 = std::min(d.n, j0 + kLeafSize);
             source_panels(d, s, j0, j1, all, gv);
@@ -563,12 +570,13 @@ void sources(const Data& d, const TreeCode* tc, const InverseLists* v, const Sha
     }
     parallel_for(v->leaf.size(), [&](std::size_t q) {
         const KdTree::Node& nd = d.tree[v->leaf[q]];
-        const Batches b{v->near.data() + v->near_offset[q],
-                        v->near.data() + v->near_offset[q + 1]};
+        const Batches b{v->near.data() + v->near_offset[q], v->near.data() + v->near_offset[q + 1],
+                        0, 0, &d};
         source_panels(d, s, nd.begin, nd.end, b, gv);
     });
     parallel_for(tc->nodes, [&](std::size_t a) {
-        const Batches b{v->far.data() + v->far_offset[a], v->far.data() + v->far_offset[a + 1]};
+        const Batches b{v->far.data() + v->far_offset[a], v->far.data() + v->far_offset[a + 1], 0,
+                        0, &d};
         cluster_transposed<1, false, true>(d, *tc, a, b, s.lambda, L, T);
     });
     if (tc->strip_nodes == 0) {
@@ -576,12 +584,12 @@ void sources(const Data& d, const TreeCode* tc, const InverseLists* v, const Sha
     }
     parallel_for(d.strips.size(), [&](std::size_t w) {
         const Batches b{v->strip_near.data() + v->strip_near_offset[w],
-                        v->strip_near.data() + v->strip_near_offset[w + 1]};
+                        v->strip_near.data() + v->strip_near_offset[w + 1], 0, 0, &d};
         source_strip(d, s, w, b, gs);
     });
     parallel_for(tc->strip_nodes, [&](std::size_t a) {
         const Batches b{v->strip_far.data() + v->strip_far_offset[a],
-                        v->strip_far.data() + v->strip_far_offset[a + 1]};
+                        v->strip_far.data() + v->strip_far_offset[a + 1], 0, 0, &d};
         cluster_transposed<1, true, true>(d, *tc, a, b, s.lambda, SL, ST);
     });
 }

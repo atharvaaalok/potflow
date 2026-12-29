@@ -527,7 +527,7 @@ void check_gradient(const TriMesh& mesh, SolverOptions opt, const Conditions& c,
         Solver s(mm, opt);
         return jj(s, s.solve(cc));
     };
-    const double h = 1e-5;
+    const double h = 2.5e-6;
 
     // Translation: moving everything (along the symmetry plane y = 0, if any) moves nothing.
     Vec3d sum = g.reference_point;

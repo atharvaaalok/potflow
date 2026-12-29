@@ -39,7 +39,7 @@ alignas(8) const unsigned char kImage[] = {
 
 constexpr int kMaxK = 6;
 constexpr std::size_t kGroup = 256;        // threads per block, as in kernels.cu
-constexpr std::size_t kMaxNeumannSplits = 256;  // see CudaBackend::launch
+constexpr std::size_t kMaxNeumannSplits = 256;  // see CudaBackend::ranges
 // The threads the dense kernels' splits aim at: about twice what the largest GPUs hold resident.
 // A constant, not this GPU's count, so that every GPU splits the sums alike and rounds alike.
 constexpr std::size_t kSplitThreads = std::size_t{1} << 19;
@@ -151,7 +151,7 @@ struct Device {
     CUfunction sort_count = nullptr, sort_scan = nullptr, sort_scatter = nullptr;
     CUfunction block_assemble = nullptr, block_lu = nullptr, block_solve = nullptr;
     CUfunction to_float = nullptr, strip_strengths = nullptr, pair_omega = nullptr,
-               finish = nullptr;
+               finish = nullptr, add_potentials = nullptr;
     CUfunction gm_residual = nullptr, gm_dots = nullptr, gm_subtract = nullptr, gm_sum = nullptr;
     CUfunction gm_scale = nullptr, gm_update = nullptr;
     // The gradients' (adjoint.cu, shape.cu): the gathers in each version, then the others.
@@ -271,6 +271,7 @@ struct Device {
             {&strip_strengths, "pf_strip_strengths"},
             {&pair_omega, "pf_pair_omega"},
             {&finish, "pf_finish"},
+            {&add_potentials, "pf_add_potentials"},
             {&gm_residual, "pf_gm_residual"},
             {&gm_dots, "pf_gm_dots"},
             {&gm_subtract, "pf_gm_subtract"},
@@ -447,7 +448,7 @@ struct Vectors {
 
 // The gradients' gathers' chunks and arguments, as adjoint.cu declares them.
 struct Chunk {
-    std::uint32_t item, begin, end;
+    std::uint32_t item, begin, end, slot;
 };
 struct AdjointArgs {
     CUdeviceptr chunks, list;
@@ -460,7 +461,7 @@ struct AdjointArgs {
 // field.cu's FieldAdjoint.
 struct FieldAdjoint {
     CUdeviceptr w, self, counts, offsets, lists, gt, gx;
-    std::uint32_t npad;
+    std::uint32_t rows;
 };
 
 class CudaKrylov;
@@ -474,13 +475,13 @@ public:
           tx_(dev), ty_(dev), tz_(dev), tlo_(dev), q_(dev), strips_(dev), s_(dev), sw_(dev),
           sigma_(dev), points_(dev), out_(dev), slots_(dev), unknown_(dev), fix_target_(dev),
           fix_col_(dev), fix_val_(dev), fix_panel_(dev), fix_row_(dev), fix_tval_(dev),
-          centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev), area_(dev),
-          moments_(dev), leaves_(dev), leaf_range_(dev), left_(dev), right_(dev), level_(dev),
-          range_(dev), field_points_(dev), field_order_(dev), field_part_(dev), field_raw_(dev),
-          field_box_(dev), field_key_(dev), field_key2_(dev), field_count_(dev), strip_upper_(dev),
-          strip_lower_(dev), strip_centre_(dev), strip_lists_(dev), strip_child_(dev),
-          strip_range_(dev), strip_table_offset_(dev), strip_table_(dev), strip_moments_(dev),
-          hs_(dev), hsw_(dev), hout_(dev) {
+          beside_(dev), centre_(dev), far_offset_(dev), far_(dev), near_offset_(dev), near_(dev),
+          area_(dev), moments_(dev), leaves_(dev), leaf_range_(dev), left_(dev), right_(dev),
+          level_(dev), range_(dev), field_points_(dev), field_order_(dev), field_part_(dev),
+          field_raw_(dev), field_box_(dev), field_key_(dev), field_key2_(dev), field_count_(dev),
+          strip_upper_(dev), strip_lower_(dev), strip_centre_(dev), strip_lists_(dev),
+          strip_child_(dev), strip_range_(dev), strip_table_offset_(dev), strip_table_(dev),
+          strip_moments_(dev), hs_(dev), hsw_(dev), hout_(dev) {
         // Small problems split each target's panel sum over several blocks, so that the GPU has
         // about twice the threads it can hold resident (kSplitThreads).
         splits_ = std::clamp<std::size_t>(kSplitThreads / d_.npad, 1,
@@ -523,6 +524,7 @@ public:
         if (!d_.unknown.empty()) {
             unknown_.upload(d_.unknown);
         }
+        beside_.upload(d_.beside);
         strips_.upload(d_.strips.data(), d_.strips.size() * sizeof(StripRecord));
         strip_upper_.upload(d_.strip_upper);
         strip_lower_.upload(d_.strip_lower);
@@ -748,12 +750,13 @@ public:
         // flow field's own.
         const TreeCode* tc = tree_ ? tree_.get() : ft;
         const std::size_t strip_nodes = tc != nullptr ? tc->strip_nodes : 0;
-        std::vector<float> lam(npad), mu(n), sigma(n), sw(ns);
+        std::vector<float> lam(d_.rows), mu(n), sigma(n), sw(ns);
         scatter_sorted_transposed(d_, seeds.lambda, 1, lam.data());
         gather_sorted(d_, seeds.mu, 1, mu.data());
         gather_sorted(d_, seeds.sigma, 1, sigma.data());
         strip_strengths(d_, mu.data(), 1, sw.data());
-        AdjointArgs x = adjoint_args(a.lambda.upload(lam));
+        const CUdeviceptr lambda = a.lambda.upload(lam);
+        AdjointArgs x = adjoint_args(lambda);
         x.mu = s_.upload(mu);
         x.sigma = sigma_.upload(sigma);
         x.sw = sw_.upload(sw);
@@ -761,9 +764,10 @@ public:
             compute_moments(*tc, x.mu, 1, 2, moments_, x.sigma);  // A mu's less S sigma's
             compute_strip_moments(*tc, x.sw, 1);
         }
-        // The targets' side: d/dt, d/dq and the strips' terms' moments (9 x npad), every target's
-        // from the splits' slots (split_run).
-        CUdeviceptr gt = out_.ensure(9 * npad * sizeof(double));
+        // The targets' side: d/dt, d/dq and the strips' terms' moments (9 x rows), every row's
+        // from the splits' slots (split_run), then every target's.
+        const std::size_t rows = d_.rows;
+        CUdeviceptr gt = out_.ensure(9 * rows * sizeof(double));
         CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
         CUdeviceptr dst = strips_.get();
         Params prm = params_;
@@ -772,9 +776,13 @@ public:
         const std::size_t splits = tree_ ? tree_splits_ : splits_;
         CUdeviceptr slots = slots_.ensure(slot_bytes(9, splits));
         void* targs[] = {&dp, &dx, &dy, &dz, &dst, &slots, &prm, &ta, &dq_, &x};
-        split_run(dev_.plain_t.shape_targets, prm, targs, 0, neumann_from_, splits, 9, gt, 0);
-        split_run(dev_.sheets_t.shape_targets, prm, targs, neumann_from_, npad,
-                  neumann_splits(splits), 9, gt, 0);
+        for (const Range& r : ranges(splits)) {
+            x.lambda = lambda + r.row * sizeof(float);
+            split_run((r.sheets ? dev_.sheets_t : dev_.plain_t).shape_targets, prm, targs, r, 9, gt,
+                      0);
+        }
+        x.lambda = lambda;
+        add_potentials(gt, 9, false);
         // The sources' side (9 per panel, 6 per strip).
         CUdeviceptr gv = x.out = zeroed(a.gv, 9 * n);
         if (tree_) {
@@ -836,8 +844,9 @@ public:
             CUdeviceptr own = own_q.empty() ? 0 : a.fw.upload(own_q);
             CUdeviceptr q = qb ? own + 4 * npad * sizeof(float) : 0;
             own = sheets ? own : 0;
-            auto mm = static_cast<std::uint32_t>(m), np = static_cast<std::uint32_t>(npad);
-            void* args[] = {&dp, &dq_, &x.lambda, &x.sigma, &own, &q, &gt, &gv, &mm, &np};
+            auto mm = static_cast<std::uint32_t>(m), rr = static_cast<std::uint32_t>(rows);
+            auto extra = static_cast<std::uint32_t>(rows - npad);
+            void* args[] = {&dp, &dq_, &x.lambda, &x.sigma, &own, &q, &gt, &gv, &mm, &rr, &extra};
             run(dev_.target_terms, groups(9 * m), 1, args);
         }
 
@@ -861,9 +870,9 @@ public:
         }
         // The strips' terms' moments about their own points, for the wake direction's derivative.
         Vec3d moment{};
-        const double* tq = fetch(gt + 6 * npad * sizeof(double), 3 * npad);
+        const double* tq = fetch(gt + 6 * rows * sizeof(double), 3 * rows);
         for (std::size_t s = 0; s < m; ++s) {
-            moment += Vec3d{tq[s], tq[npad + s], tq[2 * npad + s]};
+            moment += Vec3d{tq[s], tq[rows + s], tq[2 * rows + s]};
         }
         for (std::size_t p = 0; p < seeds.m; ++p) {
             moment += Vec3d{at_points[6 * p + 3], at_points[6 * p + 4], at_points[6 * p + 5]};
@@ -899,17 +908,16 @@ private:
     static_assert(kLeafSize == 8, "adjoint.cu's kLeafSlots");
     static constexpr std::size_t kWarps = kGroup / 32;
 
-    // The chunks of one kind of item (clusters, leaves, strips, strip clusters) on the GPU, the
-    // plain targets' groups apart from the Neumann rows' (neumann_from_ on), which their own
-    // kernels take; and the lists of groups they index.
-    // A gather's chunks, of the plain targets and of the Neumann rows', and per item the range of
-    // each that are its (plain_offset, sheets_offset; items + 1 each), and the items' ids where
-    // they are not their indices (id).
+    // The chunks of one kind of item (clusters, leaves, strips, strip clusters) on the GPU: count's
+    // of the plain targets' groups, of the Neumann rows' (neumann_from_ on), which their own
+    // kernels take, and of those with rows of their potentials (PanelData::rows), once more for
+    // these; the lists of groups they index; per item, its slots' range (offset; items + 1); and
+    // the items' ids where they are not their indices (id).
     struct Chunks {
-        explicit Chunks(Device& dev)
-            : list(dev), plain(dev), sheets(dev), plain_offset(dev), sheets_offset(dev), id(dev) {}
-        DeviceBuffer list, plain, sheets, plain_offset, sheets_offset, id;
-        std::size_t items = 0, plain_count = 0, sheets_count = 0;
+        explicit Chunks(Device& dev) : list(dev), chunk(dev), offset(dev), id(dev) {}
+        DeviceBuffer list, chunk, offset, id;
+        std::size_t items = 0;
+        std::array<std::size_t, 3> count{};
     };
 
     // What the transposes need, made on first use: the chunks of the clusters, the leaves, the
@@ -930,7 +938,7 @@ private:
         DeviceBuffer member_offset, member_entry;
         std::size_t strip_panels = 0;
         const TreeCode* member_tree = nullptr;
-        DeviceBuffer lambda;          // float, npad
+        DeviceBuffer lambda;        // float, rows
         DeviceBuffer z, zw, L, SL;  // double: per panel, strip, cluster term, strip cluster term
         DeviceBuffer T, ST;         // shape's: per cluster and strip cluster, terms of order p + 1
         DeviceBuffer centres;       //   and the clusters' centres' derivatives (3 each)
@@ -1048,46 +1056,54 @@ private:
         return l;
     }
 
-    // Cuts each item's groups, entries range(a) of list (increasing), into chunks for the plain
-    // targets' kernels and the Neumann rows' (all of them: all_sheets); id(a) is the item the
-    // kernels see.
-    template <class Range, class Id>
+    // Cuts each item's groups, entries range(a) of list (increasing), into chunks (Chunks), a flow
+    // field's all for the Neumann rows' kernels; id(a) is the item the kernels see.
+    template <class Of, class Id>
     void make_chunks(Chunks& c, std::size_t items, const std::vector<std::uint32_t>& list,
-                     Range&& range, Id&& id, bool all_sheets = false) {
-        const auto gn = static_cast<std::uint32_t>(all_sheets ? 0 : neumann_from_ / kTreeGroup);
-        std::vector<Chunk> part[2];
-        std::vector<std::uint32_t> offset[2] = {{0}, {0}}, ids(items);
+                     Of&& range, Id&& id, bool field = false) {
+        const auto gn = static_cast<std::uint32_t>(field ? 0 : neumann_from_ / kTreeGroup);
+        const auto gp =
+            field ? ~std::uint32_t{0} : static_cast<std::uint32_t>(d_.target(d_.npad) / kTreeGroup);
+        std::array<std::vector<Chunk>, 3> kinds;
+        std::vector<std::uint32_t> offset{0}, ids(items);
+        std::uint32_t slot = 0;
         bool same = true;
         for (std::size_t a = 0; a < items; ++a) {
             const auto [b, e] = range(a);
-            const auto mid = static_cast<std::uint32_t>(
-                std::lower_bound(list.begin() + b, list.begin() + e, gn) - list.begin());
+            const auto from = [&, b = b, e = e](std::uint32_t group) {
+                return static_cast<std::uint32_t>(
+                    std::lower_bound(list.begin() + b, list.begin() + e, group) - list.begin());
+            };
             const auto item = static_cast<std::uint32_t>(id(a));
-            for (std::uint32_t s = b; s < mid; s += kAdjointChunk) {
-                part[0].push_back({item, s, std::min(mid, s + kAdjointChunk)});
+            const std::uint32_t mid = from(gn);
+            const std::array<std::array<std::uint32_t, 2>, 3> parts{
+                {{b, mid}, {mid, e}, {from(gp), e}}};
+            for (std::size_t kind = 0; kind < 3; ++kind) {
+                const auto [lo, hi] = parts[kind];
+                for (std::uint32_t s = lo; s < hi; s += kAdjointChunk) {
+                    kinds[kind].push_back({item, s, std::min(hi, s + kAdjointChunk), slot++});
+                }
             }
-            for (std::uint32_t s = mid; s < e; s += kAdjointChunk) {
-                part[1].push_back({item, s, std::min(e, s + kAdjointChunk)});
-            }
-            offset[0].push_back(static_cast<std::uint32_t>(part[0].size()));
-            offset[1].push_back(static_cast<std::uint32_t>(part[1].size()));
+            offset.push_back(slot);
             ids[a] = item;
             same = same && item == a;
         }
+        std::vector<Chunk> all;
+        all.reserve(slot);
+        for (std::size_t kind = 0; kind < 3; ++kind) {
+            all.insert(all.end(), kinds[kind].begin(), kinds[kind].end());
+            c.count[kind] = kinds[kind].size();
+        }
         c.list.upload(list);
-        c.plain.upload(part[0]);
-        c.sheets.upload(part[1]);
-        c.plain_offset.upload(offset[0]);
-        c.sheets_offset.upload(offset[1]);
+        c.chunk.upload(all);
+        c.offset.upload(offset);
         if (!same) {
             c.id.upload(ids);
         }
         c.items = items;
-        c.plain_count = part[0].size();
-        c.sheets_count = part[1].size();
     }
 
-    // The gathers' arguments common to all, for lambda (float, npad, on the GPU).
+    // The gathers' arguments common to all, for lambda (float, rows, on the GPU).
     AdjointArgs adjoint_args(CUdeviceptr lambda) const {
         AdjointArgs x{};
         x.dense = tree_ ? 0 : 1;
@@ -1107,37 +1123,39 @@ private:
                 std::uint32_t per = 0) {
         gather(dev_.plain_t.*which, dev_.sheets_t.*which, c, x, params_, width, split, range, per);
     }
-    // The same with kernels plain and sheets for the two kinds of chunks, parameters prm, and the
+    // The same with kernels plain and sheets (the Neumann rows' chunks'), parameters prm, and the
     // leaves' panels' values c to x.out at c * stride + j (stride nonzero).
     void gather(CUfunction plain_f, CUfunction sheets_f, const Chunks& c, AdjointArgs x, Params prm,
                 std::uint32_t width, std::uint32_t split, CUdeviceptr range, std::uint32_t per,
                 std::uint32_t stride = 0) {
-        if (c.plain_count + c.sheets_count == 0) {
+        const std::size_t all = c.count[0] + c.count[1] + c.count[2];
+        if (all == 0) {
             return;
         }
         x.list = c.list.get();
-        CUdeviceptr slots = slots_.ensure((c.plain_count + c.sheets_count) * width * sizeof(float));
-        for (const bool sheets : {false, true}) {
-            const std::size_t count = sheets ? c.sheets_count : c.plain_count;
+        x.slots = slots_.ensure(all * width * sizeof(float));
+        x.chunks = c.chunk.get();
+        const CUdeviceptr lambda = x.lambda;
+        for (std::size_t kind = 0; kind < 3; ++kind) {
+            const std::size_t count = c.count[kind];
             if (count == 0) {
                 continue;
             }
-            x.chunks = sheets ? c.sheets.get() : c.plain.get();
             x.count = static_cast<std::uint32_t>(count);
-            x.slots = slots + (sheets ? c.plain_count * width * sizeof(float) : 0);
+            x.lambda = lambda + (kind == 2 ? (d_.rows - d_.npad) * sizeof(float) : 0);
             void* args[] = {&x, &prm};
-            run(sheets ? sheets_f : plain_f, (count + kWarps - 1) / kWarps, 1, args);
+            run(kind == 1 ? sheets_f : plain_f, (count + kWarps - 1) / kWarps, 1, args);
+            x.chunks += count * sizeof(Chunk);
         }
-        CUdeviceptr plain = c.plain_offset.get(), sheets = c.sheets_offset.get(), id = c.id.get();
-        auto base = static_cast<std::uint32_t>(c.plain_count);
+        CUdeviceptr offset = c.offset.get(), id = c.id.get();
         auto items = static_cast<std::uint32_t>(c.items);
-        void* args[] = {&slots, &width, &split,  &plain, &sheets, &base, &id,
-                        &range, &per,   &stride, &items, &x.out,  &x.top};
+        void* args[] = {&x.slots, &width,  &split, &offset, &id,   &range,
+                        &per,     &stride, &items, &x.out,  &x.top};
         run(dev_.chunk_sums, groups(c.items * width), 1, args);
     }
 
     // y (sorted unknowns, double, on the GPU) = A^T lambda (doublet) or S^T lambda, for one vector
-    // lambda (float, npad, on the GPU): the gathers into the panels' z, the strips' zw and the
+    // lambda (float, rows, on the GPU): the gathers into the panels' z, the strips' zw and the
     // clusters' L; L pushed down the tree and the leaves' shares; the strips' sums; the precise
     // path's corrections; then folded into the unknowns.
     void transposed_sorted(CUdeviceptr lambda, CUdeviceptr y, bool doublet) {
@@ -1301,7 +1319,7 @@ private:
         FieldAdjoint fx{};
         fx.w = a.fw.upload(wf);
         fx.self = a.fself.upload(sf);
-        fx.npad = params_.npad;
+        fx.rows = static_cast<std::uint32_t>(d_.rows);
         a.flam.upload(lf);
         return fx;
     }
@@ -1458,32 +1476,39 @@ private:
         return at;
     }
 
-    // Runs dense kernel `which` (a panel per thread) over the plain targets [0, neumann_from_) and
-    // the others [neumann_from_, m), each split over the grid's y into parts enough for about
-    // kSplitThreads threads (each part 32 targets at least), each part's `width` sums a panel in
-    // its slots; then x.out (width a panel) gains their sums in order.
+    // Runs dense kernel `which` (a panel per thread) over the plain targets [0, neumann_from_), the
+    // others [neumann_from_, m) and, as plain ones, those whose potentials have rows, each split
+    // over the grid's y into parts enough for about kSplitThreads threads (each part 32 targets at
+    // least), each part's `width` sums a panel in its slots; then x.out (width a panel) gains their
+    // sums in order.
     void dense(CUfunction Device::Gradients::* which, AdjointArgs x, std::uint32_t width) {
         const std::size_t m = d_.m, n = d_.n, nf = std::min(neumann_from_, m);
-        std::size_t splits[2] = {0, 0};
-        for (const bool sheets : {false, true}) {
-            const std::size_t first = sheets ? nf : 0, end = sheets ? m : nf;
-            splits[sheets] =
-                first == end ? 0
-                             : std::clamp<std::size_t>((kSplitThreads + n - 1) / n, 1,
-                                                       (end - first + kTreeGroup - 1) / kTreeGroup);
+        std::array<Range, 3> parts{{{false, 0, nf, 0, 0},
+                                    {true, nf, m, 0, 0},
+                                    {false, d_.target(d_.npad), m, d_.rows - d_.npad, 0}}};
+        std::size_t all = 0;
+        for (Range& r : parts) {
+            r.splits =
+                r.first >= r.end
+                    ? 0
+                    : std::clamp<std::size_t>((kSplitThreads + n - 1) / n, 1,
+                                              (r.end - r.first + kTreeGroup - 1) / kTreeGroup);
+            all += r.splits;
         }
-        const std::size_t all = splits[0] + splits[1];
         CUdeviceptr slots = slots_.ensure(all * n * width * sizeof(double));
+        const CUdeviceptr lambda = x.lambda;
+        x.dslots = slots;
         Params prm = params_;
-        for (const bool sheets : {false, true}) {
-            if (splits[sheets] == 0) {
+        for (const Range& r : parts) {
+            if (r.splits == 0) {
                 continue;
             }
-            prm.first = static_cast<std::uint32_t>(sheets ? nf : 0);
-            prm.m = static_cast<std::uint32_t>(sheets ? m : nf);
-            x.dslots = slots + (sheets ? splits[0] * n * width * sizeof(double) : 0);
+            prm.first = static_cast<std::uint32_t>(r.first);
+            prm.m = static_cast<std::uint32_t>(r.end);
+            x.lambda = lambda + r.row * sizeof(float);
             void* args[] = {&x, &prm};
-            run((sheets ? dev_.sheets_t : dev_.plain_t).*which, groups(n), splits[sheets], args);
+            run((r.sheets ? dev_.sheets_t : dev_.plain_t).*which, groups(n), r.splits, args);
+            x.dslots += r.splits * n * width * sizeof(double);
         }
         auto count = static_cast<std::uint32_t>(all), panels = static_cast<std::uint32_t>(n);
         void* args[] = {&slots, &count, &panels, &width, &x.out};
@@ -1496,8 +1521,8 @@ private:
         set_current();
         Adjoint& a = adjoint();
         const std::size_t m = d_.m;
-        std::vector<float> lam(d_.npad);
-        CUdeviceptr y = out_.ensure(d_.npad * sizeof(double));
+        std::vector<float> lam(d_.rows);
+        CUdeviceptr y = out_.ensure(m * sizeof(double));
         for (std::size_t c = 0; c < static_cast<std::size_t>(k); ++c) {
             scatter_sorted_transposed(d_, lambda + c * m, 1, lam.data());
             transposed_sorted(a.lambda.upload(lam), y, doublet);
@@ -1511,14 +1536,16 @@ private:
     // out_ = A^T v for k vectors already on the GPU (double, sorted), as apply_vectors.
     void apply_transposed_vectors(Vectors v, int k) {
         Adjoint& a = adjoint();
-        CUdeviceptr lambda = a.lambda.ensure(d_.npad * sizeof(float));
-        CUdeviceptr out = out_.ensure(out_count(k) * sizeof(double));
+        CUdeviceptr lambda = a.lambda.ensure(d_.rows * sizeof(float));
+        CUdeviceptr out = out_.ensure(out_count(k) * sizeof(double)), beside = beside_.get();
         auto m = static_cast<std::uint32_t>(d_.m), npad = params_.npad;
+        auto rows = static_cast<std::uint32_t>(d_.rows);
+        auto trailing = static_cast<std::uint32_t>(d_.trailing_begin);
         for (int q = 0; q < k; ++q) {
             CUdeviceptr vq = v.p[q];
-            void* args[] = {&vq, &lambda, &m, &npad};
-            run(dev_.to_lambda, groups(npad), 1, args);
-            transposed_sorted(lambda, out + static_cast<std::size_t>(q) * npad * sizeof(double),
+            void* args[] = {&vq, &lambda, &beside, &trailing, &m, &npad, &rows};
+            run(dev_.to_lambda, groups(rows), 1, args);
+            transposed_sorted(lambda, out + static_cast<std::size_t>(q) * d_.rows * sizeof(double),
                               true);
         }
     }
@@ -1708,14 +1735,19 @@ private:
         std::vector<float> omegas(pairs.size());
         dev_.check(dev_.api.cuMemcpyDtoH(omegas.data(), domega, omegas.size() * sizeof(float)),
                    "download");
-        // By target (the pairs' order) for pf_finish, and by panel for pf_correct_t.
-        std::vector<std::uint32_t> col(pairs.size()), target(d_.npad + 1, 0), panel(d_.n + 1, 0);
+        // The rows that hold the targets' potentials: at trailing edges those of their own.
+        const auto row_of = [&](std::uint32_t i) {
+            const bool trailing = i >= d_.trailing_begin && i < d_.trailing_end;
+            return static_cast<std::uint32_t>(trailing ? d_.potential_row(i) : i);
+        };
+        // By row (the pairs' order) for pf_finish, and by panel for pf_correct_t.
+        std::vector<std::uint32_t> col(pairs.size()), target(d_.rows + 1, 0), panel(d_.n + 1, 0);
         std::vector<double> val(pairs.size());
         for (std::size_t e = 0; e < pairs.size(); ++e) {
             const auto [i, j] = pairs[e];
             col[e] = j;
             val[e] = precise_solid_angle(d_, i, j) - omegas[e];
-            ++target[i + 1];
+            ++target[row_of(i) + 1];
             ++panel[j + 1];
         }
         std::partial_sum(target.begin(), target.end(), target.begin());
@@ -1724,7 +1756,7 @@ private:
         std::vector<double> tval(pairs.size());
         for (std::size_t e = 0; e < pairs.size(); ++e) {
             const std::uint32_t q = at[pairs[e][1]]++;
-            row[q] = pairs[e][0];
+            row[q] = row_of(pairs[e][0]);
             tval[q] = val[e];
         }
         fix_pairs_ = pairs.size();
@@ -1736,8 +1768,8 @@ private:
         fix_tval_.upload(tval);
     }
 
-    // out_ (k x npad, sorted) = A s for the k strength vectors in s_ (k x n, float, sorted) and
-    // the strips' strengths in sw_.
+    // out_ (k x rows, sorted) = A s for the k strength vectors in s_ (k x n, float, sorted) and
+    // the strips' strengths in sw_, row by row: trailing edges' potentials are not added yet.
     void apply_sorted(int k) {
         CUdeviceptr ds = s_.get(), dsw = sw_.get();
         CUdeviceptr dp = panels_.get(), dx = tx_.get(), dy = ty_.get(), dz = tz_.get();
@@ -1770,6 +1802,22 @@ private:
             run(dev_.strip_strengths, groups(strips), static_cast<std::size_t>(k), args);
         }
         apply_sorted(k);
+        add_potentials(out_.get(), k, true);
+    }
+
+    // Each trailing edge's row of out (k x rows, double, on the GPU) gains the potentials it adds
+    // (weighted), as scatter_sorted's; or its own target's alone, for sums over a target's rows.
+    void add_potentials(CUdeviceptr out, int k, bool weighted) {
+        if (d_.rows == d_.npad) {
+            return;
+        }
+        CUdeviceptr beside = weighted ? beside_.get() : 0;
+        auto first = static_cast<std::uint32_t>(d_.trailing_begin);
+        auto m = static_cast<std::uint32_t>(d_.m), rows = static_cast<std::uint32_t>(d_.rows);
+        auto extra = static_cast<std::uint32_t>(d_.rows - d_.npad);
+        void* args[] = {&out, &beside, &first, &m, &rows, &extra};
+        run(dev_.add_potentials, groups(d_.m - d_.trailing_begin), static_cast<std::size_t>(k),
+            args);
     }
 
     // The block preconditioner (src/backends/blocks.hpp), assembled and factored on the GPU.
@@ -1826,8 +1874,10 @@ private:
         }
         BlockArgs args = b->args();
         CUdeviceptr dp = panels_.get(), dst = strips_.get();
-        CUdeviceptr so = b->strip_offset.get(), sf = b->strip_of.get();
-        void* assemble[] = {&dp, &dst, &so, &sf, &args, &params_, &dq_};
+        CUdeviceptr so = b->strip_offset.get(), sf = b->strip_of.get(), beside = beside_.get();
+        auto first = static_cast<std::uint32_t>(d_.trailing_begin);
+        auto end = static_cast<std::uint32_t>(d_.trailing_end);
+        void* assemble[] = {&dp, &dst, &so, &sf, &args, &params_, &dq_, &beside, &first, &end};
         run(dev_.block_assemble, b->count, groups(b->max_size * b->max_size / 4 + 1), assemble);
         void* lu[] = {&args};
         run(dev_.block_lu, b->count, 1, lu, lu_stage(b->max_size));
@@ -1846,7 +1896,7 @@ private:
     }
 
     [[nodiscard]] std::size_t out_count(int k) const {
-        return static_cast<std::size_t>(k) * d_.npad;
+        return static_cast<std::size_t>(k) * d_.rows;
     }
 
     // The slots of the operators' kernels' splits for k vectors (launch's), with out_ for their
@@ -1856,13 +1906,41 @@ private:
         return slots_.ensure(slot_bytes(k, splits));
     }
 
-    // The bytes split_run's slots take for k values a target, in sp splits for the plain targets
-    // (neumann_splits(sp) for the Neumann rows).
-    [[nodiscard]] std::size_t slot_bytes(std::size_t k, std::size_t sp) const {
-        const std::size_t ns = neumann_splits(sp), plain = neumann_from_;
-        const std::size_t sheets = d_.npad - neumann_from_;
-        return k * sizeof(double) *
-               std::max(sp * batch_rows(k, sp, plain), ns * batch_rows(k, ns, sheets));
+    // The targets [first, end) of one launch of an operator, of the sheets' kernels or the plain
+    // ones, in `splits` parts, and how far past them their rows are.
+    struct Range {
+        bool sheets;
+        std::size_t first, end, row, splits;
+    };
+    // An operator's launches: the plain kernels' over the targets before neumann_from_ in `splits`,
+    // the sheets' over the others, and the plain ones' again over those whose potentials have rows
+    // (PanelData::rows). The last two are few, so they take more splits, up to kMaxNeumannSplits,
+    // for their launches to fill the GPU too (a 12k-panel wing's direct sums: 0.59 ms with at most
+    // 64, 0.47 with 256).
+    [[nodiscard]] std::vector<Range> ranges(std::size_t splits) const {
+        std::vector<Range> all;
+        const auto add = [&](bool sheets, std::size_t first, std::size_t end, std::size_t row,
+                             std::size_t most) {
+            if (first < end) {
+                all.push_back(
+                    {sheets, first, end, row,
+                     std::clamp<std::size_t>(splits * d_.npad / (end - first), splits, most)});
+            }
+        };
+        const std::size_t few = std::max(splits, kMaxNeumannSplits);
+        add(false, 0, neumann_from_, 0, splits);
+        add(true, neumann_from_, d_.npad, 0, few);
+        add(false, d_.target(d_.npad), d_.npad, d_.rows - d_.npad, few);
+        return all;
+    }
+
+    // The bytes split_run's slots take for k values a target, over the ranges of `splits`.
+    [[nodiscard]] std::size_t slot_bytes(std::size_t k, std::size_t splits) const {
+        std::size_t most = 0;
+        for (const Range& r : ranges(splits)) {
+            most = std::max(most, r.splits * batch_rows(k, r.splits, r.end - r.first));
+        }
+        return k * sizeof(double) * most;
     }
 
     // The targets a batch of split_run takes of `count`: so many that its slots (k values a
@@ -1871,52 +1949,47 @@ private:
         return std::min(count, std::max(kGroup, kSlotDoubles / (k * sp) / kGroup * kGroup));
     }
 
-    // Runs kernel f, a target per thread over the grid's x and split over its y into sp parts,
-    // on the targets [first, end) in batches (batch_rows), each split's k sums a target into its
-    // slots (slots_, as split_slots or slot_bytes sized them), and pf_finish after each batch:
-    // into out (k columns of npad) the slots' sums in split order, with the precise path's
+    // Runs kernel f on range r's targets, a target per thread over the grid's x and split over its
+    // y, in batches (batch_rows), each split's k sums a target into its slots (slots_, as
+    // split_slots or slot_bytes sized them), and pf_finish after each batch: into the targets' rows
+    // of out (k columns of d_.rows) the slots' sums in split order, with the precise path's
     // corrections of the strengths `corrected` (on the GPU; 0: none). args holds &prm, whose
     // `first` and `rows` each batch sets.
-    void split_run(CUfunction f, Params& prm, void** args, std::size_t first, std::size_t end,
-                   std::size_t sp, int k, CUdeviceptr out, CUdeviceptr corrected) {
-        const std::size_t step = batch_rows(static_cast<std::size_t>(k), sp, end - first);
+    void split_run(CUfunction f, Params& prm, void** args, const Range& r, int k, CUdeviceptr out,
+                   CUdeviceptr corrected) {
+        const std::size_t step = batch_rows(static_cast<std::size_t>(k), r.splits, r.end - r.first);
         CUdeviceptr slots = slots_.get(), s = corrected;
-        CUdeviceptr off = corrected != 0 && fix_pairs_ > 0 ? fix_target_.get() : 0;
+        CUdeviceptr off = corrected != 0 && fix_pairs_ > 0
+                              ? fix_target_.get() + r.row * sizeof(std::uint32_t)
+                              : 0;
         CUdeviceptr col = fix_col_.get(), val = fix_val_.get();
-        auto P = static_cast<std::uint32_t>(sp);
-        std::uint32_t n = params_.n, npad = params_.npad, lanes = 1;
+        out += r.row * sizeof(double);
+        auto P = static_cast<std::uint32_t>(r.splits);
+        std::uint32_t n = params_.n, stride = static_cast<std::uint32_t>(d_.rows), lanes = 1;
         while (lanes < 32 && lanes * 8 < P) {  // about 8 slots a lane
             lanes *= 2;
         }
-        for (std::size_t b = first; b < end; b += step) {
+        for (std::size_t b = r.first; b < r.end; b += step) {
             prm.first = static_cast<std::uint32_t>(b);
-            prm.rows = static_cast<std::uint32_t>(std::min(step, end - b));
-            run(f, prm.rows / kGroup, sp, args);
+            prm.rows = static_cast<std::uint32_t>(std::min(step, r.end - b));
+            run(f, prm.rows / kGroup, r.splits, args);
             std::uint32_t rows = prm.rows, f0 = prm.first;
-            void* fin[] = {&slots, &P, &lanes, &rows, &f0, &off, &col, &val, &s, &n, &npad, &out};
+            void* fin[] = {&slots, &P, &lanes, &rows, &f0, &off, &col, &val, &s, &n, &stride, &out};
             run(dev_.finish, groups(std::size_t{rows} * lanes), static_cast<std::size_t>(k), fin);
         }
         prm.first = 0;
         prm.rows = 0;
     }
 
-    // Launches operator kernel `which` of the plain operators over the targets before
-    // neumann_from_ and of the sheets' over the rest, into out_ (split_run). The latter are few,
-    // so they take more splits, up to kMaxNeumannSplits, for their launch to fill the GPU too (a
-    // 12k-panel wing's direct sums: 0.59 ms with at most 64, 0.47 with 256). Each split stores
+    // Launches operator kernel `which` over its ranges, into out_ (split_run). Each split stores
     // its sums in its own slots, which pf_finish adds in order, so that the results repeat bit for
     // bit, with the precise path's corrections of the strengths `corrected` (the doublets', on
     // the GPU; 0: none). args holds &params_ and slots_ (split_slots).
     void launch(Kernels which, int k, void** args, std::size_t splits, CUdeviceptr corrected = 0) {
-        split_run((dev_.plain.*which)[k], params_, args, 0, neumann_from_, splits, k, out_.get(),
-                  corrected);
-        split_run((dev_.sheets.*which)[k], params_, args, neumann_from_, d_.npad,
-                  neumann_splits(splits), k, out_.get(), corrected);
-    }
-    [[nodiscard]] std::size_t neumann_splits(std::size_t splits) const {
-        return std::clamp<std::size_t>(splits * d_.npad /
-                                           std::max<std::size_t>(1, d_.npad - neumann_from_),
-                                       splits, kMaxNeumannSplits);
+        for (const Range& r : ranges(splits)) {
+            split_run(((r.sheets ? dev_.sheets : dev_.plain).*which)[k], params_, args, r, k,
+                      out_.get(), corrected);
+        }
     }
 
     // The treecode's moments of the k strength vectors s (sorted, on the GPU): the leaves from
@@ -2082,7 +2155,7 @@ private:
         return field_tree_.get();
     }
 
-    // y (k x m, original order) <- the results (k x npad, sorted).
+    // y (k x m, original order) <- the results (k x rows, sorted).
     void scatter(int k, double* y) {
         const std::size_t count = out_count(k);
         double* o = hout_.ensure(count);
@@ -2097,9 +2170,10 @@ private:
     DeviceBuffer panels_, tx_, ty_, tz_, tlo_, q_, strips_, s_, sw_, sigma_, points_, out_;
     DeviceBuffer slots_;    // the operators' kernels' splits' sums (launch)
     DeviceBuffer unknown_;  // PanelData::unknown, unallocated (null) without mirror images
-    // The precise path's corrections (correct_precise): by target, each pair's panel and value;
-    // by panel, each pair's target and value.
+    // The precise path's corrections (correct_precise): by row, each pair's panel and value;
+    // by panel, each pair's row and value.
     DeviceBuffer fix_target_, fix_col_, fix_val_, fix_panel_, fix_row_, fix_tval_;
+    DeviceBuffer beside_;  // PanelData::beside, unallocated (null) without trailing edges
     std::size_t fix_pairs_ = 0;
     CUdeviceptr dq_ = 0;  // the targets' Neumann vectors (float4), or null without thin sheets
     std::size_t neumann_from_ = 0;  // the first target of the Neumann kernels' launch
@@ -2183,7 +2257,7 @@ public:
         }
         Vectors b = vectors(b_, n_, 0, systems), v0 = basis(0, systems);
         CUdeviceptr y = be_.out_.get(), part = part_.get();
-        auto stride = static_cast<std::uint32_t>(be_.d_.npad), n = static_cast<std::uint32_t>(n_);
+        auto stride = static_cast<std::uint32_t>(be_.d_.rows), n = static_cast<std::uint32_t>(n_);
         void* args[] = {&b, &y, &stride, &v0, &n, &part};
         be_.run(be_.dev_.gm_residual, chunks_, na, args);
         sum(1, na, kNorm());
@@ -2211,7 +2285,7 @@ public:
         apply(in, na);
         Vectors w;
         for (std::size_t q = 0; q < na; ++q) {
-            w.p[q] = be_.out_.get() + q * be_.d_.npad * sizeof(double);
+            w.p[q] = be_.out_.get() + q * be_.d_.rows * sizeof(double);
         }
         // Classical Gram-Schmidt twice: w's coefficients on V_0 .. V_j (h1), subtracted, again
         // (h2), subtracted, and the norm of what is left.

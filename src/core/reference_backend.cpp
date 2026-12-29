@@ -52,12 +52,13 @@ pf::V3<T> area_of(const Tri<T>& t) {
 }
 
 // A row as the shape derivatives weigh it: its target, Neumann scale (geometry.cpp's sheet_scale;
-// zero for a Dirichlet row), the weight of its S sigma - A mu, and that of the velocity there.
+// zero for a Dirichlet row), the weight of its S sigma - A mu, that of the potential's there which
+// trailing edges' rows add (Geometry::trailing), and that of the velocity there.
 template <class T>
 struct Row {
     pf::V3<T> c, q;
     bool neumann = false;
-    double lambda = 0;
+    double lambda = 0, potential = 0;
     bool has_g = false;
     Vec3d g;
 };
@@ -97,11 +98,12 @@ T panel_terms(const Row<T>& r, const Tri<T>& t, bool self, double mu, double sig
             }
             const T dbl = pf::dot(r.q, pf::solid_angle_grad(r.c, t.v0, t.v1, t.v2));
             sum = sum + T(r.lambda) * (src * T(sigma) - dbl * T(mu));
-        } else {
-            const auto k = pf::source_doublet(r.c, t.v0, t.v1, t.v2, normal, area);
-            const T dbl = self ? T(0.0) : k.omega;  // its own is -2 pi, a constant
-            sum = sum + T(r.lambda) * (k.source * T(sigma) - dbl * T(mu));
         }
+    }
+    if (const double value = r.neumann ? r.potential : r.lambda; value != 0) {
+        const auto k = pf::source_doublet(r.c, t.v0, t.v1, t.v2, normal, area);
+        const T dbl = self ? T(0.0) : k.omega;  // its own is -2 pi, a constant
+        sum = sum + T(value) * (k.source * T(sigma) - dbl * T(mu));
     }
     if (r.has_g) {
         pf::V3<T> vel = pf::solid_angle_grad(r.c, t.v0, t.v1, t.v2) * T(mu);
@@ -124,6 +126,9 @@ T strip_terms(const Row<T>& r, const pf::V3<T>& a, const pf::V3<T>& b, const pf:
                                 : pf::solid_angle_strip(r.c, a, b, e);
         sum = sum - T(r.lambda) * dbl * T(mu);
     }
+    if (r.potential != 0) {
+        sum = sum - T(r.potential) * pf::solid_angle_strip(r.c, a, b, e) * T(mu);
+    }
     if (r.has_g) {
         sum = sum + weigh(r.g, pf::solid_angle_strip_grad(r.c, a, b, e) * T(mu));
     }
@@ -143,11 +148,30 @@ public:
         a_.assign(n_ * n_, 0.0);
         s_.assign(n_ * n_, 0.0);
         parallel_for(n_, [&](std::size_t i) {
-            const pf::V3<double> p = v(b.centroid[i]);
             double* arow = &a_[i * n_];
             double* srow = &s_[i * n_];
             const Wake& w = g.wake;
-            if (g.is_neumann(i)) {
+            const auto potential = [&](std::size_t t, double weight) {
+                const pf::V3<double> p = v(b.centroid[t]);
+                for (std::size_t j = 0; j < all_; ++j) {
+                    const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
+                                                      v(b.normal[j]), v(b.area[j]));
+                    // The panel itself, seen from inside: -2 pi.
+                    arow[j % n_] += weight * (j == t ? -2 * std::numbers::pi : k.omega);
+                    srow[j % n_] += weight * k.source;
+                }
+                for (std::size_t j = 0; j < w.count(); ++j) {
+                    add_strip(arow, w, j,
+                              weight *
+                                  pf::solid_angle_strip(p, v(w.a[j]), v(w.b[j]), v(w.direction)));
+                }
+            };
+            if (!g.is_neumann(i)) {
+                potential(i, 1.0);
+                return;
+            }
+            const pf::V3<double> p = v(b.centroid[i]);
+            {
                 // Neumann: the scaled normal velocity, the panel's own ring included, and its own
                 // source's from inside (2 pi along the normal; its in-plane part is normal to q).
                 const pf::V3<double> q = v(g.neumann[i]);
@@ -164,19 +188,8 @@ public:
                               pf::dot(q, pf::solid_angle_strip_grad(p, v(w.a[j]), v(w.b[j]),
                                                                     v(w.direction))));
                 }
-                return;
             }
-            for (std::size_t j = 0; j < all_; ++j) {
-                const auto k = pf::source_doublet(p, v(b.v0[j]), v(b.v1[j]), v(b.v2[j]),
-                                                  v(b.normal[j]), v(b.area[j]));
-                // The panel itself, seen from inside: -2 pi.
-                arow[j % n_] += j == i ? -2 * std::numbers::pi : k.omega;
-                srow[j % n_] += k.source;
-            }
-            for (std::size_t j = 0; j < w.count(); ++j) {
-                add_strip(arow, w, j,
-                          pf::solid_angle_strip(p, v(w.a[j]), v(w.b[j]), v(w.direction)));
-            }
+            g.each_potential(i, potential);
         });
     }
 
@@ -230,14 +243,21 @@ public:
         const auto strip_mu = [&](std::size_t k) {
             return s.mu[w.upper[k] % n_] - (w.lower[k] != kNoPanel ? s.mu[w.lower[k] % n_] : 0.0);
         };
+        std::vector<double> potential(n_, 0.0);  // the rows' weights on each panel's potential
+        for (std::size_t i = 0; i < n_; ++i) {
+            g_.each_potential(
+                i, [&](std::size_t t, double weight) { potential[t] += weight * s.lambda[i]; });
+        }
         const auto active = [&](std::size_t i) {
-            return s.lambda[i] != 0 || (s.g != nullptr && dot(s.g[i], s.g[i]) > 0);
+            return s.lambda[i] != 0 || potential[i] != 0 ||
+                   (s.g != nullptr && dot(s.g[i], s.g[i]) > 0);
         };
         const auto g_of = [&](std::size_t i) { return s.g != nullptr ? &s.g[i] : nullptr; };
         // The rows held fixed, for the panels' and strips' own derivatives.
         std::vector<Row<D9>> rows(n_);
         for (std::size_t i = 0; i < n_; ++i) {
             rows[i] = make_row(fixed_tri<D9>(b, i), g_.is_neumann(i), s.lambda[i], g_of(i));
+            rows[i].potential = potential[i];
             if (rows[i].neumann) {
                 rows[i].q = lift<D9>(g_.neumann[i]);
             }
@@ -249,7 +269,8 @@ public:
                 return;
             }
             const Tri<D9> ti = varied_tri<D9>(b, i);
-            const Row<D9> r = make_row(ti, g_.is_neumann(i), s.lambda[i], g_of(i));
+            Row<D9> r = make_row(ti, g_.is_neumann(i), s.lambda[i], g_of(i));
+            r.potential = potential[i];
             D9 sum = r.neumann && s.q != nullptr ? weigh(s.q[i], r.q) : D9(0.0);
             for (std::size_t j = 0; j < all_; ++j) {
                 const double mu = s.mu[j % n_], sigma = s.sigma[j % n_];

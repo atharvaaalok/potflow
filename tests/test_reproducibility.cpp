@@ -199,15 +199,15 @@ TEST_CASE("results agree with stored values on every platform") {
     // AVX-512, GCC, libstdc++) and on ARM agree to a few parts in ten million; a change beyond
     // the tolerance changes the problem discretized, and these with it.
     const Run w = run(wing());
-    CHECK(dot(w.r.force, kLift) == doctest::Approx(1.7499397684830833).epsilon(2e-6));
-    CHECK(dot(w.r.force, kWind) == doctest::Approx(0.042353136445501233).epsilon(2e-5));
-    CHECK(w.r.induced_drag == doctest::Approx(0.044250630637492912).epsilon(2e-6));
-    CHECK(w.r.moment.y == doctest::Approx(-0.60280142092099409).epsilon(2e-6));
+    CHECK(dot(w.r.force, kLift) == doctest::Approx(1.7523499812295231).epsilon(2e-6));
+    CHECK(dot(w.r.force, kWind) == doctest::Approx(0.041728968856226997).epsilon(2e-5));
+    CHECK(w.r.induced_drag == doctest::Approx(0.044367336300191421).epsilon(2e-6));
+    CHECK(w.r.moment.y == doctest::Approx(-0.60414468852688952).epsilon(2e-6));
     double g2 = 0;
     for (const Vec3d& v : w.g.vertices) {
         g2 += dot(v, v);
     }
-    CHECK(std::sqrt(g2) == doctest::Approx(52.131830280227533).epsilon(2e-5));
+    CHECK(std::sqrt(g2) == doctest::Approx(50.666427051561755).epsilon(2e-5));
 
     // A box without wakes, below the treecode's threshold: dense sums.
     SolverOptions opt;

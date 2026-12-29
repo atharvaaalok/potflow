@@ -30,6 +30,11 @@ void add_target_terms(const PanelData& d, const AdjointSeeds& seeds, const doubl
         const bool neumann = !d.qx.empty() && (d.qx[s] != 0 || d.qy[s] != 0 || d.qz[s] != 0);
         const bool sheet = !d.reach.empty() && d.reach[s] > 1.0f;
         const double li = seeds.lambda != nullptr ? seeds.lambda[i] : 0.0;
+        double potential = 0;  // the rows' weights on the target's potential
+        if (seeds.lambda != nullptr) {
+            d.each_potential(
+                s, [&](std::size_t j, double w) { potential += w * seeds.lambda[d.order[j]]; });
+        }
         const double mi = seeds.mu[i], si = seeds.sigma[i];
         const Vec3d gi = seeds.g != nullptr && sheet ? seeds.g[i] : Vec3d{};
         const bool own = (li != 0 && si != 0) || dot(gi, gi) > 0;
@@ -57,9 +62,10 @@ void add_target_terms(const PanelData& d, const AdjointSeeds& seeds, const doubl
             if (li != 0 && si != 0) {
                 f = f + D9(li * si * 2 * std::numbers::pi) * pf::dot(q, normal);
             }
-        } else if (li != 0 && si != 0) {
+        }
+        if (const double l = neumann ? potential : li; l != 0 && si != 0) {
             // Its own source at its centroid; its own doublet's is -2 pi.
-            f = f + D9(li * si) * pf::source_doublet(c, v[0], v[1], v[2], normal, area).source;
+            f = f + D9(l * si) * pf::source_doublet(c, v[0], v[1], v[2], normal, area).source;
         }
         if (dot(gi, gi) > 0) {
             // Its own doublet's velocity at its centroid (a sheet's sigma is zero).

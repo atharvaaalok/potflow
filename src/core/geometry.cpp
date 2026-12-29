@@ -728,7 +728,7 @@ void shed_sheet_wakes(const TriMesh& mesh, const std::vector<Vec3d>& pos,
 // its Dirichlet row, as the body is not thin across it, and the trailing vortex that leaves the
 // edge's end beside it would otherwise drive the velocity at its collocation points (Cp -73 on a
 // tip cap's last panel).
-void mark_neumann_rows(const TriMesh& mesh, Geometry& g) {
+void mark_neumann_rows(const TriMesh& mesh, const Neighbours& nb, Geometry& g) {
     const std::size_t n = mesh.num_faces();
     const Wake& w = g.wake;
     std::vector<char> row(n, 0);
@@ -771,6 +771,28 @@ void mark_neumann_rows(const TriMesh& mesh, Geometry& g) {
     }
     if (g.neumann_rows == 0) {
         g.neumann.clear();
+    }
+    const auto edge = [&](std::size_t f, std::size_t k) {
+        const std::array<Vec3d, 3> v{g.body.v0[f], g.body.v1[f], g.body.v2[f]};
+        return norm(v[(k + 1) % 3] - v[k]);
+    };
+    const auto longest = [&](std::size_t f) {
+        return std::max({edge(f, 0), edge(f, 1), edge(f, 2)});
+    };
+    for (std::uint32_t f = 0; f < n; ++f) {
+        if (g.is_sheet(f) || !row[f]) {
+            continue;
+        }
+        Geometry::TrailingRow t{f, 0, {kNoPanel, kNoPanel, kNoPanel}};
+        for (std::size_t k = 0; k < 3; ++k) {
+            const std::uint32_t o = nb[f][k];
+            if (o != kNone && kShortEdge * edge(f, k) >= std::max(longest(f), longest(o))) {
+                ++t.edges;
+                t.beside[k] = row[o] && !g.is_sheet(o) ? o : kNoPanel;
+            }
+        }
+        t.edges = std::max(t.edges, 1u);
+        g.trailing.push_back(t);
     }
 }
 
@@ -960,7 +982,7 @@ Geometry build_geometry(const TriMesh& mesh, bool wakes, const WakeOptions& opti
     if (g.sheet_panels > 0) {
         sheet_gradients(mesh, nb, sheds, g);
     }
-    mark_neumann_rows(mesh, g);
+    mark_neumann_rows(mesh, nb, g);
     return g;
 }
 
@@ -973,6 +995,7 @@ Geometry stretched(const Geometry& g, const Vec3d& axis, double factor) {
     t.sharp_edges = g.sharp_edges;
     t.sheet_panels = g.sheet_panels;
     t.neumann_rows = g.neumann_rows;
+    t.trailing = g.trailing;
     t.hole_edges = g.hole_edges;
     t.body.resize(g.body.count());
     t.sheet.resize(g.sheet.size());

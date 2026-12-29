@@ -72,7 +72,7 @@ public:
         to_sorted(mu, k);
         sw_.resize(static_cast<std::size_t>(k) * d_.strips.size() + 1);
         strip_strengths(d_, s_.data(), k, sw_.data());
-        out_.resize(static_cast<std::size_t>(k) * d_.npad);
+        out_.resize(static_cast<std::size_t>(k) * d_.rows);
         if (tree_) {
             moments_.resize(static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms);
             tree_moments(d_, *tree_, s_.data(), k, true, moments_.data(), work_);
@@ -88,7 +88,7 @@ public:
 
     void source(const double* sigma, double* b, int k) override {
         to_sorted(sigma, k);
-        out_.resize(static_cast<std::size_t>(k) * d_.npad);
+        out_.resize(static_cast<std::size_t>(k) * d_.rows);
         if (tree_) {
             moments_.resize(static_cast<std::size_t>(k) * tree_->nodes * kTreeTerms);
             tree_moments(d_, *tree_, s_.data(), k, false, moments_.data(), work_);
@@ -217,7 +217,7 @@ public:
         const std::size_t n = d_.n, m = d_.m, ns = d_.strips.size();
         // Without lambda, the flow field's terms alone (a GPU backend's operators take the rest).
         const TreeCode* ot = seeds.lambda != nullptr ? tree_.get() : nullptr;
-        std::vector<float> lam(d_.npad), mu(n), sigma(n), sw(ns + 1);
+        std::vector<float> lam(d_.rows), mu(n), sigma(n), sw(ns + 1);
         if (seeds.lambda != nullptr) {
             scatter_sorted_transposed(d_, seeds.lambda, 1, lam.data());
         }
@@ -535,7 +535,7 @@ private:
     void transposed(const double* lambda, double* z, int k, bool doublet) {
         const cpu::AdjointKernels& ak = k_.adjoint();
         const auto kk = static_cast<std::size_t>(k);
-        std::vector<float> lam(kk * d_.npad);
+        std::vector<float> lam(kk * d_.rows);
         scatter_sorted_transposed(d_, lambda, k, lam.data());
         std::vector<double> zs(kk * d_.n, 0.0), zw(kk * d_.strips.size(), 0.0);
         if (tree_) {

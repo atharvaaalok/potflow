@@ -205,7 +205,7 @@ kernel void pf_shape_targets(device const PanelRecord* panels [[buffer(0)]],
                              uint2 groups [[threadgroups_per_grid]]) {
     const uint i = gid.x + prm.first, p = gid.y, P = groups.y;
     const Target t = target(tx, ty, tz, tlo, qn, i);
-    const float lam = lambda[i];
+    const float lam = lambda[i + prm.row];
     Sums9 s;
     for (uint c = 0; c < 9; ++c) {
         s.acc[c] = float2(0.0f);
@@ -375,7 +375,7 @@ kernel void pf_shape_sources(device const Chunk* chunks [[buffer(0)]],
             const float aj = prm.dense != 0 ? metal::precise::sqrt(metal::dot(a, a)) : area[j];
             for (uint e = c.begin; e < c.end; ++e) {
                 const uint i = list[e] * 32 + lane;
-                const float lam = lambda[i];
+                const float lam = lambda[row(c, prm, i)];
                 if (lam == 0.0f || i == j) {
                     continue;
                 }
@@ -449,7 +449,7 @@ kernel void pf_shape_strips(device const Chunk* chunks [[buffer(0)]],
         const V3<float> e = v3(prm.dir);
         for (uint q = c.begin; q < c.end; ++q) {
             const uint i = list[q] * 32 + lane;
-            const float lam = lambda[i];
+            const float lam = lambda[row(c, prm, i)];
             if (lam != 0.0f) {
                 strip_pair(ga, gb, target(tx, ty, tz, tlo, qn, i), rec, e, -lam * s);
             }

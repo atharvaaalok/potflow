@@ -6,6 +6,8 @@
 // source panel when every lane is far from it, and the exact kernels otherwise. Thin sheets'
 // targets (Neumann rows) take each kernel's derivative along their scaled normal q instead of its
 // value; a batch holding both kinds (where sheets and bodies meet in the sort) evaluates both.
+// Trailing edges' rows add potentials to those derivatives: rows of their own, past the targets'
+// (PanelData::rows).
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -23,29 +25,29 @@ namespace {
 
 template <int K>
 void apply_k(const Data& d, const float* s, const float* sw, double* y) {
-    for_batches(d.npad, [&](std::size_t i0) {
+    for_batches(d.rows, [&](std::size_t i0) {
         const Targets b = load_targets(d, i0);
         with_rows(b.rows, [&]<Rows R>() {
             Sums<K> sums;
-            auto [far, near] = doublet_kernels<R>(d, b, i0);
+            auto [far, near] = doublet_kernels<R>(d, b);
             add_panels(sums, s, d.n, 0, d.n, far, near);
             sums.flush(s, d.n, near);
             add_strips<K, R>(sums, d, b, sw);
-            sums.store(y, d.npad, i0);
+            sums.store(y, d.rows, i0);
         });
     });
 }
 
 template <int K>
 void source_k(const Data& d, const float* sigma, double* out) {
-    for_batches(d.npad, [&](std::size_t i0) {
+    for_batches(d.rows, [&](std::size_t i0) {
         const Targets b = load_targets(d, i0);
         with_rows(b.rows, [&]<Rows R>() {
             Sums<K> sums;
-            auto [far, near] = source_kernels<R>(d, b, i0);
+            auto [far, near] = source_kernels<R>(d, b);
             add_panels(sums, sigma, d.n, 0, d.n, far, near);
             sums.flush(sigma, d.n, near);
-            sums.store(out, d.npad, i0);
+            sums.store(out, d.rows, i0);
         });
     });
 }
@@ -54,19 +56,19 @@ void source_k(const Data& d, const float* sigma, double* out) {
 template <int K>
 void apply_tree_k(const Data& d, const TreeCode& tc, const float* mo, const float* smo,
                   const float* s, const float* sw, double* y) {
-    for_batches(d.npad, [&](std::size_t i0) {
+    for_batches(d.rows, [&](std::size_t i0) {
         const Targets b = load_targets(d, i0);
-        const std::size_t g = i0 / kTreeGroup;
+        const std::size_t g = b.first / kTreeGroup;
         with_rows(b.rows, [&]<Rows R>() {
             Sums<K> sums;
             add_clusters<K, R>(sums, tc, mo, tc.far_offset[g], tc.far_offset[g + 1], b);
-            auto [far, near] = doublet_kernels<R>(d, b, i0);
+            auto [far, near] = doublet_kernels<R>(d, b);
             for (std::uint32_t q = tc.near_offset[g]; q < tc.near_offset[g + 1]; q += 2) {
                 add_panels(sums, s, d.n, tc.near[q], tc.near[q + 1], far, near);
             }
             sums.flush(s, d.n, near);
             add_strip_tree<K, R>(sums, d, tc, smo, g, b, sw);
-            sums.store(y, d.npad, i0);
+            sums.store(y, d.rows, i0);
         });
     });
 }
@@ -74,18 +76,18 @@ void apply_tree_k(const Data& d, const TreeCode& tc, const float* mo, const floa
 template <int K>
 void source_tree_k(const Data& d, const TreeCode& tc, const float* mo, const float* sigma,
                    double* out) {
-    for_batches(d.npad, [&](std::size_t i0) {
+    for_batches(d.rows, [&](std::size_t i0) {
         const Targets b = load_targets(d, i0);
-        const std::size_t g = i0 / kTreeGroup;
+        const std::size_t g = b.first / kTreeGroup;
         with_rows(b.rows, [&]<Rows R>() {
             Sums<K> sums;
             add_clusters<K, R>(sums, tc, mo, tc.far_offset[g], tc.far_offset[g + 1], b);
-            auto [far, near] = source_kernels<R>(d, b, i0);
+            auto [far, near] = source_kernels<R>(d, b);
             for (std::uint32_t q = tc.near_offset[g]; q < tc.near_offset[g + 1]; q += 2) {
                 add_panels(sums, sigma, d.n, tc.near[q], tc.near[q + 1], far, near);
             }
             sums.flush(sigma, d.n, near);
-            sums.store(out, d.npad, i0);
+            sums.store(out, d.rows, i0);
         });
     });
 }
@@ -140,7 +142,7 @@ void apply(const Data& d, const float* s, const float* sw, double* y, int k) {
     for (int done = 0; done < k; done += 6) {
         const int kk = std::min(6, k - done);
         const auto off = static_cast<std::size_t>(done);
-        dispatch_k<ApplyFn>(kk, d, s + off * d.n, sw + off * d.strips.size(), y + off * d.npad);
+        dispatch_k<ApplyFn>(kk, d, s + off * d.n, sw + off * d.strips.size(), y + off * d.rows);
     }
 }
 
@@ -148,7 +150,7 @@ void source(const Data& d, const float* sigma, double* b, int k) {
     for (int done = 0; done < k; done += 6) {
         const int kk = std::min(6, k - done);
         const auto off = static_cast<std::size_t>(done);
-        dispatch_k<SourceFn>(kk, d, sigma + off * d.n, b + off * d.npad);
+        dispatch_k<SourceFn>(kk, d, sigma + off * d.n, b + off * d.rows);
     }
 }
 
@@ -159,7 +161,7 @@ void apply_tree(const Data& d, const TreeCode& tc, const float* mo, const float*
         const auto off = static_cast<std::size_t>(done);
         dispatch_k<ApplyTreeFn>(kk, d, &tc, mo + off * tc.nodes * kTreeTerms,
                                 smo + off * tc.strip_nodes * kTreeTerms, s + off * d.n,
-                                sw + off * d.strips.size(), y + off * d.npad);
+                                sw + off * d.strips.size(), y + off * d.rows);
     }
 }
 
@@ -169,7 +171,7 @@ void source_tree(const Data& d, const TreeCode& tc, const float* mo, const float
         const int kk = std::min(6, k - done);
         const auto off = static_cast<std::size_t>(done);
         dispatch_k<SourceTreeFn>(kk, d, &tc, mo + off * tc.nodes * kTreeTerms, sigma + off * d.n,
-                                 b + off * d.npad);
+                                 b + off * d.rows);
     }
 }
 
@@ -299,29 +301,30 @@ using Factors = BlockFactors;
 constexpr std::size_t kRows = Factors::kRows;  // the LU's panel width too
 static_assert(kRows % W == 0);
 
-// Block b's matrix into A (column-major, ld rows): entry (r, c) the exact doublet kernel of its
-// panel c at its panel r's collocation point, with the wake strips panel c feeds; zero below its
-// size. A batch of its rows at a time against every column, the targets gathered.
-void assemble_block(const Data& d, const BlockLayout& L, std::size_t b, float* A) {
-    const std::uint32_t* P = L.panel.data() + L.offset[b];
-    const std::size_t s = L.offset[b + 1] - L.offset[b], ld = Factors::rows(s);
-    const bool sheets = !d.qx.empty();
-    std::vector<float> g((sheets ? 10 : 6) * ld);  // the rows' targets; past s, the last's
-    for (std::size_t r = 0; r < ld; ++r) {
-        const std::uint32_t i = P[std::min(r, s - 1)];
+// The exact doublet kernels of a block's panels P[0, s) at the collocation points of the panels
+// T[0, count) (a multiple of W), with the wake strips the panels feed, into A (column-major, ld
+// rows): at Neumann rows' targets their derivatives, unless `potentials`. A batch of targets,
+// gathered, at a time against every column.
+void block_rows(const Data& d, const BlockLayout& L, const std::uint32_t* P, std::size_t s,
+                const std::uint32_t* T, std::size_t count, bool potentials, float* A,
+                std::size_t ld) {
+    const bool sheets = !d.qx.empty() && !potentials;
+    std::vector<float> g((sheets ? 10 : 6) * count);
+    for (std::size_t r = 0; r < count; ++r) {
+        const std::uint32_t i = T[r];
         const float* from[10] = {&d.tx[i], &d.ty[i], &d.tz[i], &d.lx[i], &d.ly[i], &d.lz[i],
                                  nullptr,  nullptr,  nullptr,  nullptr};
         if (sheets) {
             from[6] = &d.qx[i], from[7] = &d.qy[i], from[8] = &d.qz[i], from[9] = &d.reach[i];
         }
         for (std::size_t f = 0; f < (sheets ? 10u : 6u); ++f) {
-            g[f * ld + r] = *from[f];
+            g[f * count + r] = *from[f];
         }
     }
     const V e = broadcast(d.dir);
-    for (std::size_t r0 = 0; r0 < ld; r0 += W) {
+    for (std::size_t r0 = 0; r0 < count; r0 += W) {
         Targets t;
-        auto at = [&](std::size_t f) { return B::load(&g[f * ld + r0]); };
+        auto at = [&](std::size_t f) { return B::load(&g[f * count + r0]); };
         t.t = pf::make_v3(at(0), at(1), at(2));
         t.tl = pf::make_v3(at(3), at(4), at(5));
         t.q = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
@@ -337,8 +340,7 @@ void assemble_block(const Data& d, const BlockLayout& L, std::size_t b, float* A
         }
         IB self;
         for (int l = 0; l < W; ++l) {
-            const std::size_t r = std::min(r0 + static_cast<std::size_t>(l), s - 1);
-            self.v[l] = static_cast<std::int32_t>(P[r]);
+            self.v[l] = static_cast<std::int32_t>(T[r0 + static_cast<std::size_t>(l)]);
         }
         with_rows(t.rows, [&]<Rows R>() {
             for (std::size_t c = 0; c < s; ++c) {
@@ -353,6 +355,40 @@ void assemble_block(const Data& d, const BlockLayout& L, std::size_t b, float* A
                 a.store(A + c * ld + r0);
             }
         });
+    }
+}
+
+// Block b's matrix into A (column-major, ld rows), its panels' rows of the operator restricted to
+// them; zero below its size.
+void assemble_block(const Data& d, const BlockLayout& L, std::size_t b, float* A) {
+    const std::uint32_t* P = L.panel.data() + L.offset[b];
+    const std::size_t s = L.offset[b + 1] - L.offset[b], ld = Factors::rows(s);
+    std::vector<std::uint32_t> T(P, P + s);
+    T.resize(ld, P[s - 1]);
+    block_rows(d, L, P, s, T.data(), ld, false, A, ld);
+    // The potentials trailing edges' rows add, each evaluated once.
+    T.clear();
+    for (std::size_t r = 0; r < s; ++r) {
+        d.each_potential(
+            P[r], [&](std::size_t t, double) { T.push_back(static_cast<std::uint32_t>(t)); });
+    }
+    if (!T.empty()) {
+        std::ranges::sort(T);
+        T.erase(std::ranges::unique(T).begin(), T.end());
+        const std::size_t count = T.size(), pad = Factors::rows(count);
+        T.resize(pad, T.back());
+        std::vector<float> potential(pad * s);
+        block_rows(d, L, P, s, T.data(), pad, true, potential.data(), pad);
+        for (std::size_t r = 0; r < s; ++r) {
+            d.each_potential(P[r], [&](std::size_t t, double weight) {
+                const auto at = static_cast<std::size_t>(
+                    std::lower_bound(T.begin(), T.begin() + static_cast<std::ptrdiff_t>(count), t) -
+                    T.begin());
+                for (std::size_t c = 0; c < s; ++c) {
+                    A[c * ld + r] += static_cast<float>(weight) * potential[c * pad + at];
+                }
+            });
+        }
     }
     for (std::size_t c = 0; c < s; ++c) {
         std::fill(A + c * ld + s, A + (c + 1) * ld, 0.0f);

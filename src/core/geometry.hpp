@@ -1,6 +1,8 @@
 // Panel geometry, trailing edges and wakes: what the influence operators work on.
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -22,6 +24,10 @@ inline constexpr double kSheetOpening = 0.1;
 // 4,956, 1.5% at 19,516 and 0.8% at 154,876 (with Dirichlet rows: 9.6-20%). Two steps leave 1.8%
 // on the finest of those meshes, four 6.3% on a coarse one of 356 panels.
 inline constexpr int kTrailingLayers = 3;
+
+// Those panels' rows add this much of the interior potentials of both panels at each of their edges
+// at least 1 / kShortEdge as long as the longest of either's (Geometry::trailing).
+inline constexpr double kEdgePotential = 0.5, kShortEdge = 4;
 
 // Flat triangles in a frame centred on the body (coordinates stay small, which keeps float kernels
 // accurate). Structure of arrays, as the backends copy it.
@@ -103,6 +109,49 @@ struct Geometry {
     std::size_t neumann_rows = 0;
     [[nodiscard]] bool is_neumann(std::size_t i) const {
         return !neumann.empty() && dot(neumann[i], neumann[i]) > 0;
+    }
+
+    // Alone, those rows of closed bodies see the jump and hardly the mean: where an edge is thin
+    // against its panels, equal strengths on both surfaces cancel in them, the system is nearly
+    // singular, and an unlucky mesh excites it (a NASA CRM of 0.26M panels: a lift of -437, and
+    // -72 with its vertices moved by 0.01 mm). So each adds interior potentials, which see the
+    // mean: half its own and half its neighbour's for every edge between them. The sum leaves out
+    // what alternates between the two triangles of a quad, which the potential's panel-sized steps
+    // get wrong: with a panel's own alone, quads split along crossing diagonals cost 5-9% of the
+    // lift, and 27% with panels stretched along the edge; with the sum, 1% at most. Of 24 random
+    // meshes each of a 4, 6 and 8% thick wing, the lifts' standard deviations are 1.3, 0.7 and
+    // 0.5%; without potentials they ran from -15 to 0.5, for 0.39.
+    //
+    // Neighbours outside these rows add nothing: their own rows make their potentials zero. An
+    // edge short against its panels does not count at all. The panel across it lies far off for
+    // the space between the surfaces: outside the preconditioner's block, it made GMRES build the
+    // solution from terms a thousand times as large, which float loses (panels 500 times as long
+    // as their chord: 39 iterations and lifts of -0.87 to 5.2 for 0.49, against 14).
+    struct TrailingRow {
+        std::uint32_t row;
+        std::uint32_t edges;                  // counted, at least 1
+        std::array<std::uint32_t, 3> beside;  // across them, among these rows; kNoPanel: none
+    };
+    std::vector<TrailingRow> trailing;  // by row; every closed body's Neumann row
+    // Panel j's image in panel i's copy of the mesh. A neighbour across a symmetry plane is the
+    // panel's own image: taken so, a row's neighbours are in its copy, their potentials the same.
+    [[nodiscard]] std::uint32_t in_copy_of(std::size_t i, std::uint32_t j) const {
+        const std::size_t m = unknowns();
+        return static_cast<std::uint32_t>(j % m + i / m * m);
+    }
+    // f(panel, weight) for each interior potential panel i's row adds.
+    template <class F>
+    void each_potential(std::size_t i, F&& f) const {
+        const auto t = std::ranges::lower_bound(trailing, i, {}, &TrailingRow::row);
+        if (t == trailing.end() || t->row != i) {
+            return;
+        }
+        f(i, kEdgePotential * t->edges);
+        for (const std::uint32_t j : t->beside) {
+            if (j != kNoPanel) {
+                f(std::size_t{in_copy_of(i, j)}, kEdgePotential);
+            }
+        }
     }
 
     // Least-squares surface-gradient stencils, CSR: gradient of a panel field f at panel p is

@@ -49,8 +49,10 @@ IB lane_index(std::size_t i0) {
 enum class Rows { Dirichlet, Neumann, Mixed };
 
 // A batch of targets: points (t + tl, two floats), Neumann vectors q (zero in Dirichlet lanes),
-// which lanes are Neumann, and far2's factor for each (Data::reach).
+// which lanes are Neumann, and far2's factor for each (Data::reach); first: its first target, i0
+// but at the rows of targets' potentials (Data::rows).
 struct Targets {
+    std::size_t first = 0;
     V t, tl, q;
     B reach;
     pf::Mask<W> neumann;
@@ -59,12 +61,13 @@ struct Targets {
 
 Targets load_targets(const Data& d, std::size_t i0) {
     Targets b;
-    b.t = targets(d, i0);
-    b.tl = target_lo(d, i0);
+    b.first = d.target(i0);
+    b.t = targets(d, b.first);
+    b.tl = target_lo(d, b.first);
     b.q = pf::make_v3(B(0.0f), B(0.0f), B(0.0f));
     b.reach = B(1.0f);
     b.neumann = B(0.0f) > B(0.0f);
-    if (!d.qx.empty()) {
+    if (!d.qx.empty() && i0 < d.npad) {
         b.q = pf::make_v3(B::load(&d.qx[i0]), B::load(&d.qy[i0]), B::load(&d.qz[i0]));
         b.reach = B::load(&d.reach[i0]);
         b.neumann = pf::dot(b.q, b.q) > B(0.0f);
@@ -164,15 +167,17 @@ template <Rows R>
 // either side of the panel.
 template <Rows R>
 [[gnu::noinline]] B near_source(const Targets& b, const PanelRecord& p, float inv_a,
-                                std::size_t i0, std::size_t j) {
+                                std::size_t j) {
     const V normal = pf::make_v3(B(p.area[0] * inv_a), B(p.area[1] * inv_a), B(p.area[2] * inv_a));
     const Corners c = corners(p, offset(b.t, b.tl, p));
     const auto k = pf::source_doublet_d(c.d0, c.d1, c.d2, normal, broadcast(p.area));
-    return by_rows<R>(b, [&] { return k.source; }, [&] {
-        return pf::pf_select(lane_index(i0) == IB(static_cast<std::int32_t>(j)),
-                             B(2.0f * std::numbers::pi_v<float>) * pf::dot(b.q, normal),
-                             pf::dot(b.q, k.source_grad));
-    });
+    return by_rows<R>(
+        b, [&] { return k.source; },
+        [&] {
+            return pf::pf_select(lane_index(b.first) == IB(static_cast<std::int32_t>(j)),
+                                 B(2.0f * std::numbers::pi_v<float>) * pf::dot(b.q, normal),
+                                 pf::dot(b.q, k.source_grad));
+        });
 }
 
 // Float partial sums of K vectors for a batch of targets. They move into double every kTile terms,
@@ -374,13 +379,13 @@ B point_source(const Targets& b, float area, const V& r, B r2) {
 }
 
 // The far(j, k) and near(j) kernels of add_panels for the doublet and source operators at a batch
-// of targets (first target i0): the exact kernels at the lanes in a panel's near field, the point
+// of targets: the exact kernels at the lanes in a panel's near field, the point
 // forms at the others, lane by lane, so that a target's kernels do not depend on the batch it is
 // in (its width differs between instruction sets) and are the GPUs' (a thread per target). Far
 // from a sliver of width w, the exact source would cancel to a relative error of about eps r / w
 // (on a fine wing's trailing edge, 0.2% of the lift).
 template <Rows R>
-auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
+auto doublet_kernels(const Data& d, const Targets& b) {
     auto far = [&d, &b](std::size_t j, B& k) {
         const PanelRecord& p = d.panels[j];
         const V r = b.t - broadcast(p.c);
@@ -391,7 +396,7 @@ auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
         k = point_doublet<R>(b, p, r, r2);
         return false;
     };
-    auto near = [&d, &b, self = lane_index(i0)](std::size_t j) {
+    auto near = [&d, &b, self = lane_index(b.first)](std::size_t j) {
         const PanelRecord& p = d.panels[j];
         const B exact = near_doublet<R>(b, p, d.lo[j], self, j);
         const V r = b.t - broadcast(p.c);
@@ -403,7 +408,7 @@ auto doublet_kernels(const Data& d, const Targets& b, std::size_t i0) {
 }
 
 template <Rows R>
-auto source_kernels(const Data& d, const Targets& b, std::size_t i0) {
+auto source_kernels(const Data& d, const Targets& b) {
     auto far = [&d, &b](std::size_t j, B& k) {
         const PanelRecord& p = d.panels[j];
         const V r = b.t - broadcast(p.c);
@@ -414,12 +419,12 @@ auto source_kernels(const Data& d, const Targets& b, std::size_t i0) {
         k = point_source<R>(b, d.area[j], r, r2);
         return false;
     };
-    auto near = [&d, &b, i0](std::size_t j) {
+    auto near = [&d, &b](std::size_t j) {
         const PanelRecord& p = d.panels[j];
         const V r = b.t - broadcast(p.c);
         const B r2 = pf::dot(r, r);
         return pf::pf_select(r2 <= near_limit<R>(b, p.far2),
-                             near_source<R>(b, p, 1.0f / d.area[j], i0, j),
+                             near_source<R>(b, p, 1.0f / d.area[j], j),
                              point_source<R>(b, d.area[j], r, r2));
     };
     return std::make_pair(far, near);
@@ -566,23 +571,24 @@ inline double lanes(B x) {
     return s;
 }
 
-// The targets [i0, i0 + W)'s weights in k vectors of npad.
+// The rows [i0, i0 + W)'s weights in k vectors of `rows`.
 template <int K>
 struct Weights {
     B w[K];
-    Weights(const float* lambda, std::size_t npad, std::size_t i0) {
+    Weights(const float* lambda, std::size_t rows, std::size_t i0) {
         for (int c = 0; c < K; ++c) {
-            w[c] = B::load(lambda + static_cast<std::size_t>(c) * npad + i0);
+            w[c] = B::load(lambda + static_cast<std::size_t>(c) * rows + i0);
         }
     }
 };
 
-// The batches (first targets) of the groups listed in [first, last), or every batch.
+// The batches (first rows) of the groups listed in [first, last), or every batch.
 struct Batches {
     const std::uint32_t* first = nullptr;
     const std::uint32_t* last = nullptr;
     std::size_t base = 0;  // the first group's number (field points' chunks)
     std::size_t all = 0;   // without a list: batches [0, all)
+    const Data* d = nullptr;  // with a list: listed targets' potentials (Data::rows) as well
 
     // f(begin, end) for each group's targets: without a list, the batches in groups of
     // kTreeGroup targets, whose float partial sums move into double after each.
@@ -597,6 +603,9 @@ struct Batches {
         for (const std::uint32_t* g = first; g != last; ++g) {
             const std::size_t b = (base + *g) * kTreeGroup;
             f(b, b + kTreeGroup);
+            if (d != nullptr && d->potential_row(b) >= d->npad && d->rows > d->npad) {
+                f(d->potential_row(b), d->potential_row(b) + kTreeGroup);
+            }
         }
     }
     // The same, with flush() after every kTile of the groups' batches and after the last: float
@@ -650,7 +659,7 @@ void cluster_transposed(const Data& d, const TreeCode& tc, std::size_t a, const 
         [&](std::size_t i_begin, std::size_t i_end) {
             for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
                 const Targets b = load_targets(d, i0);
-                const Weights<K> w(lambda, d.npad, i0);
+                const Weights<K> w(lambda, d.rows, i0);
                 with_rows(b.rows, [&]<Rows R>() {
                     const auto ak = [&] {
                         if constexpr (Strip) {

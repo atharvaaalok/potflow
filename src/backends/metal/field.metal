@@ -211,7 +211,7 @@ kernel void pf_field_lists(PF_FIELD_ARGUMENTS) { PF_FIELD_WALK(kLists); }
 kernel void pf_field_targets(PF_FIELD_ARGUMENTS) { PF_FIELD_WALK(kTargets); }
 
 // ---- The gathers over the lists turned around: a SIMD-group per chunk (adjoint.metal's Chunk,
-// prm.npad the points' stride), its lanes the points of each of the chunk's groups in turn. Each
+// prm.rows the points' stride), its lanes the points of each of the chunk's groups in turn. Each
 // takes the transpose (pf_field_*_t, lambda 1) or the shape derivatives (pf_field_*_shape, lambda
 // -1) of the terms the walk's lists hold, with the walk's own kernels.
 
@@ -270,7 +270,7 @@ inline void field_far(device const Chunk* chunks, device const uint* list,
         acc[k] = 0.0f;
     }
     for (uint e = c.begin; e < c.end; ++e) {
-        const Target t = field_target(points, prm.npad, w, list[e] * 32 + lane);
+        const Target t = field_target(points, prm.rows, w, list[e] * 32 + lane);
         if (!live(t)) {
             continue;
         }
@@ -333,7 +333,7 @@ kernel void pf_field_near_t(device const Chunk* chunks [[buffer(0)]],
         const V3<float> av = v3(pj.area);
         float kd = 0.0f, ks = 0.0f;
         for (uint e = c.begin; e < c.end; ++e) {
-            const Target t = field_target(points, prm.npad, w, list[e] * 32 + lane);
+            const Target t = field_target(points, prm.rows, w, list[e] * 32 + lane);
             if (!live(t)) {
                 continue;
             }
@@ -389,7 +389,7 @@ kernel void pf_field_near_shape(device const Chunk* chunks [[buffer(0)]],
             const float aj = area[j];
             for (uint e = c.begin; e < c.end; ++e) {
                 const uint i = list[e] * 32 + lane;
-                const Target t = field_target(points, prm.npad, w, i);
+                const Target t = field_target(points, prm.rows, w, i);
                 if (!live(t) || int(j) == self_of[i]) {
                     continue;
                 }
@@ -429,7 +429,7 @@ kernel void pf_field_strips_t(device const Chunk* chunks [[buffer(0)]],
     const V3<float> e = v3(prm.dir);
     float v = 0.0f;
     for (uint q = c.begin; q < c.end; ++q) {
-        const Target t = field_target(points, prm.npad, w, list[q] * 32 + lane);
+        const Target t = field_target(points, prm.rows, w, list[q] * 32 + lane);
         if (live(t)) {
             const V3<float> da = v3((f3(rec.a) - t.t) + (f3(rec.a_lo) - t.tl));
             v += pf::dot(v3(t.q), pf::solid_angle_strip_grad_r(da, v3(f3(rec.l)), e));
@@ -464,7 +464,7 @@ kernel void pf_field_strips_shape(device const Chunk* chunks [[buffer(0)]],
         device const StripRecord& rec = strips[c.item];
         const V3<float> e = v3(prm.dir);
         for (uint q = c.begin; q < c.end; ++q) {
-            const Target t = field_target(points, prm.npad, w, list[q] * 32 + lane);
+            const Target t = field_target(points, prm.rows, w, list[q] * 32 + lane);
             if (live(t)) {
                 strip_pair(ga, gb, t, rec, e, sv);
             }

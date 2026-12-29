@@ -191,6 +191,22 @@ trailing vortex leaving the edge's end would drive the velocity at its centroids
 source's normal velocity is its inner limit, 2 pi sigma q.n. The lifts then differ by 3.1% at
 1,628 panels and 0.8% at 154,876.
 
+Alone, these rows have the opposite fault: equal strengths on the two surfaces cancel in them. Where
+the edge is thin against its panels the system is nearly singular, and a mesh that excites it
+converges to nonsense: NASA's Common Research Model at 0.26 million panels lifted -437, and -72 with
+its vertices moved by 0.01 mm. So each row i adds, for every edge it shares with a panel j,
+
+    (Phi_i + Phi_j) / 2
+
+where Phi is the Dirichlet row, the potential inside at a panel's centroid, which sees what the
+surfaces share. Its error alternates between the two triangles of a quad where the other surface is
+split along the other diagonal, and cancels in the sum; a panel's own potential alone costs 5-9% of
+the lift there. Neighbours with Dirichlet rows of their own add nothing (their Phi is zero), and
+edges shorter than a quarter of either panel's longest do not count: the panel across one lies far
+off for the space between the surfaces, outside the preconditioner's block. The weights on the
+potentials are symmetric, so the transposed operator takes the same sums of lambda. The backends
+evaluate these potentials as further Dirichlet targets after the others (`PanelData::rows`).
+
 Neumann rows' targets come last in the k-d tree's order (the root's right subtree), so SIMD
 batches and GPU groups rarely mix the two kinds. The GPUs run each operator's kernels without the
 derivatives over the other targets and with them over the Neumann rows' in a launch of their own,

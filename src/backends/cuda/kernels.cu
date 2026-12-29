@@ -1563,33 +1563,62 @@ struct ConstVectors {
     const double* p[kMaxK];
 };
 
-// Each block's dense matrix: the operator restricted to the block's panels, the wake strips their
-// strengths feed included. Grid: (blocks, tiles of entries).
-// qn: the targets' Neumann vectors (thin sheets' rows), or null.
+namespace {
+
+// What a trailing edge's row adds of the potentials of both panels at each edge it counts
+// (geometry.hpp's).
+constexpr double kEdgePotential = 0.5;
+constexpr unsigned kNoPanel = 0xffffffffu;
+
+// Panel j's doublet at panel i's centroid, or its derivative along qi there (Neumann), with the
+// wake strips its strength feeds.
+__device__ __forceinline__ float block_entry(const PanelRecord* __restrict__ panels,
+                                             const StripRecord* __restrict__ strips,
+                                             const unsigned* __restrict__ strip_offset,
+                                             const int* __restrict__ strip_of, const Params& prm,
+                                             unsigned i, unsigned j, float4 qi) {
+    const float4 lo = prm.tlo[i];
+    const Target t{panels[i].c[0], panels[i].c[1], panels[i].c[2], lo.x, lo.y, lo.z,
+                   make_v3(qi.x, qi.y, qi.z), qi.x != 0.0f || qi.y != 0.0f || qi.z != 0.0f, 1.0f};
+    float a = near_doublet_at<true>(panels, j, i, t);
+    for (unsigned w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
+        const int id = strip_of[w];
+        const float om = strip_at<true>(t, strips[abs(id) - 1], v3(prm.dir));
+        a += id > 0 ? om : -om;
+    }
+    return a;
+}
+
+}  // namespace
+
+// Each block's dense matrix: the operator restricted to the block's panels. Trailing edges' rows,
+// the sorted panels [trailing, trailing_end), add their own potential and those of the panels
+// beside them (PanelData::beside) to their derivatives. Grid: (blocks, tiles of entries).
+// qn: the targets' Neumann vectors, or null.
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_block_assemble(const PanelRecord* __restrict__ panels,
                       const StripRecord* __restrict__ strips,
                       const unsigned* __restrict__ strip_offset, const int* __restrict__ strip_of,
-                      BlockArgs b, Params prm, const float4* __restrict__ qn) {
+                      BlockArgs b, Params prm, const float4* __restrict__ qn,
+                      const unsigned* __restrict__ beside, unsigned trailing,
+                      unsigned trailing_end) {
     const unsigned blk = blockIdx.x, first = b.offset[blk], s = b.offset[blk + 1] - first;
     const unsigned* __restrict__ P = b.panel + first;
     float* __restrict__ A = b.factors + b.matrix[blk];
-    const V3<float> e = v3(prm.dir);
+    const float4 none = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (unsigned q = blockIdx.y * kGroup + threadIdx.x; q < s * s; q += gridDim.y * kGroup) {
         const unsigned i = P[q % s], j = P[q / s];
-        const float4 lo = prm.tlo[i];
-        Target t{panels[i].c[0], panels[i].c[1], panels[i].c[2], lo.x, lo.y, lo.z,
-                 make_v3(0.0f, 0.0f, 0.0f), false, 1.0f};
-        if (qn != nullptr) {
-            const float4 qi = qn[i];
-            t.q = make_v3(qi.x, qi.y, qi.z);
-            t.neumann = qi.x != 0.0f || qi.y != 0.0f || qi.z != 0.0f;
-        }
-        float a = near_doublet_at<true>(panels, j, i, t);
-        for (unsigned w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
-            const int id = strip_of[w];
-            const float om = strip_at<true>(t, strips[abs(id) - 1], e);
-            a += id > 0 ? om : -om;
+        float a = block_entry(panels, strips, strip_offset, strip_of, prm, i, j,
+                              qn != nullptr ? qn[i] : none);
+        if (i >= trailing && i < trailing_end) {
+            const unsigned* row = beside + 4 * (i - trailing);
+            for (unsigned k = 0; k < 4; ++k) {
+                const unsigned p = k == 0 ? i : row[k - 1];
+                if (p != kNoPanel) {
+                    a += static_cast<float>(kEdgePotential * (k == 0 ? row[3] : 1u)) *
+                         block_entry(panels, strips, strip_offset, strip_of, prm, p, j, none);
+                }
+            }
         }
         A[q] = a;
     }
@@ -1950,7 +1979,7 @@ extern "C" __global__ void __launch_bounds__(kGroup)
 }
 
 // The operators' results for the targets [first, first + rows), K vectors (grid y): out (K x
-// npad) at target i the sum of its splits' slots (store_split), plus the precise path's
+// stride) at target i the sum of its splits' slots (store_split), plus the precise path's
 // corrections (pf_pair_omega), val[e] s[col[e]] for e from offset[i] to offset[i + 1] (offset
 // null: none). `lanes` (a power of 2, at most 32) take each target, so that many splits' slots
 // load together: lane l adds splits l, l + lanes, ... in order, and the lanes' sums combine in a
@@ -1959,7 +1988,7 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     pf_finish(const double* __restrict__ slots, unsigned splits, unsigned lanes, unsigned rows,
               unsigned first, const unsigned* __restrict__ offset,
               const unsigned* __restrict__ col, const double* __restrict__ val,
-              const float* __restrict__ s, unsigned n, unsigned npad, double* __restrict__ out) {
+              const float* __restrict__ s, unsigned n, unsigned stride, double* __restrict__ out) {
     const unsigned t = blockIdx.x * kGroup + threadIdx.x, r = t / lanes, l = t % lanes;
     const unsigned c = blockIdx.y, k = gridDim.y;
     double sum = 0.0;
@@ -1982,7 +2011,34 @@ extern "C" __global__ void __launch_bounds__(kGroup)
         }
         sum += acc;
     }
-    out[static_cast<size_t>(c) * npad + i] = sum;
+    out[static_cast<size_t>(c) * stride + i] = sum;
+}
+
+// Trailing edges' rows, targets [first, m), of out's vectors (grid y; `rows` each) gain the
+// potentials, `extra` rows past their targets, that they add: their own and those of the panels
+// beside them (PanelData::beside: three and the edges counted, a row), weighted; or with beside
+// null, their own as it is.
+extern "C" __global__ void __launch_bounds__(kGroup)
+    pf_add_potentials(double* __restrict__ out, const unsigned* __restrict__ beside, unsigned first,
+                      unsigned m, unsigned rows, unsigned extra) {
+    const unsigned r = blockIdx.x * kGroup + threadIdx.x, i = first + r;
+    if (i >= m) {
+        return;
+    }
+    double* y = out + static_cast<size_t>(blockIdx.y) * rows;
+    const double* potential = y + extra;
+    if (beside == nullptr) {
+        y[i] += potential[i];
+        return;
+    }
+    double sum = y[i] + kEdgePotential * beside[4 * r + 3] * potential[i];
+    for (unsigned k = 0; k < 3; ++k) {
+        const unsigned j = beside[4 * r + k];
+        if (j != kNoPanel) {
+            sum += kEdgePotential * potential[j];
+        }
+    }
+    y[i] = sum;
 }
 
 // sw (k x strips) <- s[upper] - s[lower]: the wake strips' strengths.

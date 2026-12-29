@@ -28,7 +28,7 @@ struct BlockFactors {
     std::vector<std::uint16_t> perm;
 };
 
-// The kernels' transposes, for gradients (cpu_adjoint.cpp). lambda (k x npad, sorted, float) is
+// The kernels' transposes, for gradients (cpu_adjoint.cpp). lambda (k x rows, sorted, float) is
 // zero past the targets; z (k x n, sorted) and zw (k x strips) gain the transposes' panel and strip
 // parts. With the treecode the far clusters' parts go into L and the strip clusters' into SL
 // instead, as cotangents of their moments (vector, node, term; for tree_moments_transposed and
@@ -56,7 +56,7 @@ struct AdjointKernels {
 // The shape derivatives (cpu_shape.cpp; Backend::shape): of lambda^T (S sigma - A mu) and of
 // weighted flow-field velocities, with respect to the targets, the panels' vertices and the strips'
 // ends, as the kernels evaluate them. Each target's own panel is left out (the backend takes those
-// pairs whole). Floats, sorted: lambda (npad, zero past the targets), mu and sigma (n), sw
+// pairs whole). Floats, sorted: lambda (rows, zero past the targets), mu and sigma (n), sw
 // (strips); with a treecode, moments (per node) and strip_moments (per strip node) of the
 // strengths: S sigma's less A mu's for the operators, the doublets' less the sources' for the
 // field.
@@ -104,9 +104,9 @@ struct ShapeKernels {
 struct Kernels {
     const char* isa;
     int width;
-    // y (k x npad, sorted) = A s, with s (k x n, sorted) and strip strengths sw (k x strips).
+    // y (k x rows, sorted) = A s, with s (k x n, sorted) and strip strengths sw (k x strips).
     void (*apply)(const Data&, const float* s, const float* sw, double* y, int k);
-    // b (k x npad, sorted) = S sigma, sigma (k x n, sorted).
+    // b (k x rows, sorted) = S sigma, sigma (k x n, sorted).
     void (*source)(const Data&, const float* sigma, double* b, int k);
     // The same with the treecode: clusters in each group's far list act through their moments
     // (vector, node, term; see tree_moments), and strip clusters through strip_moments' likewise;

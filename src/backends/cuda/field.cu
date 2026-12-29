@@ -20,10 +20,10 @@ struct FieldAdjoint {
                        // (begin and end), strip clusters, strip ranges (likewise)
     const unsigned* offsets;  // where they start in lists (the lists modes)
     unsigned* lists;
-    double* gt;  // pf_field_targets: at self's targets (rows of npad, as shape_targets'): d/dx,
+    double* gt;  // pf_field_targets: at self's targets (`rows` each, as shape_targets'): d/dx,
                  // and the strips' terms' moments in rows 6 to 8
     double* gx;  //   per sorted point without self: d/dx, then the strips' moments (6)
-    unsigned npad;
+    unsigned rows;
 };
 
 namespace {
@@ -195,8 +195,8 @@ __device__ __forceinline__ void field_walk(const PanelRecord* __restrict__ panel
                 const auto o = static_cast<unsigned>(self);
 #pragma unroll
                 for (unsigned c = 0; c < 3; ++c) {
-                    fx.gt[c * fx.npad + o] += s.acc[c];
-                    fx.gt[(6 + c) * fx.npad + o] += s.acc[6 + c];
+                    fx.gt[c * fx.rows + o] += s.acc[c];
+                    fx.gt[(6 + c) * fx.rows + o] += s.acc[6 + c];
                 }
             }
         } else if (fx.gx != nullptr) {  // not the sheets' padding

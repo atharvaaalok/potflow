@@ -62,11 +62,40 @@ constexpr std::size_t kLeafSize = 8;
 //
 // Every panel is a source; the targets solved are the unknowns (Geometry::unknowns), all panels
 // but mirror images, and come first: the operators' vectors hold m values, the kernels' outputs
-// npad, and the panels' strengths, n, repeat the unknowns' on their images (gather_sorted).
+// `rows`, and the panels' strengths, n, repeat the unknowns' on their images (gather_sorted).
 struct PanelData {
     std::size_t n = 0;                 // body panels: sources
     std::size_t m = 0;                 // unknowns: targets, the first m sorted panels
     std::size_t npad = 0;              // m rounded up to the batch width
+    // The operators' rows: the npad targets', then the potentials at the last rows - npad of them
+    // again (whole batches), which trailing edges' rows add to theirs (Geometry::trailing).
+    std::size_t rows = 0;
+    // The sorted target of a row, and the row of a target's potential.
+    [[nodiscard]] std::size_t target(std::size_t row) const {
+        return row < npad ? row : row - (rows - npad);
+    }
+    [[nodiscard]] std::size_t potential_row(std::size_t target) const {
+        return target + (rows - npad);
+    }
+    // Trailing edges' rows are the sorted panels [trailing_begin, trailing_end), the unknowns' and
+    // then their mirror images'; beside: per row, its three neighbours among them (kNoPanel: none)
+    // and the edges it counts.
+    std::size_t trailing_begin = 0, trailing_end = 0;
+    std::vector<std::array<std::uint32_t, 4>> beside;
+    // f(sorted panel, weight) for each interior potential sorted panel s's row adds.
+    template <class F>
+    void each_potential(std::size_t s, F&& f) const {
+        if (s < trailing_begin || s >= trailing_end) {
+            return;
+        }
+        const auto& row = beside[s - trailing_begin];
+        f(s, kEdgePotential * row[3]);
+        for (std::size_t k = 0; k < 3; ++k) {
+            if (row[k] != kNoPanel) {
+                f(std::size_t{row[k]}, kEdgePotential);
+            }
+        }
+    }
     std::vector<std::uint32_t> order;  // sorted position -> original panel
     std::vector<std::uint32_t> rank;   // original panel -> sorted position
     // With mirror images: sorted position -> the sorted position of the unknown whose strength it
@@ -117,7 +146,8 @@ PanelData make_panel_data(const Geometry& geometry, double far_field_ratio, std:
 // pairs that may need it, sorted, and a pair's solid angle in double from the 48-bit positions.
 // A pair needs it only when its target is close to one of the panel's edges compared with the
 // edge (num^2 + den^2 small against (r0 r1 r2)^2); the pairs are found in double with a margin of
-// 100 over the kernels' float test, and leave out Neumann rows' targets, which take derivatives.
+// 100 over the kernels' float test, and leave out thin sheets' targets, whose rows take only
+// derivatives; at trailing edges' they correct the potentials' rows (PanelData::rows).
 [[nodiscard]] std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d);
 [[nodiscard]] double precise_solid_angle(const PanelData& d, std::size_t i, std::size_t j);
 
@@ -125,7 +155,8 @@ PanelData make_panel_data(const Geometry& geometry, double far_field_ratio, std:
 // their images.
 void gather_sorted(const PanelData& d, const double* x, int k, float* out);
 
-// y (k x m, original order) <- out (k x npad, sorted): the targets' values.
+// y (k x m, original order) <- out (k x rows, sorted): the targets' rows, trailing edges' with the
+// potentials they add.
 void scatter_sorted(const PanelData& d, const double* out, int k, double* y);
 
 // sw (k x strips) <- mu[upper] - mu[lower] of each strip (mu[upper] without a lower panel), from s
@@ -133,8 +164,8 @@ void scatter_sorted(const PanelData& d, const double* out, int k, double* y);
 void strip_strengths(const PanelData& d, const float* s, int k, float* sw);
 
 // The transposes, for gradients: x (k x m, original order) <- the sums of out (k x n, sorted) over
-// each unknown's panel and images; lambda (k x npad, sorted, float, zero past m) <- y (k x m); and
-// z (k x n, sorted) += the strips' parts zw (k x strips).
+// each unknown's panel and images; lambda (k x rows, sorted, float, zero past m and at the
+// potentials no row adds) <- y (k x m); and z (k x n, sorted) += the strips' parts zw (k x strips).
 void gather_sorted_transposed(const PanelData& d, const double* out, int k, double* x);
 void scatter_sorted_transposed(const PanelData& d, const double* y, int k, float* lambda);
 void strip_strengths_transposed(const PanelData& d, const double* zw, int k, double* z);

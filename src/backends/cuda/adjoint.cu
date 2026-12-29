@@ -10,9 +10,9 @@
 // and every other sum here is in a fixed order too, without atomics, so that gradients repeat bit
 // for bit. One vector at a time: the adjoint solves rarely have more.
 
-// Entries [begin, end) of item `item`'s inverse list (its groups).
+// Entries [begin, end) of item `item`'s inverse list (its groups), and where its sums go.
 struct Chunk {
-    unsigned item, begin, end;
+    unsigned item, begin, end, slot;
 };
 
 // What the gathers read, as cuda_backend.cpp passes it.
@@ -21,7 +21,7 @@ struct AdjointArgs {
     const unsigned* list;  // groups
     unsigned count;        // chunks
     unsigned dense;        // the dense operators' source kernel (its area from the area vector)
-    const float* lambda;   // per target (npad)
+    const float* lambda;   // per target, or per target's potential (PanelData::rows)
     const float* tx;
     const float* ty;
     const float* tz;
@@ -102,13 +102,14 @@ __device__ __forceinline__ float near_at(const PanelRecord* __restrict__ panels,
                    : near_source(panels, j, t.x, t.y, t.z, t.xl, t.yl, t.zl);
 }
 
-// The chunk this warp takes, c, and its index w, or false past the last.
+// The chunk this warp takes, c, and its slot w, or false past the last.
 __device__ __forceinline__ bool warp_chunk(const AdjointArgs& a, Chunk& c, unsigned& w) {
     w = blockIdx.x * kWarps + threadIdx.x / 32;
     if (w >= a.count) {
         return false;
     }
     c = a.chunks[w];
+    w = c.slot;
     return true;
 }
 
@@ -385,8 +386,8 @@ __device__ __forceinline__ void strip_near_t(const AdjointArgs& a, const Params&
 
 }  // namespace
 
-// Entry points, with C names for the driver API: the plain targets' chunks and (_sheets) the
-// Neumann rows'.
+// Entry points, with C names for the driver API: the plain targets' and the potentials' chunks, and
+// (_sheets) the Neumann rows'.
 #define PF_ADJOINT_ENTRY_POINTS(Sheets, NAME)                                                     \
     extern "C" __global__ void __launch_bounds__(kGroup)                                          \
         pf_far_t##NAME(AdjointArgs a, Params prm) {                                               \
@@ -429,23 +430,21 @@ PF_ADJOINT_ENTRY_POINTS(false, )
 PF_ADJOINT_ENTRY_POINTS(true, _sheets)
 
 // The gathers' sums from their chunks' slots (width floats each), added per item in chunk order:
-// item a's chunks of the plain targets [plain[a], plain[a + 1]), then the Neumann rows'
-// [sheets[a], sheets[a + 1]) after sheets_base. Its item is id[a] (null: a). Its values go to out
+// item a's slots [offset[a], offset[a + 1]). Its item is id[a] (null: a). Its values go to out
 // at item * split + k for the first split, and to top for the rest; or with leaf ranges (range not
 // null), `per` values for each of the leaf's panels j, value c to out at j * per + c, or with a
 // stride at c * stride + j. A thread per item and value.
 extern "C" __global__ void __launch_bounds__(kGroup)
     pf_chunk_sums(const float* __restrict__ slots, unsigned width, unsigned split,
-                  const unsigned* __restrict__ plain, const unsigned* __restrict__ sheets,
-                  unsigned sheets_base, const unsigned* __restrict__ id,
+                  const unsigned* __restrict__ offset, const unsigned* __restrict__ id,
                   const uint2* __restrict__ range, unsigned per, unsigned stride, unsigned items,
                   double* __restrict__ out, double* __restrict__ top) {
     const unsigned t = blockIdx.x * kGroup + threadIdx.x, a = t / width, k = t % width;
     if (a >= items) {
         return;
     }
-    const unsigned pb = plain[a], pe = plain[a + 1], sb = sheets[a], se = sheets[a + 1];
-    if (pb == pe && sb == se) {
+    const unsigned begin = offset[a], end = offset[a + 1];
+    if (begin == end) {
         return;
     }
     const unsigned item = id != nullptr ? id[a] : a;
@@ -459,11 +458,8 @@ extern "C" __global__ void __launch_bounds__(kGroup)
         at = stride != 0 ? static_cast<size_t>(c) * stride + j : static_cast<size_t>(j) * per + c;
     }
     double sum = 0.0;
-    for (unsigned q = pb; q < pe; ++q) {
+    for (unsigned q = begin; q < end; ++q) {
         sum += slots[static_cast<size_t>(q) * width + k];
-    }
-    for (unsigned q = sb; q < se; ++q) {
-        sum += slots[static_cast<size_t>(sheets_base + q) * width + k];
     }
     if (range != nullptr) {
         out[at] += sum;
@@ -640,13 +636,30 @@ extern "C" __global__ void __launch_bounds__(kGroup)
     y[u] = sum;
 }
 
-// GMRES's vector (sorted unknowns, double) as the gathers' lambda (float, npad, zero past m).
+// GMRES's vector (sorted unknowns, double) as the gathers' lambda (float, rows), as
+// scatter_sorted_transposed makes it: the npad targets' (zero past m), then their potentials' in
+// trailing edges' rows, targets [trailing, m), whose weights are symmetric (PanelData::beside).
 extern "C" __global__ void __launch_bounds__(kGroup)
-    pf_to_lambda(const double* __restrict__ v, float* __restrict__ lambda, unsigned m,
-                 unsigned npad) {
-    const unsigned i = blockIdx.x * kGroup + threadIdx.x;
-    if (i < npad) {
-        lambda[i] = i < m ? static_cast<float>(v[i]) : 0.0f;
+    pf_to_lambda(const double* __restrict__ v, float* __restrict__ lambda,
+                 const unsigned* __restrict__ beside, unsigned trailing, unsigned m, unsigned npad,
+                 unsigned rows) {
+    const unsigned r = blockIdx.x * kGroup + threadIdx.x;
+    if (r < npad) {
+        lambda[r] = r < m ? static_cast<float>(v[r]) : 0.0f;
+    } else if (r < rows) {
+        const unsigned i = r - (rows - npad);
+        double sum = 0.0;
+        if (i >= trailing && i < m) {
+            const unsigned* row = beside + 4 * (i - trailing);
+            sum = kEdgePotential * row[3] * v[i];
+            for (unsigned k = 0; k < 3; ++k) {
+                const unsigned j = row[k];
+                if (j != kNoPanel) {
+                    sum += kEdgePotential * v[j];
+                }
+            }
+        }
+        lambda[r] = static_cast<float>(sum);
     }
 }
 

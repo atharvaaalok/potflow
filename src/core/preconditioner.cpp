@@ -300,33 +300,41 @@ Preconditioner::Preconditioner(const Geometry& g, double radius) : n_(g.unknowns
 
     parallel_for(n_, [&](std::size_t i) {
         const std::uint32_t pi = order_[i];
-        const pf::V3<double> x = v(b.centroid[pi]);
-        const bool neumann = g.is_neumann(pi);  // scaled normal velocities
-        const pf::V3<double> q = neumann ? v(g.neumann[pi]) : pf::make_v3(0.0, 0.0, 0.0);
-        for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
-            const std::uint32_t j = col_[e];
-            double a = 0;
-            for (std::size_t k = 0; k < copies; ++k) {
-                const std::size_t pj = order_[j] + k * n_;
-                if (neumann) {
-                    a += pf::dot(q, pf::solid_angle_grad(x, v(b.v0[pj]), v(b.v1[pj]), v(b.v2[pj])));
-                } else {
-                    a += k == 0 && j == i ? -2 * std::numbers::pi
-                                          : pf::solid_angle(x, v(b.v0[pj]), v(b.v1[pj]),
-                                                            v(b.v2[pj]), v(b.area[pj]));
+        // The potential at panel pt's centroid, or its scaled normal velocity there.
+        const auto add = [&](std::uint32_t pt, bool neumann, double weight) {
+            const pf::V3<double> x = v(b.centroid[pt]);
+            const pf::V3<double> q = neumann ? v(g.neumann[pt]) : pf::make_v3(0.0, 0.0, 0.0);
+            for (std::size_t e = row_[i]; e < row_[i + 1]; ++e) {
+                const std::uint32_t j = col_[e];
+                double a = 0;
+                for (std::size_t k = 0; k < copies; ++k) {
+                    const std::size_t pj = order_[j] + k * n_;
+                    if (neumann) {
+                        a += pf::dot(
+                            q, pf::solid_angle_grad(x, v(b.v0[pj]), v(b.v1[pj]), v(b.v2[pj])));
+                    } else {
+                        a += pj == pt ? -2 * std::numbers::pi
+                                      : pf::solid_angle(x, v(b.v0[pj]), v(b.v1[pj]), v(b.v2[pj]),
+                                                        v(b.area[pj]));
+                    }
                 }
+                for (const auto& [s, sign] : strips_of[j]) {
+                    a += sign *
+                         (neumann ? pf::dot(q, pf::solid_angle_strip_grad(x, v(w.a[s]), v(w.b[s]),
+                                                                          v(w.direction)))
+                                  : pf::solid_angle_strip(x, v(w.a[s]), v(w.b[s]), v(w.direction)));
+                }
+                val_[e] += weight * a;
             }
-            for (const auto& [s, sign] : strips_of[j]) {
-                a += sign * (neumann ? pf::dot(q, pf::solid_angle_strip_grad(
-                                                      x, v(w.a[s]), v(w.b[s]), v(w.direction)))
-                                     : pf::solid_angle_strip(x, v(w.a[s]), v(w.b[s]),
-                                                             v(w.direction)));
-            }
-            val_[e] = a;
-            if (j == i) {
-                diag_[i] = e;
-            }
-        }
+        };
+        add(pi, g.is_neumann(pi), 1.0);
+        g.each_potential(pi, [&](std::size_t pt, double weight) {
+            add(static_cast<std::uint32_t>(pt), false, weight);
+        });
+        diag_[i] = static_cast<std::size_t>(
+            std::ranges::lower_bound(col_.begin() + static_cast<std::ptrdiff_t>(row_[i]),
+                                     col_.begin() + static_cast<std::ptrdiff_t>(row_[i + 1]), i) -
+            col_.begin());
     });
 
     // ILU(0), row by row (IKJ), the ranges of a stage in parallel.

@@ -43,6 +43,8 @@ struct Params {
     float frame[9];     // rows u1, u2, e of the strips' frame, where the wake streams along z
     uint strip_nodes;   // strip clusters
     float strip_theta;  // their opening angle (velocity)
+    uint row;           // from the dispatch's targets to their rows (gradients' lambda)
+    uint trailing_begin, trailing_end;  // trailing edges' rows (sorted panels; block assembly)
 };
 
 constant uint K [[function_constant(0)]];  // right-hand sides per pass
@@ -1018,10 +1020,26 @@ kernel void pf_velocity_tree(device const PanelRecord* panels [[buffer(0)]],
 
 constant constexpr uint kPanelWidth = 16;  // columns the LU factors at a time
 constant constexpr uint kMaxBlock = 384;   // panels in a block, at most (kBlockCap)
+constant constexpr float kEdgePotential = 0.5f;  // as geometry.hpp's
 
-// Each block's dense matrix: the operator restricted to the block's panels, the wake strips their
-// strengths feed included (strip_of, as BlockLayout's). Grid: (tiles of entries, blocks) thread
-// groups.
+// Panel j's doublet at a target (panel i's), with the wake strips its strength feeds (strip_of, as
+// BlockLayout's).
+inline float block_entry(Target t, uint i, uint j, device const PanelRecord* panels,
+                         device const PanelLo* lo, device const StripRecord* strips,
+                         device const uint* strip_offset, device const int* strip_of, V3<float> e) {
+    float a = near_doublet(t, panels[j], lo[j], j, i);
+    for (uint w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
+        const int id = strip_of[w];
+        const float om = strip_at(t, strips[uint(metal::abs(id)) - 1], e);
+        a += id > 0 ? om : -om;
+    }
+    return a;
+}
+
+// Each block's dense matrix: the operator restricted to the block's panels. Trailing edges' rows
+// add their own potential and those of the panels beside them (PanelData::beside, per row three
+// sorted panels or kNoPanel and the edges counted) to their derivatives. Grid: (tiles of entries,
+// blocks) thread groups.
 kernel void pf_block_assemble(device const PanelRecord* panels [[buffer(0)]],
                               device const float* tx [[buffer(1)]],
                               device const float* ty [[buffer(2)]],
@@ -1037,6 +1055,7 @@ kernel void pf_block_assemble(device const PanelRecord* panels [[buffer(0)]],
                               device float* factors [[buffer(21)]],
                               device const uint* strip_offset [[buffer(23)]],
                               device const int* strip_of [[buffer(24)]],
+                              device const uint* beside [[buffer(26)]],
                               uint lid [[thread_index_in_threadgroup]],
                               uint2 tg [[threadgroup_position_in_grid]],
                               uint2 tgs [[threadgroups_per_grid]]) {
@@ -1046,12 +1065,20 @@ kernel void pf_block_assemble(device const PanelRecord* panels [[buffer(0)]],
     const V3<float> e = v3(prm.dir);
     for (uint q = tg.x * kGroup + lid; q < s * s; q += tgs.x * kGroup) {
         const uint i = P[q % s], j = P[q / s];
-        const Target t = target(tx, ty, tz, tlo, qn, i);
-        float a = near_doublet(t, panels[j], lo[j], j, i);
-        for (uint w = strip_offset[j]; w < strip_offset[j + 1]; ++w) {
-            const int id = strip_of[w];
-            const float om = strip_at(t, strips[uint(metal::abs(id)) - 1], e);
-            a += id > 0 ? om : -om;
+        float a = block_entry(target(tx, ty, tz, tlo, qn, i), i, j, panels, lo, strips,
+                              strip_offset, strip_of, e);
+        if (i >= prm.trailing_begin && i < prm.trailing_end) {
+            device const uint* row = beside + 4 * (i - prm.trailing_begin);
+            for (uint n = 0; n < 4; ++n) {
+                const uint k = n == 0 ? i : row[n - 1];
+                if (k == 0xffffffffu) {
+                    continue;
+                }
+                Target t = target(tx, ty, tz, tlo, qn, k);
+                t.q = float3(0.0f), t.neumann = false, t.far_scale = 1.0f;
+                a += kEdgePotential * (n == 0 ? float(row[3]) : 1.0f) *
+                     block_entry(t, k, j, panels, lo, strips, strip_offset, strip_of, e);
+            }
         }
         A[q] = a;
     }

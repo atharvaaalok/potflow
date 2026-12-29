@@ -5,6 +5,8 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <random>
+#include <vector>
 
 #include "exact.hpp"
 #include "potflow/mesh.hpp"
@@ -48,31 +50,33 @@ SolverOptions reference() {
     return o;
 }
 
-// Splits the quads that faces 2q and 2q + 1 make, where both face down (-z), along their other
-// diagonal.
-TriMesh flip_lower_diagonals(TriMesh m) {
-    for (std::size_t q = 0; q + 1 < m.num_faces(); q += 2) {
-        auto& f1 = m.faces[q];
-        auto& f2 = m.faces[q + 1];
-        auto down = [&](const std::array<std::uint32_t, 3>& f) {
-            const Vec3d a = m.vertices[f[0]], b = m.vertices[f[1]], c = m.vertices[f[2]];
-            return cross(b - a, c - a).z < 0;
-        };
-        if (!down(f1) || !down(f2)) {
-            continue;
-        }
-        // f1 = (u, v, o) with edge u -> v shared: f2 holds v -> u and its own vertex w.
-        for (int k = 0; k < 3; ++k) {
-            const std::uint32_t u = f1[k], v = f1[(k + 1) % 3], o = f1[(k + 2) % 3];
-            for (int l = 0; l < 3; ++l) {
-                if (f2[l] == v && f2[(l + 1) % 3] == u) {
-                    const std::uint32_t w = f2[(l + 2) % 3];
-                    f1 = {u, w, o};
-                    f2 = {w, v, o};
-                    k = 3;
-                    break;
-                }
+// Splits the quad that faces 2q and 2q + 1 make, if they share an edge, along its other diagonal.
+void flip_diagonal(TriMesh& m, std::size_t q) {
+    auto& f1 = m.faces[2 * q];
+    auto& f2 = m.faces[2 * q + 1];
+    // f1 = (u, v, o) with edge u -> v shared: f2 holds v -> u and its own vertex w.
+    for (std::size_t k = 0; k < 3; ++k) {
+        const std::uint32_t u = f1[k], v = f1[(k + 1) % 3], o = f1[(k + 2) % 3];
+        for (std::size_t l = 0; l < 3; ++l) {
+            if (f2[l] == v && f2[(l + 1) % 3] == u) {
+                const std::uint32_t w = f2[(l + 2) % 3];
+                f1 = {u, w, o};
+                f2 = {w, v, o};
+                return;
             }
+        }
+    }
+}
+
+// The same for every quad that faces down (-z).
+TriMesh flip_lower_diagonals(TriMesh m) {
+    const auto down = [&](const std::array<std::uint32_t, 3>& f) {
+        const Vec3d a = m.vertices[f[0]], b = m.vertices[f[1]], c = m.vertices[f[2]];
+        return cross(b - a, c - a).z < 0;
+    };
+    for (std::size_t q = 0; 2 * q + 1 < m.num_faces(); ++q) {
+        if (down(m.faces[2 * q]) && down(m.faces[2 * q + 1])) {
+            flip_diagonal(m, q);
         }
     }
     return m;
@@ -214,6 +218,84 @@ TEST_CASE("a wing's lift does not depend on how its quads are split near the tra
     const double a = lift(alike), b = lift(crossed);
     MESSAGE("CL " << a << " alike, " << b << " crossed");
     CHECK(std::abs(b / a - 1) < 0.015);
+}
+
+TEST_CASE("a thin wing's lift does not depend on where its nodes happen to lie") {
+    // A 4% thick wing whose nodes slide along its surfaces at random, each quad split along either
+    // diagonal. Behind mid-chord its panels are far larger than it is thick, and rows that see the
+    // jump between its surfaces alone are nearly singular: with those a third of these meshes gave
+    // lifts from -0.61 to 0.46, for 0.38, converged and without a sign of trouble.
+    const std::size_t chordwise = 36, spanwise = 18;
+    const TriMesh regular = shapes::naca_wing("0004", 1.0, 6.0, chordwise, spanwise);
+    const auto half_thickness = [](double x) {
+        return 5 * 0.04 *
+               (0.2969 * std::sqrt(x) - 0.126 * x - 0.3516 * x * x + 0.2843 * x * x * x -
+                0.1036 * x * x * x * x);
+    };
+    // The shortest edge at each node.
+    std::vector<double> room(regular.vertices.size(), 1e9);
+    for (const auto& f : regular.faces) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            const std::uint32_t a = f[k], b = f[(k + 1) % 3];
+            const double l = norm(regular.vertices[a] - regular.vertices[b]);
+            room[a] = std::min(room[a], l), room[b] = std::min(room[b], l);
+        }
+    }
+    const double al = 5 * kPi / 180;
+    Conditions c;
+    c.velocity = {std::cos(al), 0, std::sin(al)};
+    SolverOptions o;
+    o.backend = Backend::Cpu;
+    o.tree_theta = 0;
+    const auto lift = [&](const TriMesh& m) {
+        const Result r = Solver(m, o).solve(c);
+        CHECK(r.converged);
+        return (r.force.z * std::cos(al) - r.force.x * std::sin(al)) / (r.dynamic_pressure * 6);
+    };
+    const double expected = lift(regular);
+    for (unsigned seed = 0; seed < 12; ++seed) {
+        CAPTURE(seed);
+        std::mt19937 rng(seed);
+        const auto uniform = [&] { return static_cast<double>(rng()) / 4294967296.0; };
+        TriMesh m = regular;
+        for (std::size_t v = 0; v < m.vertices.size(); ++v) {
+            Vec3d& p = m.vertices[v];
+            const double dx = (uniform() - 0.5) * 0.9 * room[v],
+                         dy = (uniform() - 0.5) * 0.9 * room[v];
+            if (p.x > 0.3 && p.x < 0.999 && std::abs(p.y) < 2.9 && p.z != 0) {
+                p.x = std::min(p.x + dx, 0.9995);
+                p.y += dy;
+                p.z = std::copysign(half_thickness(p.x), p.z);
+            }
+        }
+        for (std::size_t q = 0; 2 * q + 1 < m.num_faces(); ++q) {
+            if (uniform() < 0.5) {
+                flip_diagonal(m, q);
+            }
+        }
+        CHECK(lift(m) == doctest::Approx(expected).epsilon(0.03));
+    }
+}
+
+TEST_CASE("panels stretched along the trailing edge cost neither iterations nor accuracy") {
+    // At the edge they are 500 times as long as their chord. Rows that averaged the potential over
+    // the panels a span station away took 39 iterations and lost float's precision: on the finer
+    // wing the lift was anywhere from -0.87 to 5.2.
+    const double al = 4 * kPi / 180;
+    Conditions c;
+    c.velocity = {std::cos(al), 0, std::sin(al)};
+    SolverOptions o;
+    o.backend = Backend::Cpu;
+    double cl[2];
+    int idx = 0;
+    for (const int chordwise : {120, 160}) {
+        const Result r = Solver(shapes::naca_wing("2412", 1.0, 6.0, chordwise, 30), o).solve(c);
+        cl[idx++] =
+            (r.force.z * std::cos(al) - r.force.x * std::sin(al)) / (r.dynamic_pressure * 6);
+        MESSAGE("CL " << cl[idx - 1] << ", " << r.iterations << " iterations");
+        CHECK(r.iterations <= 20);
+    }
+    CHECK(cl[1] == doctest::Approx(cl[0]).epsilon(0.005));
 }
 
 TEST_CASE("near-field preconditioning: same lifting solution in far fewer iterations") {

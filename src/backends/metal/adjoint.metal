@@ -11,16 +11,17 @@
 // partial sums into its own slot, and the slots are added in a fixed order, without atomics.
 
 // A chunk: entries [begin, end) of an item's inverse list, all of whose groups take the plain
-// kernels (neumann 0) or all the Neumann rows' (1).
+// kernels, for their targets' own rows (kind 0) or for the potentials trailing edges' rows add (2:
+// PanelData::rows), or all the Neumann rows' (1).
 struct Chunk {
-    uint item, begin, end, neumann;
+    uint item, begin, end, kind;
 };
 
 struct AdjointParams {
     uint count;  // chunks
-    uint npad;   // lambda's stride
+    uint rows;   // lambda's stride
     uint dense;  // the dense operators' source kernel (its area from the area vector)
-    uint pad;
+    uint potentials;  // from a target's row to its potential's
     float frame[9];  // the strips' frame, as Params's
     float dir[3];    // the wake direction
 };
@@ -37,7 +38,12 @@ inline bool chunk(device const Chunk* chunks, constant AdjointParams& prm, uint 
         return false;
     }
     c = chunks[slot];
-    return c.neumann == (kSheets ? 1u : 0u);
+    return (c.kind == 1) == kSheets;
+}
+
+// Target i's row in lambda for the chunk's kind.
+inline uint row(Chunk c, constant AdjointParams& prm, uint i) {
+    return c.kind == 2 ? i + prm.potentials : i;
 }
 
 // Cluster (or strip cluster, Strips) c.item's adjoint expansion from the chunk's targets: the sum
@@ -79,7 +85,7 @@ inline void far_t(device const Chunk* chunks, device const uint* list, device co
                            : pf::taylor(v3(rw), inv_r);
         }
         for (uint v = 0; v < K; ++v) {
-            const float l = lambda[v * prm.npad + i];
+            const float l = lambda[v * prm.rows + row(c, prm, i)];
             for (uint k = 0; k < pf::kExpansionTerms; ++k) {
                 acc[v][k] = metal::fma(l, ak.a[k], acc[v][k]);
             }
@@ -163,7 +169,7 @@ inline void far_ext_t(device const Chunk* chunks, device const uint* list,
             ak = kSheets && t.neumann ? pf::taylor_derivative_ext(v3(rw), inv_r, v3(t.q))
                                       : pf::taylor_ext(v3(rw), inv_r);
         }
-        const float l = lambda[i];
+        const float l = lambda[row(c, prm, i)];
         for (uint k = 0; k < pf::kExpansionExt; ++k) {
             acc[k] = metal::fma(l, ak.a[k], acc[k]);
         }
@@ -241,7 +247,7 @@ inline void near_t(device const Chunk* chunks, device const uint* list, device c
             const Target t = target(tx, ty, tz, tlo, qn, i);
             const float k = Doublet ? doublet_at(p, lo[j], j, i, t) : source_at(p, aj, j, i, t);
             for (uint v = 0; v < K; ++v) {
-                acc[v] = metal::fma(k, lambda[v * prm.npad + i], acc[v]);
+                acc[v] = metal::fma(k, lambda[v * prm.rows + row(c, prm, i)], acc[v]);
             }
         }
         for (uint v = 0; v < K; ++v) {
@@ -320,7 +326,7 @@ kernel void pf_strip_near_t(device const Chunk* chunks [[buffer(0)]],
         const uint i = list[q] * 32 + lane;
         const float om = strip_at(target(tx, ty, tz, tlo, qn, i), strips[c.item], e);
         for (uint v = 0; v < K; ++v) {
-            acc[v] = metal::fma(om, lambda[v * prm.npad + i], acc[v]);
+            acc[v] = metal::fma(om, lambda[v * prm.rows + row(c, prm, i)], acc[v]);
         }
     }
     for (uint v = 0; v < K; ++v) {

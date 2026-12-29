@@ -47,6 +47,7 @@ struct Params {
     float frame[9];
     std::uint32_t strip_nodes;
     float strip_theta;
+    std::uint32_t row, trailing_begin, trailing_end;
 };
 
 // The device and compiled pipelines, made once per process: compiling takes a few hundred ms.
@@ -217,6 +218,7 @@ public:
     // 1.2 and 0.5).
     static constexpr std::size_t kTreeSplits = 8;
     static constexpr std::size_t kMaxNeumannSplits = 32;
+    static constexpr std::size_t kNoTarget = std::size_t{1} << 31; // past every target
 
     MetalBackend(const Geometry& g, const BackendOptions& options, Device& dev)
         : dev_(dev), d_(make_panel_data(g, options.far_field_ratio, kGroup)),
@@ -295,6 +297,9 @@ public:
         params_.npad = static_cast<std::uint32_t>(d_.npad);
         params_.strips = static_cast<std::uint32_t>(d_.strips.size());
         params_.m = 0;
+        params_.trailing_begin = static_cast<std::uint32_t>(d_.trailing_begin);
+        params_.trailing_end = static_cast<std::uint32_t>(d_.trailing_end);
+        beside_ = buffer(d_.beside.data(), d_.beside.size() * sizeof(d_.beside[0]));
         std::memcpy(params_.dir, d_.dir, sizeof(params_.dir));
     }
 
@@ -305,17 +310,17 @@ public:
     void apply(const double* mu, double* y, int k) override {
         for (int done = 0; done < k; done += kMaxK) {
             const int kk = std::min(kMaxK, k - done);
-            const auto off = static_cast<std::size_t>(done) * d_.m;
-            float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
+            const auto kz = static_cast<std::size_t>(kk),
+                       off = static_cast<std::size_t>(done) * d_.m;
+            float* s = floats(s_, kz * d_.n);
             gather_sorted(d_, mu + off, kk, s);
-            float* sw = floats(sw_, static_cast<std::size_t>(kk) * d_.strips.size() + 1);
+            float* sw = floats(sw_, kz * d_.strips.size() + 1);
             strip_strengths(d_, s, kk, sw);
             if (tree_) {
-                ensure(out_, out_floats(kk, tree_splits_) * sizeof(float));
+                ensure(out_, out_floats(kz, tree_splits_) * sizeof(float));
                 ensure_moments(kk);
                 strip_moments(d_, *tree_, sw, kk,
-                              floats(strip_moments_, static_cast<std::size_t>(kk) *
-                                                         tree_->strip_nodes * kTreeTerms + 1));
+                              floats(strip_moments_, kz * tree_->strip_nodes * kTreeTerms + 1));
                 run_tree(&Pipelines::apply_tree, kk, true,
                          {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_, nil, centre_, far_offset_,
                           far_, near_offset_, near_, moments_, nil, nil, nil, strip_centre_,
@@ -323,7 +328,7 @@ public:
                 scatter(kk, y + off, tree_splits_);
                 continue;
             }
-            ensure(out_, out_floats(kk, splits_) * sizeof(float));
+            ensure(out_, out_floats(kz, splits_) * sizeof(float));
             run(nil, &Pipelines::apply, kk, splits_, {panels_, tx_, ty_, tz_, s_, strips_, sw_, out_});
             scatter(kk, y + off, splits_);
         }
@@ -332,11 +337,12 @@ public:
     void source(const double* sigma, double* b, int k) override {
         for (int done = 0; done < k; done += kMaxK) {
             const int kk = std::min(kMaxK, k - done);
-            const auto off = static_cast<std::size_t>(done) * d_.m;
-            float* s = floats(s_, static_cast<std::size_t>(kk) * d_.n);
+            const auto kz = static_cast<std::size_t>(kk),
+                       off = static_cast<std::size_t>(done) * d_.m;
+            float* s = floats(s_, kz * d_.n);
             gather_sorted(d_, sigma + off, kk, s);
             if (tree_) {
-                ensure(out_, out_floats(kk, tree_splits_) * sizeof(float));
+                ensure(out_, out_floats(kz, tree_splits_) * sizeof(float));
                 ensure_moments(kk);
                 run_tree(&Pipelines::source_tree, kk, false,
                          {panels_, tx_, ty_, tz_, s_, area_, nil, out_, nil, centre_, far_offset_,
@@ -344,7 +350,7 @@ public:
                 scatter(kk, b + off, tree_splits_);
                 continue;
             }
-            ensure(out_, out_floats(kk, splits_) * sizeof(float));
+            ensure(out_, out_floats(kz, splits_) * sizeof(float));
             run(nil, &Pipelines::source, kk, splits_, {panels_, tx_, ty_, tz_, s_, nil, nil, out_});
             scatter(kk, b + off, splits_);
         }
@@ -558,6 +564,7 @@ private:
             [enc setBytes:&params_ length:sizeof(params_) atIndex:8];
             bind_targets(enc);
             bind_blocks(enc, *b);
+            [enc setBuffer:beside_ offset:0 atIndex:26];
             [enc setComputePipelineState:ps.assemble[d_.qx.empty() ? 0 : 1]];
             [enc dispatchThreadgroups:MTLSizeMake(tiles, b->count, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
@@ -664,24 +671,30 @@ private:
 
     // Cuts each item's groups, entries range(a) of list (increasing), into chunks, the plain
     // targets' groups apart from the Neumann rows' (target neumann_from on), which their own
-    // pipelines take; id(a) is the item the kernels see.
+    // pipelines take, and those with rows of their potentials (target potentials_from on) once
+    // more for these; id(a) is the item the kernels see.
     template <class Range, class Id>
     Chunks make_chunks(std::size_t items, const std::vector<std::uint32_t>& list, Range&& range,
-                       Id&& id, std::size_t neumann_from) {
+                       Id&& id, std::size_t neumann_from, std::size_t potentials_from) {
         const auto gn = static_cast<std::uint32_t>(neumann_from / kTreeGroup);
+        const auto gp = static_cast<std::uint32_t>(potentials_from / kTreeGroup);
         std::vector<std::array<std::uint32_t, 4>> out;
         Chunks c;
         c.first.resize(items + 1);
         for (std::size_t a = 0; a < items; ++a) {
             c.first[a] = static_cast<std::uint32_t>(out.size());
             const auto [b, e] = range(a);
-            const auto mid = static_cast<std::uint32_t>(
-                std::lower_bound(list.begin() + b, list.begin() + e, gn) - list.begin());
-            const std::array<std::array<std::uint32_t, 3>, 2> parts{{{b, mid, 0}, {mid, e, 1}}};
-            for (const auto& [lo, hi, neumann] : parts) {
+            const auto from = [&](std::uint32_t group) {
+                return static_cast<std::uint32_t>(
+                    std::lower_bound(list.begin() + b, list.begin() + e, group) - list.begin());
+            };
+            const std::uint32_t mid = from(gn);
+            const std::array<std::array<std::uint32_t, 3>, 3> parts{
+                {{b, mid, 0}, {mid, e, 1}, {from(gp), e, 2}}};
+            for (const auto& [lo, hi, kind] : parts) {
                 for (std::uint32_t s = lo; s < hi; s += kChunk) {
                     out.push_back(
-                        {static_cast<std::uint32_t>(id(a)), s, std::min(hi, s + kChunk), neumann});
+                        {static_cast<std::uint32_t>(id(a)), s, std::min(hi, s + kChunk), kind});
                 }
             }
         }
@@ -715,6 +728,7 @@ private:
         }
         auto a = std::make_unique<Adjoint>();
         const std::size_t groups = d_.npad / kTreeGroup, ns = d_.strips.size();
+        const std::size_t pf = d_.target(d_.npad); // the first target with a potential's row
         const auto range = [](const std::vector<std::uint32_t>& offset) {
             return [&offset](std::size_t i) {
                 return std::array<std::uint32_t, 2>{offset[i], offset[i + 1]};
@@ -723,10 +737,10 @@ private:
         const auto same = [](std::size_t i) { return i; };
         if (tree_) {
             const InverseLists v = invert_lists(d_, *tree_, *tree_, groups);
-            a->far = make_chunks(tree_->nodes, v.far, range(v.far_offset), same, neumann_from_);
+            a->far = make_chunks(tree_->nodes, v.far, range(v.far_offset), same, neumann_from_, pf);
             a->near = make_chunks(
                 v.leaf.size(), v.near, range(v.near_offset),
-                [&](std::size_t q) { return v.leaf[q]; }, neumann_from_);
+                [&](std::size_t q) { return v.leaf[q]; }, neumann_from_, pf);
             for (const std::uint32_t node : v.leaf) {
                 a->near_panels.push_back({static_cast<std::uint32_t>(d_.tree[node].begin),
                                           static_cast<std::uint32_t>(d_.tree[node].end)});
@@ -734,10 +748,10 @@ private:
             a->near_range = range_;
             a->far_first = buffer(a->far.first.data(), a->far.first.size() * sizeof(std::uint32_t));
             if (ns > 0) {
-                a->strip_near =
-                    make_chunks(ns, v.strip_near, range(v.strip_near_offset), same, neumann_from_);
+                a->strip_near = make_chunks(ns, v.strip_near, range(v.strip_near_offset), same,
+                                            neumann_from_, pf);
                 a->strip_far = make_chunks(tree_->strip_nodes, v.strip_far,
-                                           range(v.strip_far_offset), same, neumann_from_);
+                                           range(v.strip_far_offset), same, neumann_from_, pf);
             }
         } else {
             // Every group lists every run of panels and every strip.
@@ -753,10 +767,10 @@ private:
                     {static_cast<std::uint32_t>(j),
                      static_cast<std::uint32_t>(std::min(d_.n, j + kLeafSize))});
             }
-            a->near = make_chunks(a->near_panels.size(), all, whole, same, neumann_from_);
+            a->near = make_chunks(a->near_panels.size(), all, whole, same, neumann_from_, pf);
             a->near_range = buffer(a->near_panels.data(), a->near_panels.size() * 8);
             if (ns > 0) {
-                a->strip_near = make_chunks(ns, all, whole, same, neumann_from_);
+                a->strip_near = make_chunks(ns, all, whole, same, neumann_from_, pf);
             }
         }
         adjoint_ = std::move(a);
@@ -774,12 +788,12 @@ private:
             return;
         }
         struct AdjointParams {
-            std::uint32_t count, npad, dense, pad;
+            std::uint32_t count, rows, dense, potentials;
             float frame[9], dir[3];
         } prm{static_cast<std::uint32_t>(c.count),
-              field_stride > 0 ? field_stride : static_cast<std::uint32_t>(d_.npad),
+              field_stride > 0 ? field_stride : static_cast<std::uint32_t>(d_.rows),
               tree_ ? 0u : 1u,
-              0,
+              static_cast<std::uint32_t>(d_.rows - d_.npad),
               {},
               {}};
         std::memcpy(prm.frame, params_.frame, sizeof(prm.frame));
@@ -810,7 +824,7 @@ private:
             const auto kv = static_cast<std::uint32_t>(kk);
             const auto kz = static_cast<std::size_t>(kk);
             scatter_sorted_transposed(d_, lambda + static_cast<std::size_t>(done) * d_.m, kk,
-                                      floats(a.lambda, kz * d_.npad));
+                                      floats(a.lambda, kz * d_.rows));
             const bool strips = doublet && ns > 0;
             const bool strip_far = strips && strip_nodes > 0;
             if (tree_) {
@@ -957,7 +971,7 @@ private:
         const TreeCode* tc = tree_ ? tree_.get() : ft;
         const std::size_t nodes = tc != nullptr ? tc->nodes : 0;
         const std::size_t strip_nodes = tc != nullptr ? tc->strip_nodes : 0;
-        scatter_sorted_transposed(d_, seeds.lambda, 1, floats(a.lambda, d_.npad));
+        scatter_sorted_transposed(d_, seeds.lambda, 1, floats(a.lambda, d_.rows));
         float* mu = floats(s_, n);
         gather_sorted(d_, seeds.mu, 1, mu);
         float* sigma = floats(sigma_, n);
@@ -1100,25 +1114,23 @@ private:
         // The targets' sums over their splits, as scatter's: d/dt, d/dq, and the strips' terms'
         // moments.
         std::vector<double> gt(3 * m, 0.0), gq(3 * m, 0.0), tq(3 * m, 0.0);
-        const auto sums = [&](const float* o, std::size_t first, std::size_t end, std::size_t sp) {
-            const std::size_t stride = end - first;
-            parallel_for(std::min(end, m) - std::min(first, m), [&](std::size_t q) {
-                const std::size_t s = first + q;
+        for (const Range& r : ranges(9, splits)) {
+            const float* o = static_cast<const float*>(out_.contents) + 2 * r.out;
+            const std::size_t stride = r.end - r.first;
+            parallel_for(std::min(r.end, m) - std::min(r.first, m), [&](std::size_t q) {
+                const std::size_t s = r.first + q;
                 double v[9] = {};
-                for (std::size_t p = 0; p < sp; ++p) {
+                for (std::size_t p = 0; p < r.splits; ++p) {
                     for (std::size_t c = 0; c < 9; ++c) {
-                        const float* x = o + 2 * ((p * 9 + c) * stride + s - first);
+                        const float* x = o + 2 * ((p * 9 + c) * stride + q);
                         v[c] += double(x[0]) + double(x[1]);
                     }
                 }
                 for (std::size_t c = 0; c < 3; ++c) {
-                    gt[3 * s + c] = v[c], gq[3 * s + c] = v[3 + c], tq[3 * s + c] = v[6 + c];
+                    gt[3 * s + c] += v[c], gq[3 * s + c] += v[3 + c], tq[3 * s + c] += v[6 + c];
                 }
             });
-        };
-        const auto* o = static_cast<const float*>(out_.contents);
-        sums(o, 0, neumann_from_, splits);
-        sums(o + 2 * splits * 9 * neumann_from_, neumann_from_, d_.npad, neumann_splits(splits));
+        }
         Vec3d moment{};
         for (std::size_t s = 0; s < m; ++s) {
             moment += Vec3d{tq[3 * s], tq[3 * s + 1], tq[3 * s + 2]};
@@ -1401,19 +1413,19 @@ private:
             return [&o](std::size_t i) { return std::array<std::uint32_t, 2>{o[i], o[i + 1]}; };
         };
         const auto same = [](std::size_t i) { return i; };
-        f.far = make_chunks(t.nodes, v.far, range(v.far_offset), same, 0);
+        f.far = make_chunks(t.nodes, v.far, range(v.far_offset), same, 0, kNoTarget);
         f.near = make_chunks(
             v.leaf.size(), v.near, range(v.near_offset), [&](std::size_t q) { return v.leaf[q]; },
-            0);
+            0, kNoTarget);
         for (const std::uint32_t node : v.leaf) {
             f.near_panels.push_back({static_cast<std::uint32_t>(d_.tree[node].begin),
                                      static_cast<std::uint32_t>(d_.tree[node].end)});
         }
         if (t.strip_nodes > 0) {
-            f.strip_near =
-                make_chunks(d_.strips.size(), v.strip_near, range(v.strip_near_offset), same, 0);
-            f.strip_far =
-                make_chunks(t.strip_nodes, v.strip_far, range(v.strip_far_offset), same, 0);
+            f.strip_near = make_chunks(d_.strips.size(), v.strip_near, range(v.strip_near_offset),
+                                       same, 0, kNoTarget);
+            f.strip_far = make_chunks(t.strip_nodes, v.strip_far, range(v.strip_far_offset), same,
+                                      0, kNoTarget);
         }
         return f;
     }
@@ -1577,24 +1589,42 @@ private:
         [enc setBuffer:lo_ offset:0 atIndex:17];
     }
 
-    // The splits of the Neumann targets' dispatch, where the others' take `splits`: more, as they
-    // are few, so that it fills the GPU too and does not trail the other (M4 Max, direct sums with
-    // as many and with more: 4,956-panel wing 0.70 and 0.54 ms, 128,636-panel wing 63 and 59 ms).
-    [[nodiscard]] std::size_t neumann_splits(std::size_t splits) const {
-        const std::size_t tail = d_.npad - neumann_from_;
-        return tail == 0 ? splits
-                         : std::clamp<std::size_t>(splits * d_.npad / tail, splits, kMaxNeumannSplits);
+    // The dispatches of an operator for k vectors: the plain pipeline's over the targets before
+    // neumann_from_ in `splits`, the sheets' over the others, and the plain one's again over those
+    // whose potentials have rows (PanelData::rows). The last two take more splits, as they are
+    // few, so that they fill the GPU too and do not trail the first (M4 Max, direct sums with as
+    // many and with more: 4,956-panel wing 0.70 and 0.54 ms, 128,636-panel wing 63 and 59 ms).
+    // Targets [first, end), whose rows are `row` further, write splits x k x (end - first)
+    // float-floats from out on in out_.
+    struct Range {
+        bool sheets;
+        std::size_t first, end, row, splits, out;
+    };
+    [[nodiscard]] std::vector<Range> ranges(std::size_t k, std::size_t splits) const {
+        std::vector<Range> all;
+        std::size_t out = 0;
+        const auto add = [&](bool sheets, std::size_t first, std::size_t end, std::size_t row,
+                             std::size_t most) {
+            if (first < end) {
+                const std::size_t sp =
+                    std::clamp<std::size_t>(splits * d_.npad / (end - first), splits, most);
+                all.push_back({sheets, first, end, row, sp, out});
+                out += sp * k * (end - first);
+            }
+        };
+        const std::size_t few = std::max(splits, kMaxNeumannSplits);
+        add(false, 0, neumann_from_, 0, splits);
+        add(true, neumann_from_, d_.npad, 0, few);
+        add(false, d_.target(d_.npad), d_.npad, d_.rows - d_.npad, few);
+        return all;
+    }
+    // out_'s size for them, in floats.
+    [[nodiscard]] std::size_t out_floats(std::size_t k, std::size_t splits) const {
+        const Range last = ranges(k, splits).back();
+        return 2 * (last.out + last.splits * k * (last.end - last.first));
     }
 
-    // out_'s size for k vectors in `splits` (floats): the plain targets' outputs, splits x k x
-    // neumann_from_ float-floats, then the Neumann targets', neumann_splits x k x the rest.
-    [[nodiscard]] std::size_t out_floats(int k, std::size_t splits) const {
-        return 2 * static_cast<std::size_t>(k) *
-               (splits * neumann_from_ + neumann_splits(splits) * (d_.npad - neumann_from_));
-    }
-
-    // Dispatches operator kernel `which` for k vectors: the plain pipeline's over the targets
-    // before neumann_from_ in `splits`, the sheets' over the others in neumann_splits, into out_.
+    // Dispatches operator kernel `which` for k vectors over their ranges, into out_.
     void dispatch(id<MTLComputeCommandEncoder> enc, Kernels which, int k, std::size_t splits) {
         dispatch(
             enc, [&](bool sheets) { return ((sheets ? *sheets_ : dev_.plain).*which)[k]; }, k,
@@ -1604,23 +1634,16 @@ private:
     template <class Pipeline>
     void dispatch(id<MTLComputeCommandEncoder> enc, Pipeline&& pipeline, int k,
                   std::size_t splits) {
-        const auto go = [&](bool sheets, std::size_t first, std::size_t end, std::size_t sp,
-                            std::size_t out) {
+        for (const Range& r : ranges(static_cast<std::size_t>(k), splits)) {
             Params prm = params_;
-            prm.first = static_cast<std::uint32_t>(first);
-            prm.stride = static_cast<std::uint32_t>(end - first);
-            prm.out = static_cast<std::uint32_t>(out);
-            [enc setComputePipelineState:pipeline(sheets)];
+            prm.first = static_cast<std::uint32_t>(r.first);
+            prm.stride = static_cast<std::uint32_t>(r.end - r.first);
+            prm.row = static_cast<std::uint32_t>(r.row);
+            prm.out = static_cast<std::uint32_t>(r.out);
+            [enc setComputePipelineState:pipeline(r.sheets)];
             [enc setBytes:&prm length:sizeof(prm) atIndex:8];
-            [enc dispatchThreads:MTLSizeMake(end - first, sp, 1)
+            [enc dispatchThreads:MTLSizeMake(r.end - r.first, r.splits, 1)
                 threadsPerThreadgroup:MTLSizeMake(kGroup, 1, 1)];
-        };
-        if (neumann_from_ > 0) {
-            go(false, 0, neumann_from_, splits, 0);
-        }
-        if (neumann_from_ < d_.npad) {
-            go(true, neumann_from_, d_.npad, neumann_splits(splits),
-               splits * static_cast<std::size_t>(k) * neumann_from_);
         }
     }
 
@@ -1712,29 +1735,27 @@ private:
         });
     }
 
-    // y (k x m, original order) <- the sums over splits of the float-float results (sorted, laid
-    // out as out_floats says).
-    void scatter(int k, double* y, std::size_t splits) const {
+    // y (k x m, original order) <- the sums over splits of the float-float results (laid out as
+    // ranges says).
+    void scatter(int k, double* y, std::size_t splits) {
         const auto kk = static_cast<std::size_t>(k);
-        const auto range = [&](const float* o, std::size_t first, std::size_t end,
-                               std::size_t sp) {
-            const std::size_t stride = end - first;
-            end = std::min(end, d_.m);
+        rows_.resize(kk * d_.rows);
+        for (const Range& r : ranges(kk, splits)) {
+            const float* o = static_cast<const float*>(out_.contents) + 2 * r.out;
+            const std::size_t stride = r.end - r.first;
             for (std::size_t c = 0; c < kk; ++c) {
-                double* yc = y + c * d_.m;
-                for (std::size_t s = first; s < end; ++s) {
+                double* row = &rows_[c * d_.rows + r.first + r.row];
+                for (std::size_t s = 0; s < stride; ++s) {
                     double sum = 0;
-                    for (std::size_t p = 0; p < sp; ++p) {
-                        const float* q = o + 2 * ((p * kk + c) * stride + s - first);
+                    for (std::size_t p = 0; p < r.splits; ++p) {
+                        const float* q = o + 2 * ((p * kk + c) * stride + s);
                         sum += double(q[0]) + double(q[1]);
                     }
-                    yc[d_.order[s]] = sum;
+                    row[s] = sum;
                 }
             }
-        };
-        const auto* o = static_cast<const float*>(out_.contents);
-        range(o, 0, neumann_from_, splits);
-        range(o + 2 * splits * kk * neumann_from_, neumann_from_, d_.npad, neumann_splits(splits));
+        }
+        scatter_sorted(d_, rows_.data(), k, y);
     }
 
     Device& dev_;
@@ -1744,7 +1765,8 @@ private:
     std::size_t splits_ = 1, tree_splits_ = 1;
     Params params_{};
     id<MTLBuffer> panels_ = nil, tx_ = nil, ty_ = nil, tz_ = nil, q_ = nil, strips_ = nil;
-    id<MTLBuffer> tlo_ = nil, lo_ = nil;
+    id<MTLBuffer> tlo_ = nil, lo_ = nil, beside_ = nil;
+    std::vector<double> rows_; // scatter's
     id<MTLBuffer> s_ = nil, sw_ = nil, sigma_ = nil, points_ = nil, out_ = nil;
     double field_theta_;
     std::unique_ptr<TreeCode> tree_, field_tree_;

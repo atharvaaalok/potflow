@@ -221,7 +221,10 @@ NACA 2412 wing's lift differed by 10-20% between three ways of splitting its qua
 diagonal on both surfaces, along crossing ones, at random). Panels within three vertex steps of a
 trailing edge, along its surfaces, take zero normal velocity instead, as a vortex lattice's do,
 which sets the jump directly. The lifts then differ by 3.1% at 1,628 panels, 1.5% at 19,516 and
-0.8% at 154,876.
+0.8% at 154,876. That condition in turn hardly sees what the two surfaces share, so on an unlucky
+mesh of a thin edge a solve could converge to nonsense; it is therefore added to the potential
+inside, summed with the neighbours'. Over 24 random meshes of a 4% thick wing (2,732 panels) the
+lift's standard deviation is 1.3%.
 
 The CPU and GPU backends evaluate kernels in float and accumulate in double (or float-float). They
 hold each panel's vertices relative to its centroid and each point as two floats, so their accuracy

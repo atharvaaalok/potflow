@@ -26,24 +26,45 @@ PanelData make_panel_data(const Geometry& g, double far_field_ratio, std::size_t
     d.m = g.unknowns();
     d.npad = (d.m + width - 1) / width * width;
     {
-        // The unknowns' plain rows, their Neumann rows, then mirror images, each in a subtree of
-        // its own: the targets solved come first, kernels taking targets in groups (SIMD lanes,
-        // GPU SIMD groups) rarely see both kinds of rows in one group, and the GPUs run the
-        // kernels with Neumann rows over the last targets only.
+        // The unknowns' plain rows, thin sheets', trailing edges', then these's mirror images and
+        // the others, each in a subtree of its own: the targets solved come first, kernels taking
+        // targets in groups (SIMD lanes, GPU SIMD groups) rarely see two kinds of rows in one
+        // group, the GPUs run the kernels with Neumann rows over the last targets only, and
+        // trailing edges' potentials are the last targets' alone.
         std::vector<std::uint8_t> classes;
         if (g.neumann_rows > 0 || d.m < d.n) {
             classes.resize(d.n);
             for (std::size_t i = 0; i < d.n; ++i) {
-                classes[i] = i >= d.m ? 2 : g.is_neumann(i) ? 1 : 0;
+                const bool neumann = g.is_neumann(i), sheet = g.is_sheet(i);
+                classes[i] = neumann && !sheet ? (i < d.m ? 2 : 3) : i >= d.m ? 4 : sheet ? 1 : 0;
             }
         }
         const KdTree kd(b.centroid, kLeafSize, classes);
         d.order = kd.order();
         d.tree = kd.nodes();
+        if (!g.trailing.empty()) {
+            while (classes[d.order[d.trailing_begin]] < 2) {
+                ++d.trailing_begin;
+            }
+            d.trailing_end = d.trailing_begin + g.trailing.size();
+        }
     }
     d.rank.resize(d.n);
     for (std::uint32_t s = 0; s < d.n; ++s) {
         d.rank[d.order[s]] = s;
+    }
+    d.rows = d.npad;
+    if (d.trailing_begin < d.trailing_end) {
+        d.rows += d.npad - d.trailing_begin / width * width;
+        d.beside.resize(d.trailing_end - d.trailing_begin);
+        for (const Geometry::TrailingRow& t : g.trailing) {
+            auto& to = d.beside[d.rank[t.row] - d.trailing_begin];
+            to[3] = t.edges;
+            for (std::size_t k = 0; k < 3; ++k) {
+                to[k] =
+                    t.beside[k] != kNoPanel ? d.rank[g.in_copy_of(t.row, t.beside[k])] : kNoPanel;
+            }
+        }
     }
     if (d.m < d.n) {
         d.unknown.resize(d.n);
@@ -145,10 +166,13 @@ void gather_sorted(const PanelData& d, const double* x, int k, float* out) {
 
 void scatter_sorted(const PanelData& d, const double* out, int k, double* y) {
     for (int c = 0; c < k; ++c) {
-        const double* oc = out + static_cast<std::size_t>(c) * d.npad;
+        const double* oc = out + static_cast<std::size_t>(c) * d.rows;
         double* yc = y + static_cast<std::size_t>(c) * d.m;
         for (std::size_t s = 0; s < d.m; ++s) {
-            yc[d.order[s]] = oc[s];
+            double row = oc[s];
+            d.each_potential(s,
+                             [&](std::size_t t, double w) { row += w * oc[d.potential_row(t)]; });
+            yc[d.order[s]] = row;
         }
     }
 }
@@ -179,9 +203,18 @@ void gather_sorted_transposed(const PanelData& d, const double* out, int k, doub
 void scatter_sorted_transposed(const PanelData& d, const double* y, int k, float* lambda) {
     for (int c = 0; c < k; ++c) {
         const double* yc = y + static_cast<std::size_t>(c) * d.m;
-        float* lc = lambda + static_cast<std::size_t>(c) * d.npad;
-        for (std::size_t s = 0; s < d.npad; ++s) {
-            lc[s] = s < d.m ? static_cast<float>(yc[d.order[s]]) : 0.0f;
+        float* lc = lambda + static_cast<std::size_t>(c) * d.rows;
+        for (std::size_t r = 0; r < d.rows; ++r) {
+            const std::size_t s = d.target(r);
+            if (r < d.npad) {
+                lc[r] = s < d.m ? static_cast<float>(yc[d.order[s]]) : 0.0f;
+                continue;
+            }
+            double sum = 0;  // a potential's weights in the rows, which are symmetric
+            if (s < d.m) {
+                d.each_potential(s, [&](std::size_t t, double w) { sum += w * yc[d.order[t]]; });
+            }
+            lc[r] = static_cast<float>(sum);
         }
     }
 }
@@ -201,9 +234,7 @@ void strip_strengths_transposed(const PanelData& d, const double* zw, int k, dou
 }
 
 std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d) {
-    auto neumann = [&](std::size_t i) {
-        return !d.qx.empty() && (d.qx[i] != 0 || d.qy[i] != 0 || d.qz[i] != 0);
-    };
+    auto sheet = [&](std::size_t i) { return !d.reach.empty() && d.reach[i] > 1.0f; };
     struct Box {
         Vec3d lo, hi;
         [[nodiscard]] bool meets(const Vec3d& a, const Vec3d& b) const {  // without branches
@@ -290,7 +321,7 @@ std::vector<std::array<std::uint32_t, 2>> precise_pairs(const PanelData& d) {
                 }
                 for (std::size_t i = nd.begin; i < nd.end; ++i) {
                     const Vec3d& t = targets[i];
-                    if (i >= d.m || !pn.box.meets(t, t) || i == j || neumann(i)) {
+                    if (i >= d.m || !pn.box.meets(t, t) || i == j || sheet(i)) {
                         continue;
                     }
                     const Vec3d d0 = pn.v0 - t, d1 = pn.v1 - t, d2 = pn.v2 - t;

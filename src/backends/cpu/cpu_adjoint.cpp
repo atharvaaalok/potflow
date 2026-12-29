@@ -38,13 +38,13 @@ void panels_transposed(const Data& d, std::size_t j0, std::size_t j1, const Batc
         [&](std::size_t i_begin, std::size_t i_end) {
             for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
                 const Targets b = load_targets(d, i0);
-                const Weights<K> w(lambda, d.npad, i0);
+                const Weights<K> w(lambda, d.rows, i0);
                 with_rows(b.rows, [&]<Rows R>() {
                     auto [far, near] = [&] {
                         if constexpr (Doublet) {
-                            return doublet_kernels<R>(d, b, i0);
+                            return doublet_kernels<R>(d, b);
                         } else {
-                            return source_kernels<R>(d, b, i0);
+                            return source_kernels<R>(d, b);
                         }
                     }();
                     for (std::size_t j = j0; j < j1; ++j) {
@@ -87,7 +87,7 @@ void strip_transposed(const Data& d, std::size_t w, const Batches& batches, cons
         [&](std::size_t i_begin, std::size_t i_end) {
             for (std::size_t i0 = i_begin; i0 < i_end; i0 += W) {
                 const Targets b = load_targets(d, i0);
-                const Weights<K> wt(lambda, d.npad, i0);
+                const Weights<K> wt(lambda, d.rows, i0);
                 with_rows(b.rows, [&]<Rows R>() {
                     const B om = strip_kernel<R>(b, d.strips[w], e);
                     for (int c = 0; c < K; ++c) {
@@ -105,7 +105,7 @@ void strip_transposed(const Data& d, std::size_t w, const Batches& batches, cons
 // Every panel against every batch, in chunks of kLeafSize panels.
 template <int K, bool Doublet>
 void dense_transposed(const Data& d, const float* lambda, double* z) {
-    const Batches all{nullptr, nullptr, 0, d.npad / W};
+    const Batches all{nullptr, nullptr, 0, d.rows / W};
     parallel_for((d.n + kLeafSize - 1) / kLeafSize, [&](std::size_t q) {
         const std::size_t j0 = q * kLeafSize, j1 = std::min(d.n, j0 + kLeafSize);
         panels_transposed<K, Doublet>(d, j0, j1, all, lambda, z);
@@ -115,7 +115,7 @@ void dense_transposed(const Data& d, const float* lambda, double* z) {
 template <int K>
 void apply_t_k(const Data& d, const float* lambda, double* z, double* zw) {
     dense_transposed<K, true>(d, lambda, z);
-    const Batches all{nullptr, nullptr, 0, d.npad / W};
+    const Batches all{nullptr, nullptr, 0, d.rows / W};
     parallel_for(d.strips.size(),
                  [&](std::size_t w) { strip_transposed<K>(d, w, all, lambda, zw); });
 }
@@ -132,11 +132,13 @@ void tree_transposed(const Data& d, const TreeCode& tc, const InverseLists& v,
                      const float* lambda, double* z, double* L) {
     parallel_for(v.leaf.size(), [&](std::size_t q) {
         const KdTree::Node& nd = d.tree[v.leaf[q]];
-        const Batches b{v.near.data() + v.near_offset[q], v.near.data() + v.near_offset[q + 1]};
+        const Batches b{v.near.data() + v.near_offset[q], v.near.data() + v.near_offset[q + 1], 0,
+                        0, &d};
         panels_transposed<K, Doublet>(d, nd.begin, nd.end, b, lambda, z);
     });
     parallel_for(tc.nodes, [&](std::size_t a) {
-        const Batches b{v.far.data() + v.far_offset[a], v.far.data() + v.far_offset[a + 1]};
+        const Batches b{v.far.data() + v.far_offset[a], v.far.data() + v.far_offset[a + 1], 0, 0,
+                        &d};
         cluster_transposed<K, false>(d, tc, a, b, lambda, L);
     });
 }
@@ -150,12 +152,12 @@ void apply_tree_t_k(const Data& d, const TreeCode& tc, const InverseLists& v, co
     }
     parallel_for(d.strips.size(), [&](std::size_t w) {
         const Batches b{v.strip_near.data() + v.strip_near_offset[w],
-                        v.strip_near.data() + v.strip_near_offset[w + 1]};
+                        v.strip_near.data() + v.strip_near_offset[w + 1], 0, 0, &d};
         strip_transposed<K>(d, w, b, lambda, zw);
     });
     parallel_for(tc.strip_nodes, [&](std::size_t a) {
         const Batches b{v.strip_far.data() + v.strip_far_offset[a],
-                        v.strip_far.data() + v.strip_far_offset[a + 1]};
+                        v.strip_far.data() + v.strip_far_offset[a + 1], 0, 0, &d};
         cluster_transposed<K, true>(d, tc, a, b, lambda, SL);
     });
 }
@@ -221,21 +223,20 @@ void by_six(int k, F&& f) {
 
 void apply_t(const Data& d, const float* lambda, double* z, double* zw, int k) {
     by_six(k, [&](int kk, std::size_t off) {
-        dispatch_k<ApplyT>(kk, d, lambda + off * d.npad, z + off * d.n,
-                           zw + off * d.strips.size());
+        dispatch_k<ApplyT>(kk, d, lambda + off * d.rows, z + off * d.n, zw + off * d.strips.size());
     });
 }
 
 void source_t(const Data& d, const float* lambda, double* z, int k) {
     by_six(k, [&](int kk, std::size_t off) {
-        dispatch_k<SourceT>(kk, d, lambda + off * d.npad, z + off * d.n);
+        dispatch_k<SourceT>(kk, d, lambda + off * d.rows, z + off * d.n);
     });
 }
 
 void apply_tree_t(const Data& d, const TreeCode& tc, const InverseLists& v, const float* lambda,
                   double* z, double* zw, double* L, double* SL, int k) {
     by_six(k, [&](int kk, std::size_t off) {
-        dispatch_k<ApplyTreeT>(kk, d, &tc, &v, lambda + off * d.npad, z + off * d.n,
+        dispatch_k<ApplyTreeT>(kk, d, &tc, &v, lambda + off * d.rows, z + off * d.n,
                                zw + off * d.strips.size(), L + off * tc.nodes * kTreeTerms,
                                SL + off * tc.strip_nodes * kTreeTerms);
     });
@@ -244,7 +245,7 @@ void apply_tree_t(const Data& d, const TreeCode& tc, const InverseLists& v, cons
 void source_tree_t(const Data& d, const TreeCode& tc, const InverseLists& v, const float* lambda,
                    double* z, double* L, int k) {
     by_six(k, [&](int kk, std::size_t off) {
-        dispatch_k<SourceTreeT>(kk, d, &tc, &v, lambda + off * d.npad, z + off * d.n,
+        dispatch_k<SourceTreeT>(kk, d, &tc, &v, lambda + off * d.rows, z + off * d.n,
                                 L + off * tc.nodes * kTreeTerms);
     });
 }

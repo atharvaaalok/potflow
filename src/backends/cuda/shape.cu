@@ -279,7 +279,7 @@ __device__ __forceinline__ void target_strip_cluster(Sums9& s, const Target& t, 
 }
 
 // Split p of P (grid y) of target i's terms: through the treecode's lists if ta.nodes, else every
-// panel and strip; the strips' in split 0. Out: out[c * npad + i] for the nine components (d/dt,
+// panel and strip; the strips' in split 0. Out: out[c * rows + i] for the nine components (d/dt,
 // d/dq, the strips' terms' moments), added atomically. moments: A mu's less S sigma's.
 template <bool Sheets>
 __device__ __forceinline__ void shape_targets(const PanelRecord* __restrict__ panels,
@@ -745,7 +745,8 @@ extern "C" __global__ void __launch_bounds__(kGroup)
 // Each unknown's terms the kernels leave out (as shape_terms.cpp's add_target_terms): its target
 // moving with its panel's centroid (a third of d/dt, gt's first three rows, to each vertex), a
 // Neumann row's scale q moving with it (d/dq, gt's next three, its cotangent), its own source's
-// term, at its centroid or at a Neumann row its limit 2 pi q.n, and at a thin sheet's centroid
+// terms, at a Neumann row the limit 2 pi q.n and at its centroid (a trailing edge's lambda for that
+// potential is `extra` past its own; gt has `rows` a component), and at a thin sheet's centroid
 // its own doublet's velocity weighted by own (mu g; null: none). qb is a further cotangent of q
 // (AdjointSeeds::q; null: none). gv gains them (9 per panel). A thread per target and vertex
 // coordinate, on dual numbers.
@@ -754,15 +755,17 @@ extern "C" __global__ void __launch_bounds__(kGroup)
                     const float* __restrict__ lambda, const float* __restrict__ sigma,
                     const float4* __restrict__ own, const float4* __restrict__ qb,
                     const double* __restrict__ gt, double* __restrict__ gv, unsigned m,
-                    unsigned npad) {
+                    unsigned rows, unsigned extra) {
     const unsigned t = blockIdx.x * kGroup + threadIdx.x, s = t / 9, c = t % 9;
     if (s >= m) {
         return;
     }
-    double v = gt[static_cast<size_t>(c % 3) * npad + s] * (1.0 / 3.0);
+    double v = gt[static_cast<size_t>(c % 3) * rows + s] * (1.0 / 3.0);
     const float4 q4 = qn != nullptr ? qn[s] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const bool neumann = q4.x != 0.0f || q4.y != 0.0f || q4.z != 0.0f;
     const float ls = lambda[s] * sigma[s];
+    const bool potential = extra != 0 && s + 2 * extra >= rows;  // it has a row
+    const float ps = !neumann ? ls : potential ? lambda[s + extra] * sigma[s] : 0.0f;
     const float4 g4 = own != nullptr ? own[s] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const bool velocity = g4.x != 0.0f || g4.y != 0.0f || g4.z != 0.0f;
     if (neumann || ls != 0.0f || velocity) {
@@ -774,16 +777,17 @@ extern "C" __global__ void __launch_bounds__(kGroup)
         if (neumann) {
             const V3<D1> q = row_scale(x[0], x[1], x[2]);
             const float4 b = qb != nullptr ? qb[s] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const V3<D1> g = fixed3<D1>(make_v3(static_cast<float>(gt[3 * npad + s]) + b.x,
-                                                static_cast<float>(gt[4 * npad + s]) + b.y,
-                                                static_cast<float>(gt[5 * npad + s]) + b.z));
+            const V3<D1> g = fixed3<D1>(make_v3(static_cast<float>(gt[3 * rows + s]) + b.x,
+                                                static_cast<float>(gt[4 * rows + s]) + b.y,
+                                                static_cast<float>(gt[5 * rows + s]) + b.z));
             f = pf::dot(g, q);
             if (ls != 0.0f) {
                 f = f + D1(ls * 6.28318530717958648f) * pf::dot(q, normal);
             }
-        } else {
+        }
+        if (ps != 0.0f) {
             const V3<D1> centroid = (x[0] + x[1] + x[2]) * D1(1.0f / 3.0f);
-            f = D1(ls) * pf::source_doublet(centroid, x[0], x[1], x[2], normal, area).source;
+            f = f + D1(ps) * pf::source_doublet(centroid, x[0], x[1], x[2], normal, area).source;
         }
         if (velocity) {  // a sheet's sigma is zero
             const V3<D1> centroid = (x[0] + x[1] + x[2]) * D1(1.0f / 3.0f);
