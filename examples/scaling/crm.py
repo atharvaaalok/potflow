@@ -12,12 +12,13 @@ wind-tunnel model; meshes are in metres. Making it a closed surface takes four s
      and tail roots that lie in the fuselage's openings;
   3. close the blunt trailing edges (bases 13-36 mm thick): their two long curves get the same
      nodes along the span, each pair is welded at its midpoint and the base is dropped, so that
-     the solver finds sharp trailing edges and sheds wakes from them; the surfaces within BLEND
-     of the weld are drawn smoothly toward it, never past its bisector, and any face still
-     folded over (facing against the faces around it) is collapsed;
+     the solver finds sharp trailing edges and sheds wakes from them. The surfaces beside follow
+     within BLEND of the weld: both sides move alike toward each other, which keeps the camber (on
+     which the lift depends) and leaves an open wedge at the edge, not a cusp the solver cannot
+     resolve. Any face the closing turns over is collapsed;
   4. turn the faces outward (the half model is open on its centre plane, so repair cannot).
-The closed edges' faces meet at 132 to 136 degrees along the outer wing, so the case sets the
-solver's trailing_edge_angle to 130 (cases.crm): at the default 135 the finest mesh loses a few.
+The closed edges' normals turn by 152 degrees or more at every level, past the solver's
+trailing_edge_angle (135).
 Reference quantities are the CRM's: S = 594,720 in^2 (the half model's forces take half of it),
 c = 275.8 in, moments about (1325.9, 0, 177.95) in.
 """
@@ -39,7 +40,7 @@ REFERENCE = dict(area=594720 * INCH**2 / 2, length=275.8 * INCH,
 
 # Boxes (mm): the nacelle and pylon; the strips at the wing and tail roots.
 POD = ((24000, 7500, -1e9), (37000, 12000, 4600))
-BLEND = 150.0  # mm: how far upstream of a trailing edge its closing reaches
+BLEND = 150.0  # mm: how far from a trailing edge its closing reaches
 ROOT_STRIPS = (((25000, -1, 3000), (37100, 3100, 4950)), ((56700, -1, 6100), (62400, 1900, 6950)))
 
 
@@ -55,21 +56,42 @@ def _drop(gmsh, boxes) -> list[int]:
     return out
 
 
-def _folded(v, f):
-    """Faces that face against the faces around their corners: a fold."""
+def _normals(v, f):
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-    normal = np.cross(b - a, c - a)
-    around = np.zeros_like(v)
-    for i in range(3):
-        np.add.at(around, f[:, i], normal)
-    return np.flatnonzero(np.einsum("ij,ij->i", normal, around[f].sum(1)) < 0)
+    return np.cross(b - a, c - a)
 
 
-def _unfold(v, f):
-    """Collapse each folded face's shortest edge to its midpoint, until no face is folded."""
+def _merge(f, to):
+    """Faces after moving each node to node to[node], and which they were: without those that
+    shrink to an edge, or that end up on the same three nodes as another, a fold of no thickness
+    (both copies go)."""
+    while np.any(to[to] != to):
+        to = to[to]
+    f = to[f]
+    kept = np.flatnonzero((f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0]))
+    merged = np.zeros(len(to), bool)
+    merged[to[to != np.arange(len(to))]] = True
+    at = np.flatnonzero(merged[f[kept]].any(1))  # only merging makes copies: these can be some
+    _, inverse, count = np.unique(np.sort(f[kept[at]], axis=1), axis=0, return_inverse=True,
+                                  return_counts=True)
+    kept = np.delete(kept, at[count[inverse.reshape(-1)] > 1])
+    return f[kept], kept
+
+
+def _unfold(v, f, was=None):
+    """Collapses the shortest edge of each folded face to its midpoint, until none is folded: one
+    that faces against the faces around its corners or, given the faces' normals before a move,
+    one that the move turned over. (At a sharp edge the first test takes sound faces for folded.)
+    Changes v; returns the faces and how many were folded."""
     count = 0
-    for _ in range(10):
-        bad = _folded(v, f)
+    for _ in range(20):
+        n = _normals(v, f)
+        if was is None:
+            around = np.stack([np.bincount(f.reshape(-1), np.repeat(x, 3), len(v))
+                               for x in n.T], axis=1)
+            bad = np.flatnonzero(np.einsum("ij,ij->i", n, around[f].sum(1)) < 0)
+        else:
+            bad = np.flatnonzero(np.einsum("ij,ij->i", n, was) < 0)
         if not len(bad):
             break
         count += len(bad)
@@ -84,29 +106,23 @@ def _unfold(v, f):
             if p != q:
                 v[p] = 0.5 * (v[p] + v[q])
                 to[q] = p
-        while np.any(to[to] != to):
-            to = to[to]
-        f = to[f]
-        f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])]
-        _, inverse, n = np.unique(np.sort(f, axis=1), axis=0, return_inverse=True,
-                                  return_counts=True)
-        f = f[n[inverse.reshape(-1)] == 1]
-    return v, f, count
+        f, kept = _merge(f, to)
+        was = None if was is None else was[kept]
+    else:
+        raise RuntimeError(f"{len(bad)} faces stay folded, at {v[f[bad[0]]].mean(0)} mm")
+    return f, count
 
 
 def _curves(gmsh, surface: int) -> list[int]:
     return sorted({abs(c) for _, c in gmsh.model.getBoundary([(2, surface)], oriented=False)})
 
 
-def mesh(refine: float, log=None):
-    """(vertices in metres, faces, bodies, reference) of the CRM at a level: about refine^2 times
-    level 1's panels. Sizes follow the surfaces' curvature (20 refine points per turn), between
-    4 mm / refine and 400 mm / refine; trailing edges have a node every 200 mm / refine."""
+def _triangulate(refine: float, say):
+    """gmsh's nodes (mm) and triangles, the bases' left out, and what _close needs to know of them:
+    per base, its upper and lower edge's nodes, in pairs along the span, and its other nodes; the
+    nodes of the surfaces above the bases, and below; and each sliver's nodes."""
     import gmsh
 
-    import potflow
-
-    say = log or (lambda *a: None)
     t = time.perf_counter()
     if gmsh.isInitialized():
         gmsh.finalize()
@@ -133,6 +149,7 @@ def mesh(refine: float, log=None):
         if longest > 1000 and area / longest < 60:
             bases[s] = [c for c in curves if length[c] > 0.5 * longest]
             assert len(bases[s]) == 2, (s, curves)
+            bases[s].sort(key=lambda c: -gmsh.model.occ.getCenterOfMass(1, c)[2])  # upper first
         elif area < 1e4 and longest < 100:
             slivers.append(s)
     # Slivers touching a base (at the wing tip's trailing edge) go with it.
@@ -160,60 +177,79 @@ def mesh(refine: float, log=None):
     index = np.zeros(int(tags.max()) + 1, dtype=np.int64)
     index[tags.astype(np.int64)] = np.arange(len(tags))
     v = coords.reshape(-1, 3).copy()
-    target = np.arange(len(v))
-    widest = 0.0
-    pairs, across, welded = [], [], []  # per base: welds' midpoints, upper less lower, nodes
-    side = np.zeros(len(v))  # +1 on the surfaces above a base, -1 below; 0 unknown, 2 both
-    for s, (upper, lower) in bases.items():
-        for curve, sign in ((upper, 1), (lower, -1)):
-            for surface in gmsh.model.getAdjacencies(1, curve)[0]:
-                if surface in bases or surface in slivers:
-                    continue
-                on = index[gmsh.model.mesh.getNodes(2, surface, True)[0].astype(np.int64)]
-                side[on] = np.where((side[on] == 0) | (side[on] == sign), sign, 2)
-        u, uc, _ = gmsh.model.mesh.getNodes(1, upper, includeBoundary=True)
-        w, wc, _ = gmsh.model.mesh.getNodes(1, lower, includeBoundary=True)
-        u, w = index[u.astype(np.int64)], index[w.astype(np.int64)]
+
+    def on(surface):
+        return index[gmsh.model.mesh.getNodes(2, surface, True)[0].astype(np.int64)]
+
+    strips, sides = [], ([], [])
+    for s, curves in bases.items():
+        edges = []
+        for curve, side in zip(curves, sides):
+            side += [on(a) for a in gmsh.model.getAdjacencies(1, curve)[0]
+                     if a not in bases and a not in slivers]
+            edges.append(index[gmsh.model.mesh.getNodes(1, curve, True)[0].astype(np.int64)])
+        axis = np.linalg.svd(v[edges[0]] - v[edges[0]].mean(0), full_matrices=False)[2][0]
+        u, w = (e[np.argsort(v[e] @ axis)] for e in edges)
         assert len(u) == len(w), (s, len(u), len(w))
-        uc, wc = uc.reshape(-1, 3), wc.reshape(-1, 3)
-        axis = np.linalg.svd(uc - uc.mean(0), full_matrices=False)[2][0]
-        ou, ow = np.argsort(uc @ axis), np.argsort(wc @ axis)
-        u, uc, w, wc = u[ou], uc[ou], w[ow], wc[ow]
-        widest = max(widest, float(np.linalg.norm(uc - wc, axis=1).max()))
-        pairs.append(0.5 * (uc + wc))
-        across.append(uc - wc)
-        welded.append((u, w))
+        strips.append((u, w, np.setdiff1d(on(s), np.r_[u, w])))
+    faces = [index[gmsh.model.mesh.getElements(2, s)[2][0].astype(np.int64)].reshape(-1, 3)
+             for _, s in gmsh.model.getEntities(2) if s not in bases and s not in slivers]
+    out = (v, np.concatenate(faces), strips, [np.unique(np.concatenate(x)) for x in sides],
+           [on(s) for s in slivers])
+    gmsh.finalize()
+    return out
+
+
+def _closing_moves(v, strips, sides):
+    """How far each node goes as the bases close. Each edge's nodes go to the weld, midway to the
+    other edge. A node of the surface beside it, d from the edge, goes (1 - d / BLEND)^2 of the way
+    the edge does at the point nearest it. The nodes between the two sides (on a tip's cap) or
+    past them (on the fuselage) go between what the nearest nodes of either side do, by their
+    distances to them."""
+    points, ways = ([], []), ([], [])  # along each side's edges, every 2 mm
+    for u, w, _ in strips:
+        mid = 0.5 * (v[u] + v[w])
+        s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(mid, axis=0), axis=1))]
+        at = np.linspace(0.0, s[-1], math.ceil(s[-1] / 2.0) + 1)
+        for e, p, way in zip((u, w), points, ways):
+            p.append(np.stack([np.interp(at, s, x) for x in v[e].T], axis=1))
+            way.append(np.stack([np.interp(at, s, x) for x in (mid - v[e]).T], axis=1))
+    move = np.zeros_like(v)
+    both = np.intersect1d(*sides)
+    beside = []
+    for side, p, way in zip(sides, points, ways):
+        side = np.setdiff1d(side, both)
+        d, k = cKDTree(np.concatenate(p)).query(
+            v[side], distance_upper_bound=BLEND, workers=-1)
+        near = np.isfinite(d)
+        side, d, k = side[near], d[near], k[near]
+        move[side] = (1 - d[:, None] / BLEND) ** 2 * np.concatenate(way)[k]
+        beside.append(side)
+    rest = np.setdiff1d(np.arange(len(v)), np.concatenate(beside))
+    (du, ku), (dw, kw) = (cKDTree(v[b]).query(v[rest], distance_upper_bound=2 * BLEND,
+                                                 workers=-1)
+                          for b in beside)
+    near = np.flatnonzero((np.minimum(du, dw) < BLEND) & np.isfinite(du) & np.isfinite(dw))
+    rest, du, dw = rest[near], du[near, None], dw[near, None]
+    move[rest] = (1 - np.minimum(du, dw) / BLEND) / (du + dw) * (
+        dw * move[beside[0][ku[near]]] + du * move[beside[1][kw[near]]])
+    return move
+
+
+def _close(v, f, strips, sides, slivers, say):
+    """Welds each base's two edges, drops the base and the slivers at its ends, and undoes folds:
+    gmsh's own (on the fairing ahead of the wing's root) and any the closing makes, at a tip."""
+    f, before = _unfold(v, f)
+    was = _normals(v, f)
+    v = v + _closing_moves(v, strips, sides)
+    target = np.arange(len(v))
+    for u, w, rest in strips:
         target[w] = u
-        # The base's other nodes (on its ends, and inside it) go to the nearest weld.
-        rest = gmsh.model.mesh.getNodes(2, s, includeBoundary=True)[0]
-        for r in np.setdiff1d(index[rest.astype(np.int64)], np.r_[u, w]):
+        for r in rest:  # the base's other nodes (on its ends, and inside it): the nearest weld
             target[r] = u[np.argmin(np.linalg.norm(v[u] - v[r], axis=1))]
-    # The surfaces close over the last BLEND mm before each weld, the move fading smoothly to
-    # nothing upstream: moving the weld's nodes alone would tilt the last row of faces by as much
-    # as the base is thick against their length, past the solver's 135 degree trailing-edge test
-    # once faces are shorter than the base is thick, and each edge that fails it is a hole in the
-    # wake.
-    mid, across = np.concatenate(pairs), np.concatenate(across)
-    d, k = cKDTree(mid).query(v, distance_upper_bound=BLEND)
-    near = np.flatnonzero(np.isfinite(d))
-    half = 0.5 * np.linalg.norm(across[k[near]], axis=1)
-    unit = across[k[near]] / (2 * half)[:, None]
-    height = np.einsum("ij,ij->i", v[near] - mid[k[near]], unit)  # above the weld's bisector
-    up = side[near]
-    unknown = np.abs(up) != 1  # elsewhere (a fuselage, a tip): the side its height says
-    up[unknown] = np.sign(height[unknown])
-    # Each node moves toward the bisector by half the base's thickness, but never past it: a node
-    # nearer than that, on a tip between the two surfaces, would cross the ones beside it and fold
-    # the tip over on itself.
-    q = d[near] / BLEND
-    move = (1 - 3 * q**2 + 2 * q**3) * up * np.clip(up * height, 0.0, half)
-    v[near] -= move[:, None] * unit
-    for p, (u, w) in zip(pairs, welded):
-        v[u] = p
     # A sliver's nodes go to the weld beside it, or, further out, pair up with one another.
     welds = np.unique(target[target != np.arange(len(v))])
-    for s in slivers:
-        nodes = index[gmsh.model.mesh.getNodes(2, s, includeBoundary=True)[0].astype(np.int64)]
+    for nodes in slivers:
         for r in nodes:
             near = welds[np.argmin(np.linalg.norm(v[welds] - v[r], axis=1))]
             if target[r] == r and np.linalg.norm(v[near] - v[r]) < 30.0:
@@ -223,42 +259,36 @@ def mesh(refine: float, log=None):
                 if target[r] == r and target[q] == q and np.linalg.norm(v[r] - v[q]) < 20.0:
                     v[r] = 0.5 * (v[r] + v[q])
                     target[q] = r
-    faces = []
-    for _, s in gmsh.model.getEntities(2):
-        if s not in bases and s not in slivers:
-            nodes = gmsh.model.mesh.getElements(2, s)[2][0]
-            faces.append(index[nodes.astype(np.int64)].reshape(-1, 3))
-    gmsh.finalize()
-    f = target[np.concatenate(faces)]
-    f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])]
-    # Where the wing tip's two halves fanned out from the weld's two ends, they now hold the same
-    # triangles twice, a fold of no thickness: both copies go.
-    _, inverse, count = np.unique(np.sort(f, axis=1), axis=0, return_inverse=True,
-                                  return_counts=True)
-    folds = count[inverse.reshape(-1)] > 1
-    f = f[~folds]
-    say(f"trailing edges closed: {len(bases)} bases, {len(slivers)} slivers, node pairs at most"
-        f" {widest:.1f} mm apart, {int(folds.sum())} folded faces dropped")
+    # Where the wing tip's two halves fan out from the weld's two ends, they now hold the same
+    # triangles twice.
+    f, kept = _merge(f, target)
+    f, after = _unfold(v, f, was[kept])
+    say(f"trailing edges closed: {len(strips)} bases, {len(slivers)} slivers; folded faces"
+        f" collapsed: {before} of gmsh's, {after} of the closing's")
+    return v, f
 
+
+def mesh(refine: float, log=None):
+    """(vertices in metres, faces, bodies, reference) of the CRM at a level: about refine^2 times
+    level 1's panels. Sizes follow the surfaces' curvature (20 refine points per turn), between
+    4 mm / refine and 400 mm / refine; trailing edges have a node every 200 mm / refine."""
+    import potflow
+
+    say = log or (lambda *a: None)
+    t = time.perf_counter()
+    v, f = _close(*_triangulate(refine, say), say)
     m = potflow.Mesh(v / 1000.0, f.astype(np.uint32))
     report = m.repair()
     v, f = np.array(m.vertices), np.array(m.faces, dtype=np.int64)
-    # Where a tip's cap meets its closed trailing edge a face or two can still fold over.
-    v, f, unfolded = _unfold(v, f)
-    if unfolded:
-        m = potflow.Mesh(v, f.astype(np.uint32))
-        report = m.repair()
-        v, f = np.array(m.vertices), np.array(m.faces, dtype=np.int64)
     # Outward: the volume the faces enclose with the centre plane, from div(y e_y), is positive.
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     volume = (np.cross(b - a, c - a)[:, 1] * (a + b + c)[:, 1]).sum() / 6
     if volume < 0:
         f = f[:, ::-1].copy()
-    folded = len(_folded(v, f))
     say(f"repaired: {report.nonmanifold_edges} nonmanifold edges, {report.boundary_edges} open"
         f" edges, {report.components} piece(s); volume {abs(volume):.1f} m^3"
-        f"{' (faces turned outward)' if volume < 0 else ''}; {len(f)} faces; {unfolded} faces"
-        f" unfolded, {folded} still folded; {time.perf_counter() - t:.0f} s")
+        f"{' (faces turned outward)' if volume < 0 else ''}; {len(f)} faces;"
+        f" {time.perf_counter() - t:.0f} s")
     return v, f, np.zeros(len(f), np.int32), REFERENCE
 
 
